@@ -1,0 +1,1296 @@
+import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
+import { generateDraftPack } from '../data/mockCards';
+import { resolveFormation } from '../formations';
+import type {
+  ActionActor,
+  DraftAction,
+  DraftActionResult,
+  DraftCard,
+  DraftErrorCode,
+  DraftLogEntry,
+  DraftPackFilters,
+  DraftRoundState,
+  DraftSettings,
+  DraftState,
+  DraftStateSnapshot,
+  FormationPreset,
+  FormationSlot,
+  GeneratedDraftPack,
+  PlayerDraftState,
+  PlayerSide,
+  RoundDefinition,
+  TurnStep,
+} from '../types';
+import { findOptimalSquadChemistry } from './chemistryEngine';
+import { isMarketEligibleCard } from '../marketEligibility';
+
+/** Настройки драфта по умолчанию */
+export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
+  autoSyncFutggR2: true,
+  showGgRating: true,
+  tierCriteria: 'GG_RATING',
+  ggTierGrading: BALANCED_GRADING,
+  excludeUntradeableCards: true,
+  formationId: '4-2-1-3',
+  useIndividualFormations: false,
+  redFormationId: '4-2-1-3',
+  blueFormationId: '4-2-1-3',
+  startingBudget: 100,
+  redStartingBudget: undefined,
+  blueStartingBudget: undefined,
+  redStageBonus: false,
+  blueStageBonus: false,
+  pandoraCost: 7,
+  pandoraGoodChance: 0.45,
+  lockPandoraOnTimeout: true,
+  initialTimerSeconds: 600,
+  useOptimalManager: true,
+  firstTurnSide: 'RED',
+  roundStarterRule: 'ALTERNATE',
+  appMode: 'ONLINE',
+  initialControlMode: 'PLAYERS',
+  redName: 'Красный',
+  blueName: 'Синий',
+};
+
+/** Бонус очков за победу в предыдущей стадии */
+export const STAGE_WIN_BONUS_PTS = 7;
+
+/** Противоположная сторона игрока */
+export function getOppositeSide(side: PlayerSide): PlayerSide {
+  return side === 'RED' ? 'BLUE' : 'RED';
+}
+
+/** Вычисляет итоговый стартовый бюджет стороны с учётом гандикапа и бонуса +7 PTS */
+export function resolvePlayerStartingBudget(settings: DraftSettings, side: PlayerSide): number {
+  const base =
+    side === 'RED'
+      ? (settings.redStartingBudget ?? settings.startingBudget)
+      : (settings.blueStartingBudget ?? settings.startingBudget);
+  const bonus =
+    side === 'RED'
+      ? settings.redStageBonus
+        ? STAGE_WIN_BONUS_PTS
+        : 0
+      : settings.blueStageBonus
+        ? STAGE_WIN_BONUS_PTS
+        : 0;
+  return Math.max(11, Math.round(base + bonus));
+}
+
+/** Определяет тактическую схему для указанной стороны */
+export function resolvePlayerFormation(
+  settings: DraftSettings,
+  side: PlayerSide,
+): FormationPreset {
+  if (settings.useIndividualFormations) {
+    const id =
+      side === 'RED'
+        ? (settings.redFormationId ?? settings.formationId)
+        : (settings.blueFormationId ?? settings.formationId);
+    return resolveFormation(id);
+  }
+  return resolveFormation(settings.formationId);
+}
+
+/** Детерминированный шаг ГПСЧ (Mulberry32) для чистоты редюсера */
+function nextDeterministicRandom(rngState: number): { value: number; nextState: number } {
+  const nextState = (rngState + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(nextState ^ (nextState >>> 15), 1 | nextState);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  const value = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  return { value, nextState };
+}
+
+/**
+ * Формирует ленту ходов для одного раунда:
+ * 2+2 бана -> 1+1 пик (в раунде 1 строго GK) -> 1+1 бан -> добор оставшихся пиков.
+ */
+export function buildRoundTurnTape(
+  roundIndex: number,
+  roundDef: Pick<RoundDefinition, 'slotIds' | 'requireGkFirstPick'>,
+  roundStarter: PlayerSide,
+): TurnStep[] {
+  const first = roundStarter;
+  const second = getOppositeSide(roundStarter);
+  const slotsPerPlayer = roundDef.slotIds.length;
+  const steps: TurnStep[] = [];
+
+  const pushStep = (
+    type: TurnStep['type'],
+    phase: TurnStep['phase'],
+    side: PlayerSide,
+    requiredPosition?: TurnStep['requiredPosition'],
+  ) => {
+    steps.push({
+      roundIndex,
+      stepIndex: steps.length,
+      type,
+      phase,
+      side,
+      requiredPosition,
+    });
+  };
+
+  // Фаза 1: 2+2 бана (чередование 1-1-1-1)
+  pushStep('BAN', 'BAN_PHASE_1', first);
+  pushStep('BAN', 'BAN_PHASE_1', second);
+  pushStep('BAN', 'BAN_PHASE_1', first);
+  pushStep('BAN', 'BAN_PHASE_1', second);
+
+  // Фаза 2: 1+1 пик (в раунде 1 первый пик строго вратарь GK)
+  const firstPickReq = roundDef.requireGkFirstPick ? 'GK' : undefined;
+  pushStep('PICK', 'PICK_PHASE_1', first, firstPickReq);
+  pushStep('PICK', 'PICK_PHASE_1', second, firstPickReq);
+
+  // Фаза 3: 1+1 промежуточный бан
+  pushStep('BAN', 'BAN_PHASE_2', second);
+  pushStep('BAN', 'BAN_PHASE_2', first);
+
+  // Фаза 4: добор оставшихся пиков раунда (змейкой для баланса очерёдности)
+  const remainingPicksPerPlayer = Math.max(0, slotsPerPlayer - 1);
+  for (let p = 0; p < remainingPicksPerPlayer; p += 1) {
+    if (p % 2 === 0) {
+      pushStep('PICK', 'PICK_PHASE_2', second);
+      pushStep('PICK', 'PICK_PHASE_2', first);
+    } else {
+      pushStep('PICK', 'PICK_PHASE_2', first);
+      pushStep('PICK', 'PICK_PHASE_2', second);
+    }
+  }
+
+  return steps;
+}
+
+/** Возвращает все карточки игрока (основные слоты + 12-й игрок из Ящика Пандоры) */
+export function getPlayerAllCards(player: PlayerDraftState): DraftCard[] {
+  const cards: DraftCard[] = [];
+  for (const card of Object.values(player.slots)) {
+    if (card) {
+      cards.push(card);
+    }
+  }
+  if (player.pandoraCard) {
+    cards.push(player.pandoraCard);
+  }
+  return cards;
+}
+
+/** Количество незаполненных основных слотов (из 11) */
+export function getRemainingEmptySlotsCount(
+  player: PlayerDraftState,
+  formation?: FormationPreset,
+): number {
+  const targetFormation = formation ?? player.formation;
+  let empty = 0;
+  for (const slot of targetFormation.slots) {
+    if (!player.slots[slot.slotId]) {
+      empty += 1;
+    }
+  }
+  return empty;
+}
+
+/**
+ * Максимально допустимая цена карты на пик с учётом анти-софтлока бюджета и таймера 00:00:
+ * - анти-софтлок: currentPts - (remainingEmptySlots - 1)
+ * - таймер 00:00: блокируются все тиры кроме 1 PT
+ */
+export function getMaxPickCost(player: PlayerDraftState, formation?: FormationPreset): number {
+  const remainingEmpty = getRemainingEmptySlotsCount(player, formation ?? player.formation);
+  if (remainingEmpty <= 0) {
+    return 0;
+  }
+  const budgetCap = Math.max(0, player.budget - (remainingEmpty - 1));
+  if (player.timeRemainingMs <= 0) {
+    return Math.min(budgetCap, 1);
+  }
+  return budgetCap;
+}
+
+/** Проверяет наличие дубликата по basePlayerId во всём составе (включая 12-го игрока Пандоры) */
+export function hasDuplicateBasePlayer(player: PlayerDraftState, basePlayerId: string): boolean {
+  for (const card of Object.values(player.slots)) {
+    if (card && card.basePlayerId === basePlayerId) {
+      return true;
+    }
+  }
+  if (player.pandoraCard && player.pandoraCard.basePlayerId === basePlayerId) {
+    return true;
+  }
+  return false;
+}
+
+/** Пересчитывает оптимальный состав игрока (11 из 11 или 11 из 12) */
+function recomputePlayerOptimalSquad(
+  player: PlayerDraftState,
+  useOptimalManager: boolean,
+): PlayerDraftState {
+  const allCards = getPlayerAllCards(player);
+  const optimalSquad = findOptimalSquadChemistry(allCards, player.formation, { useOptimalManager });
+  return {
+    ...player,
+    optimalSquad,
+  };
+}
+
+/** Создаёт пустое состояние игрока */
+function createInitialPlayerState(
+  side: PlayerSide,
+  name: string,
+  formation: FormationPreset,
+  settings: DraftSettings,
+): PlayerDraftState {
+  const slots: Record<string, DraftCard | null> = {};
+  for (const slot of formation.slots) {
+    slots[slot.slotId] = null;
+  }
+  const startingBudget = resolvePlayerStartingBudget(settings, side);
+
+  return {
+    side,
+    name,
+    startingBudget,
+    budget: startingBudget,
+    formation,
+    timeRemainingMs: Math.max(0, Math.round(settings.initialTimerSeconds * 1000)),
+    slots,
+    pandoraUsed: false,
+    pandoraCard: null,
+    pandoraOutcome: null,
+    optimalSquad: findOptimalSquadChemistry([], formation, {
+      useOptimalManager: settings.useOptimalManager,
+    }),
+  };
+}
+
+/** Распределяет 11 слотов схемы игрока по количеству пиков в раундах доски */
+function partitionSlotsByRoundCounts(
+  playerFormation: FormationPreset,
+  roundPickCounts: readonly number[],
+): string[][] {
+  const result: string[][] = [];
+  let cursor = 0;
+  for (const count of roundPickCounts) {
+    const slice = playerFormation.slots.slice(cursor, cursor + count).map((s) => s.slotId);
+    cursor += count;
+    result.push(slice);
+  }
+  return result;
+}
+
+export interface CreateDraftOptions {
+  settings?: Partial<DraftSettings>;
+  pack?: GeneratedDraftPack;
+  filters?: DraftPackFilters;
+  sourceCards?: readonly DraftCard[];
+  id?: string;
+  seed?: number;
+  now?: string;
+}
+
+/** Создаёт начальное авторитарное состояние новой партии драфта */
+export function createInitialDraftState(options: CreateDraftOptions = {}): DraftState {
+  const settings: DraftSettings = {
+    ...DEFAULT_DRAFT_SETTINGS,
+    ...options.settings,
+    ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
+  };
+
+  const redFormation = resolvePlayerFormation(settings, 'RED');
+  const blueFormation = resolvePlayerFormation(settings, 'BLUE');
+  // Основная схема доски (для структуры раундов) — общая или схема Красного
+  const formation = settings.useIndividualFormations
+    ? redFormation
+    : resolveFormation(settings.formationId);
+
+  const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
+  const pack =
+    options.pack ??
+    generateDraftPack(
+      formation,
+      {
+        ...options.filters,
+        ggTierGrading: settings.ggTierGrading,
+        tierCriteria: options.filters?.tierCriteria ?? settings.tierCriteria,
+        excludeUntradeableCards: settings.excludeUntradeableCards,
+        secondaryFormationId:
+          settings.useIndividualFormations && blueFormation.id !== redFormation.id
+            ? blueFormation.id
+            : undefined,
+        seed,
+      },
+      options.sourceCards,
+    );
+
+  const roundPickCounts = pack.rounds.map((r) => r.slotIds.length);
+  const redSlotsByRound = partitionSlotsByRoundCounts(redFormation, roundPickCounts);
+  const blueSlotsByRound = partitionSlotsByRoundCounts(blueFormation, roundPickCounts);
+
+  let rngState = seed >>> 0;
+  const rule = settings.roundStarterRule ?? 'ALTERNATE';
+
+  const rounds: DraftRoundState[] = pack.rounds.map((roundPack, roundIndex) => {
+    let starter: PlayerSide;
+    if (rule === 'ALWAYS_RED') {
+      starter = 'RED';
+    } else if (rule === 'ALWAYS_BLUE') {
+      starter = 'BLUE';
+    } else if (rule === 'RANDOM') {
+      const roll = nextDeterministicRandom(rngState);
+      rngState = roll.nextState;
+      starter = roll.value < 0.5 ? 'RED' : 'BLUE';
+    } else {
+      starter =
+        roundIndex % 2 === 0 ? settings.firstTurnSide : getOppositeSide(settings.firstTurnSide);
+    }
+
+    const turnTape = buildRoundTurnTape(
+      roundIndex,
+      { slotIds: roundPack.slotIds, requireGkFirstPick: roundPack.requireGkFirstPick },
+      starter,
+    );
+
+    return {
+      roundNumber: roundPack.roundNumber,
+      title: roundPack.title,
+      slotIds: [...roundPack.slotIds],
+      slotIdsBySide: {
+        RED: redSlotsByRound[roundIndex] ?? [...roundPack.slotIds],
+        BLUE: blueSlotsByRound[roundIndex] ?? [...roundPack.slotIds],
+      },
+      positions: [...roundPack.positions],
+      requireGkFirstPick: roundPack.requireGkFirstPick,
+      cards: [...roundPack.cards],
+      bannedCardIds: [],
+      pickedCardIds: {},
+      turnTape,
+    };
+  });
+
+  const now = options.now ?? new Date().toISOString();
+  const firstTurn = rounds[0]?.turnTape[0] ?? null;
+
+  return {
+    id: options.id ?? `draft-${seed}`,
+    createdAt: now,
+    updatedAt: now,
+    status: firstTurn ? 'IN_PROGRESS' : 'FINISHED',
+    settings,
+    controlMode: settings.initialControlMode,
+    isPaused: false,
+    clockAtMs: Date.parse(now),
+    formation,
+    rounds,
+    currentRoundIndex: 0,
+    currentStepIndex: 0,
+    currentTurn: firstTurn,
+    pendingSlotSelection: null,
+    players: {
+      RED: createInitialPlayerState('RED', settings.redName, redFormation, settings),
+      BLUE: createInitialPlayerState('BLUE', settings.blueName, blueFormation, settings),
+    },
+    pandoraPool: {
+      good: [...pack.pandoraPool.good],
+      weak: [...pack.pandoraPool.weak],
+    },
+    usedPandoraCardIds: [],
+    rngState,
+    actionLog: [],
+    history: [],
+    future: [],
+  };
+}
+
+/** Клонирование снимка состояния для Undo/Redo */
+function clonePlayerState(player: PlayerDraftState): PlayerDraftState {
+  return {
+    ...player,
+    slots: { ...player.slots },
+    optimalSquad: {
+      ...player.optimalSquad,
+      startingAssignments: player.optimalSquad.startingAssignments.map((item) => ({ ...item })),
+    },
+  };
+}
+
+function cloneRoundState(round: DraftRoundState): DraftRoundState {
+  return {
+    ...round,
+    slotIds: [...round.slotIds],
+    slotIdsBySide: round.slotIdsBySide
+      ? {
+          RED: [...round.slotIdsBySide.RED],
+          BLUE: [...round.slotIdsBySide.BLUE],
+        }
+      : undefined,
+    positions: [...round.positions],
+    cards: [...round.cards],
+    bannedCardIds: [...round.bannedCardIds],
+    pickedCardIds: { ...round.pickedCardIds },
+    turnTape: round.turnTape.map((step) => ({ ...step })),
+  };
+}
+
+function createSnapshot(state: DraftState, actionLabel?: string): DraftStateSnapshot {
+  const { status, rounds, currentRoundIndex, currentStepIndex, currentTurn, players,
+    usedPandoraCardIds, rngState, actionLog } = state;
+  return structuredClone({ status, rounds, currentRoundIndex, currentStepIndex, currentTurn,
+    players, usedPandoraCardIds, rngState, actionLog, actionLabel });
+}
+
+function fail(state: DraftState, error: DraftErrorCode, message: string): DraftActionResult {
+  return { ok: false, error, message, state };
+}
+
+/** Проверка прав доступа на выполнение игрового хода */
+export function canActorPerformTurnAction(
+  state: DraftState,
+  actor: ActionActor,
+): { allowed: boolean; reason?: DraftErrorCode; message?: string } {
+  if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
+    return {
+      allowed: false,
+      reason: 'DRAFT_FINISHED',
+      message: 'Драфт уже завершён.',
+    };
+  }
+
+  if (state.isPaused) {
+    return {
+      allowed: false,
+      reason: 'DRAFT_PAUSED',
+      message: 'Драфт поставлен на паузу.',
+    };
+  }
+
+  if (state.controlMode === 'HOST_ONLY') {
+    if (!actor.isHost) {
+      return {
+        allowed: false,
+        reason: 'UNAUTHORIZED_ACTION',
+        message: 'Включён режим ведущего (HOST_ONLY): ходы выполняет только хост.',
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (actor.actorSide !== state.currentTurn.side) {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_SIDE',
+      message: `Сейчас ход стороны ${state.currentTurn.side === 'RED' ? 'Красного' : 'Синего'}.`,
+    };
+  }
+
+  return { allowed: true };
+}
+
+/** Получить незаполненные слоты активного раунда для конкретного игрока */
+function getEmptySlotsForCurrentRound(state: DraftState, side: PlayerSide): FormationSlot[] {
+  const currentRound = state.rounds[state.currentRoundIndex];
+  if (!currentRound) {
+    return [];
+  }
+  const player = state.players[side];
+  const playerFormation = player.formation ?? state.formation;
+  const slotMap = new Map<string, FormationSlot>(
+    playerFormation.slots.map((slot) => [slot.slotId, slot]),
+  );
+
+  const targetSlotIds = currentRound.slotIdsBySide?.[side] ?? currentRound.slotIds;
+  const empty: FormationSlot[] = [];
+  for (const slotId of targetSlotIds) {
+    if (!player.slots[slotId]) {
+      const slot = slotMap.get(slotId);
+      if (slot) {
+        empty.push(slot);
+      }
+    }
+  }
+  return empty;
+}
+
+/** Возвращает доступность конкретной карты для пика в текущий ход */
+export function getCardPickability(
+  state: DraftState,
+  cardId: string,
+): {
+  allowed: boolean;
+  reason?: DraftErrorCode;
+  message?: string;
+  candidateSlots?: FormationSlot[];
+  representativeSlotIds?: string[];
+  isOutOfPosition?: boolean;
+} {
+  if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
+    return { allowed: false, reason: 'DRAFT_FINISHED', message: 'Драфт завершён.' };
+  }
+  if (state.currentTurn.type !== 'PICK') {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_PHASE',
+      message: 'Сейчас фаза бана, а не пика.',
+    };
+  }
+
+  const currentRound = state.rounds[state.currentRoundIndex]!;
+  const card = currentRound.cards.find((c) => c.id === cardId);
+  if (!card) {
+    return {
+      allowed: false,
+      reason: 'CARD_NOT_FOUND',
+      message: 'Карточка не найдена в текущем раунде.',
+    };
+  }
+  if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) {
+    return { allowed: false, reason: 'CARD_NOT_FOUND', message: 'Эта карта недоступна на трансферном рынке.' };
+  }
+  if (currentRound.bannedCardIds.includes(cardId)) {
+    return {
+      allowed: false,
+      reason: 'CARD_ALREADY_BANNED',
+      message: 'Карточка уже забанена.',
+    };
+  }
+  if (currentRound.pickedCardIds[cardId]) {
+    return {
+      allowed: false,
+      reason: 'CARD_ALREADY_PICKED',
+      message: 'Карточка уже выбрана.',
+    };
+  }
+
+  const side = state.currentTurn.side;
+  const player = state.players[side];
+
+  if (hasDuplicateBasePlayer(player, card.basePlayerId)) {
+    return {
+      allowed: false,
+      reason: 'DUPLICATE_BASE_PLAYER',
+      message: `Игрок ${card.name} уже есть в составе (запрет дубликатов).`,
+    };
+  }
+
+  // В раунде 1 первый пик строго вратарь (GK)
+  if (state.currentTurn.requiredPosition && !card.positions.includes(state.currentTurn.requiredPosition)) {
+    return {
+      allowed: false,
+      reason: 'GK_REQUIRED_FIRST',
+      message: `Первый пик этого раунда обязан закрывать позицию ${state.currentTurn.requiredPosition}.`,
+    };
+  }
+
+  // Жёсткое правило вратарей: в основных 11 слотах максимум 1 GK и GK нельзя ставить в поле (CB и т.д.)
+  const isPureGkCard = card.positions.length > 0 && card.positions.every((pos) => pos === 'GK');
+  const playerHasMainGk = Object.values(player.slots).some((c) =>
+    Boolean(c && c.positions.every((pos) => pos === 'GK')),
+  );
+
+  if (isPureGkCard && playerHasMainGk) {
+    return {
+      allowed: false,
+      reason: 'GK_LIMIT_REACHED',
+      message: 'Вратарь уже есть в составе — нельзя выбрать более одного вратаря (GK).',
+    };
+  }
+
+  if (player.timeRemainingMs <= 0 && card.tierCost > 1) {
+    return {
+      allowed: false,
+      reason: 'TIMER_EXPIRED_ONLY_1PT',
+      message: 'Время вышло (00:00): доступны только карточки тира 1 PT.',
+    };
+  }
+
+  const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
+  const budgetCap = Math.max(0, player.budget - (remainingEmpty - 1));
+  if (card.tierCost > budgetCap) {
+    return {
+      allowed: false,
+      reason: 'OUT_OF_BUDGET',
+      message: `Недостаточно бюджета с учётом резерва на оставшиеся слоты (макс. цена: ${budgetCap} PTS).`,
+    };
+  }
+
+  const emptyRoundSlots = getEmptySlotsForCurrentRound(state, side);
+  if (emptyRoundSlots.length === 0) {
+    return {
+      allowed: false,
+      reason: 'INVALID_SLOT',
+      message: 'В текущем раунде не осталось свободных слотов.',
+    };
+  }
+
+  // Вратарь может вставать ТОЛЬКО в слот GK; полевые игроки — ТОЛЬКО в полевые слоты
+  const roleCompatibleSlots = isPureGkCard
+    ? emptyRoundSlots.filter((slot) => slot.position === 'GK')
+    : emptyRoundSlots.filter((slot) => slot.position !== 'GK');
+
+  if (roleCompatibleSlots.length === 0) {
+    return {
+      allowed: false,
+      reason: isPureGkCard ? 'GK_LIMIT_REACHED' : 'GK_REQUIRED_FIRST',
+      message: isPureGkCard
+        ? 'Слот вратаря уже занят — вратаря нельзя поставить на полевую позицию.'
+        : 'Для оставшегося слота требуется вратарь (GK).',
+    };
+  }
+
+  const requiredPos = state.currentTurn.requiredPosition;
+  const nativeMatchingSlots = requiredPos
+    ? roleCompatibleSlots.filter((slot) => slot.position === requiredPos)
+    : roleCompatibleSlots.filter((slot) => card.positions.includes(slot.position));
+
+  const isOutOfPosition = nativeMatchingSlots.length === 0;
+  const candidateSlots = isOutOfPosition ? roleCompatibleSlots : nativeMatchingSlots;
+
+  const seenPositions = new Set<string>();
+  const representativeSlotIds: string[] = [];
+  for (const slot of candidateSlots) {
+    if (!seenPositions.has(slot.position)) {
+      seenPositions.add(slot.position);
+      representativeSlotIds.push(slot.slotId);
+    }
+  }
+
+  return {
+    allowed: true,
+    candidateSlots,
+    representativeSlotIds,
+    isOutOfPosition,
+  };
+}
+
+/** Проверяет, может ли указанная сторона открыть Ящик Пандоры в текущий момент */
+export function canOpenPandora(
+  state: DraftState,
+  side: PlayerSide,
+): { allowed: boolean; reason?: DraftErrorCode; message?: string } {
+  if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
+    return { allowed: false, reason: 'DRAFT_FINISHED', message: 'Драфт уже завершён.' };
+  }
+  if (state.isPaused) {
+    return { allowed: false, reason: 'DRAFT_PAUSED', message: 'Драфт на паузе.' };
+  }
+  if (state.pendingSlotSelection) {
+    return {
+      allowed: false,
+      reason: 'PENDING_SLOT_SELECTION',
+      message: 'Сначала выберите слот для выбранного мультипозиционного игрока.',
+    };
+  }
+  if (state.currentTurn.side !== side) {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_SIDE',
+      message: 'Ящик Пандоры можно открыть только в свой ход.',
+    };
+  }
+  if (state.currentTurn.type !== 'PICK') {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_PHASE',
+      message: 'Ящик Пандоры открывается в фазу пика до выбора карты.',
+    };
+  }
+
+  const player = state.players[side];
+  if (player.pandoraUsed) {
+    return {
+      allowed: false,
+      reason: 'PANDORA_ALREADY_USED',
+      message: 'Ящик Пандоры можно активировать только 1 раз на игрока.',
+    };
+  }
+
+  const lockOnTimeout = state.settings.lockPandoraOnTimeout ?? true;
+  if (lockOnTimeout && player.timeRemainingMs <= 0 && state.settings.pandoraCost > 1) {
+    return {
+      allowed: false,
+      reason: 'TIMER_EXPIRED_ONLY_1PT',
+      message: 'Время вышло (00:00): Ящик Пандоры заблокирован.',
+    };
+  }
+
+  const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
+  if (player.budget - state.settings.pandoraCost < remainingEmpty) {
+    return {
+      allowed: false,
+      reason: 'PANDORA_BUDGET_LOCKED',
+      message: `Недостаточно PTS для Ящика Пандоры: после траты ${state.settings.pandoraCost} PTS должно остаться минимум ${remainingEmpty} PTS.`,
+    };
+  }
+
+  const playerAlreadyHasGk = Object.values(player.slots).some((c) =>
+    Boolean(c && c.positions.every((pos) => pos === 'GK')),
+  );
+  const hasEligibleCard = state.remotePandoraAvailable ?? [...state.pandoraPool.good, ...state.pandoraPool.weak].some(
+    (card) =>
+      isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
+      !state.usedPandoraCardIds.includes(card.id) &&
+      !hasDuplicateBasePlayer(player, card.basePlayerId) &&
+      !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),
+  );
+  if (!hasEligibleCard) {
+    return {
+      allowed: false,
+      reason: 'PANDORA_POOL_EXHAUSTED',
+      message: 'В пуле Ящика Пандоры не осталось доступных уникальных карт.',
+    };
+  }
+
+  return { allowed: true };
+}
+
+/** Продвигает курсор шага и раунда вперёд после совершения бана или пика */
+function advanceTurnCursor(
+  rounds: readonly DraftRoundState[],
+  currentRoundIndex: number,
+  currentStepIndex: number,
+): {
+  status: 'IN_PROGRESS' | 'FINISHED';
+  currentRoundIndex: number;
+  currentStepIndex: number;
+  currentTurn: TurnStep | null;
+} {
+  const currentRound = rounds[currentRoundIndex]!;
+  if (currentStepIndex + 1 < currentRound.turnTape.length) {
+    const nextStepIndex = currentStepIndex + 1;
+    return {
+      status: 'IN_PROGRESS',
+      currentRoundIndex,
+      currentStepIndex: nextStepIndex,
+      currentTurn: currentRound.turnTape[nextStepIndex]!,
+    };
+  }
+
+  if (currentRoundIndex + 1 < rounds.length) {
+    const nextRoundIndex = currentRoundIndex + 1;
+    const nextRound = rounds[nextRoundIndex]!;
+    return {
+      status: 'IN_PROGRESS',
+      currentRoundIndex: nextRoundIndex,
+      currentStepIndex: 0,
+      currentTurn: nextRound.turnTape[0] ?? null,
+    };
+  }
+
+  return {
+    status: 'FINISHED',
+    currentRoundIndex,
+    currentStepIndex,
+    currentTurn: null,
+  };
+}
+
+function appendLog(
+  log: readonly DraftLogEntry[],
+  roundNumber: number,
+  actionType: DraftAction['type'],
+  message: string,
+  side?: PlayerSide,
+): DraftLogEntry[] {
+  return [
+    ...log,
+    {
+      id: `log-${log.length + 1}`,
+      timestamp: new Date().toISOString(),
+      roundNumber,
+      side,
+      actionType,
+      message,
+    },
+  ];
+}
+
+/** Фиксирует пик карточки в конкретный слот, обновляет бюджет, химию, историю и ход */
+function commitPickIntoSlot(
+  state: DraftState,
+  card: DraftCard,
+  slotId: string,
+): DraftActionResult {
+  const side = state.currentTurn!.side;
+  const snapshot = createSnapshot(state, `Пик: ${card.name} (${state.players[side].name})`);
+  const updatedRounds = state.rounds.map(cloneRoundState);
+  const round = updatedRounds[state.currentRoundIndex]!;
+  round.pickedCardIds[card.id] = side;
+
+  const currentPlayer = clonePlayerState(state.players[side]);
+  currentPlayer.budget -= card.tierCost;
+  currentPlayer.slots[slotId] = card;
+  const updatedPlayer = recomputePlayerOptimalSquad(
+    currentPlayer,
+    state.settings.useOptimalManager,
+  );
+
+  const cursor = advanceTurnCursor(updatedRounds, state.currentRoundIndex, state.currentStepIndex);
+  const slotLabel =
+    updatedPlayer.formation.slots.find((s) => s.slotId === slotId)?.label ?? slotId;
+  const nextLog = appendLog(
+    state.actionLog,
+    round.roundNumber,
+    'PICK_CARD',
+    `${updatedPlayer.name} выбрал ${card.name} (${card.tierCost} PTS) на слот ${slotLabel}`,
+    side,
+  );
+
+  const nextState: DraftState = {
+    ...state,
+    updatedAt: new Date().toISOString(),
+    status: cursor.status,
+    rounds: updatedRounds,
+    currentRoundIndex: cursor.currentRoundIndex,
+    currentStepIndex: cursor.currentStepIndex,
+    currentTurn: cursor.currentTurn,
+    pendingSlotSelection: null,
+    players: {
+      ...state.players,
+      [side]: updatedPlayer,
+    },
+    actionLog: nextLog,
+    history: [...state.history, snapshot].slice(-25),
+    future: [],
+  };
+
+  return { ok: true, state: nextState };
+}
+
+/**
+ * Чистый авторитарный редюсер драфта.
+ * Единая точка валидации и переходов для локального и сетевого режимов.
+ */
+export function applyDraftAction(
+  state: DraftState,
+  action: DraftAction,
+  actor: ActionActor,
+  nowMs?: number,
+): DraftActionResult {
+  const now = nowMs ?? Date.now();
+  let current = state;
+  if (nowMs !== undefined && !state.isPaused && state.currentTurn && state.status === 'IN_PROGRESS') {
+    const elapsed = Math.max(0, now - (state.clockAtMs ?? now));
+    current = reduceDraftAction(state, { type: 'TICK_TIMER', deltaMs: elapsed }, { isHost: true }).state;
+  }
+  const result = reduceDraftAction(current, action, actor);
+  if (!result.ok) return { ...result, state };
+  const next = result.state;
+  if (action.type === 'UNDO' && next.currentTurn) {
+    const side = next.currentTurn.side;
+    next.players[side].timeRemainingMs = Math.round(next.settings.initialTimerSeconds * 1000);
+  }
+  const label = next.history.at(-1)?.actionLabel;
+  const notice = action.type === 'UNDO'
+    ? 'Хост откатил последний ход: ' + (state.history.at(-1)?.actionLabel ?? '')
+    : action.type === 'TOGGLE_PAUSE' && next.isPaused !== state.isPaused
+      ? (next.isPaused ? 'Хост поставил драфт на паузу' : 'Хост возобновил драфт')
+      : null;
+  if (next === state && !notice) return result;
+  return { ...result, state: {
+    ...next,
+    clockAtMs: next.isPaused || !next.currentTurn ? null : now,
+    canUndo: next.history.length > 0,
+    canRedo: next.future.length > 0,
+    lastActionLabel: label,
+    hostNotice: notice ? { message: notice, at: now } : state.hostNotice,
+  } };
+}
+
+function reduceDraftAction(
+  state: DraftState,
+  action: DraftAction,
+  actor: ActionActor,
+): DraftActionResult {
+  switch (action.type) {
+    case 'SET_CONTROL_MODE': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Менять режим управления может только хост.');
+      }
+      const roundNumber = state.rounds[state.currentRoundIndex]?.roundNumber ?? 1;
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          controlMode: action.controlMode,
+          actionLog: appendLog(
+            state.actionLog,
+            roundNumber,
+            'SET_CONTROL_MODE',
+            `Режим управления переключён на ${action.controlMode === 'HOST_ONLY' ? 'Ведущий (HOST_ONLY)' : 'Игроки (PLAYERS)'}`,
+          ),
+        },
+      };
+    }
+
+    case 'TOGGLE_PAUSE': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Управлять паузой может только хост.');
+      }
+      if (state.status !== 'IN_PROGRESS') return fail(state, 'DRAFT_FINISHED', 'Драфт завершён.');
+      const nextPaused = action.paused ?? !state.isPaused;
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          isPaused: nextPaused,
+        },
+      };
+    }
+
+    case 'TICK_TIMER': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Таймер обновляется только на стороне хоста.');
+      }
+      if (state.status !== 'IN_PROGRESS' || state.isPaused || !state.currentTurn) {
+        return { ok: true, state };
+      }
+      const deltaMs = Math.max(0, action.deltaMs ?? 1000);
+      const activeSide = state.currentTurn.side;
+      const activePlayer = state.players[activeSide];
+      const nextTimeMs = Math.max(0, activePlayer.timeRemainingMs - deltaMs);
+
+      if (nextTimeMs === activePlayer.timeRemainingMs) {
+        return { ok: true, state };
+      }
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          players: {
+            ...state.players,
+            [activeSide]: {
+              ...activePlayer,
+              timeRemainingMs: nextTimeMs,
+            },
+          },
+        },
+      };
+    }
+
+    case 'UNDO': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Откат хода (Undo) доступен только хосту.');
+      }
+      if (state.history.length === 0) {
+        return fail(state, 'NOTHING_TO_UNDO', 'Нет действий для отката.');
+      }
+      const previousSnapshot = state.history[state.history.length - 1]!;
+      const currentSnapshot = createSnapshot(state, previousSnapshot.actionLabel);
+      const nextHistory = state.history.slice(0, -1);
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          ...previousSnapshot,
+          rounds: previousSnapshot.rounds.map(cloneRoundState),
+          players: {
+            RED: clonePlayerState(previousSnapshot.players.RED),
+            BLUE: clonePlayerState(previousSnapshot.players.BLUE),
+          },
+          usedPandoraCardIds: [...previousSnapshot.usedPandoraCardIds],
+          actionLog: [...previousSnapshot.actionLog],
+          pendingSlotSelection: null,
+          updatedAt: new Date().toISOString(),
+          history: nextHistory,
+          future: [...state.future, currentSnapshot],
+        },
+      };
+    }
+
+    case 'REDO': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Повтор хода (Redo) доступен только хосту.');
+      }
+      if (state.future.length === 0) {
+        return fail(state, 'NOTHING_TO_REDO', 'Нет действий для повтора.');
+      }
+      const nextSnapshot = state.future[state.future.length - 1]!;
+      const currentSnapshot = createSnapshot(state, nextSnapshot.actionLabel);
+      const nextFuture = state.future.slice(0, -1);
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          ...nextSnapshot,
+          rounds: nextSnapshot.rounds.map(cloneRoundState),
+          players: {
+            RED: clonePlayerState(nextSnapshot.players.RED),
+            BLUE: clonePlayerState(nextSnapshot.players.BLUE),
+          },
+          usedPandoraCardIds: [...nextSnapshot.usedPandoraCardIds],
+          actionLog: [...nextSnapshot.actionLog],
+          pendingSlotSelection: null,
+          updatedAt: new Date().toISOString(),
+          history: [...state.history, currentSnapshot].slice(-25),
+          future: nextFuture,
+        },
+      };
+    }
+
+    case 'BAN_CARD': {
+      const auth = canActorPerformTurnAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      if (state.pendingSlotSelection) {
+        return fail(
+          state,
+          'PENDING_SLOT_SELECTION',
+          'Сначала завершите выбор слота для мультипозиционной карточки.',
+        );
+      }
+      const turn = state.currentTurn!;
+      if (turn.type !== 'BAN') {
+        return fail(state, 'WRONG_TURN_PHASE', 'Сейчас фаза пика, а не бана.');
+      }
+
+      const round = state.rounds[state.currentRoundIndex]!;
+      const card = round.cards.find((c) => c.id === action.cardId);
+      if (!card) {
+        return fail(state, 'CARD_NOT_FOUND', 'Карточка не найдена в текущем раунде.');
+      }
+      if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) {
+        return fail(state, 'CARD_NOT_FOUND', 'Эта карта недоступна на трансферном рынке.');
+      }
+      if (round.bannedCardIds.includes(card.id)) {
+        return fail(state, 'CARD_ALREADY_BANNED', 'Эта карточка уже забанена.');
+      }
+      if (round.pickedCardIds[card.id]) {
+        return fail(state, 'CARD_ALREADY_PICKED', 'Нельзя забанить уже выбранную карточку.');
+      }
+
+      const snapshot = createSnapshot(state, `Бан: ${card.name} (${state.players[turn.side].name})`);
+      const updatedRounds = state.rounds.map(cloneRoundState);
+      updatedRounds[state.currentRoundIndex]!.bannedCardIds.push(card.id);
+
+      const cursor = advanceTurnCursor(updatedRounds, state.currentRoundIndex, state.currentStepIndex);
+      const playerName = state.players[turn.side].name;
+      const nextLog = appendLog(
+        state.actionLog,
+        round.roundNumber,
+        'BAN_CARD',
+        `${playerName} забанил ${card.name} (${card.tierCost} PTS)`,
+        turn.side,
+      );
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          status: cursor.status,
+          rounds: updatedRounds,
+          currentRoundIndex: cursor.currentRoundIndex,
+          currentStepIndex: cursor.currentStepIndex,
+          currentTurn: cursor.currentTurn,
+          pendingSlotSelection: null,
+          actionLog: nextLog,
+          history: [...state.history, snapshot].slice(-25),
+          future: [],
+        },
+      };
+    }
+
+    case 'PICK_CARD': {
+      const auth = canActorPerformTurnAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      if (state.pendingSlotSelection) {
+        return fail(
+          state,
+          'PENDING_SLOT_SELECTION',
+          'Ожидается выбор слота для ранее выбранной мультипозиционной карточки.',
+        );
+      }
+
+      const pickability = getCardPickability(state, action.cardId);
+      if (!pickability.allowed) {
+        return fail(state, pickability.reason!, pickability.message!);
+      }
+
+      const round = state.rounds[state.currentRoundIndex]!;
+      const card = round.cards.find((c) => c.id === action.cardId)!;
+      const candidateSlots = pickability.candidateSlots!;
+      const representativeSlotIds = pickability.representativeSlotIds!;
+
+      if (action.slotId) {
+        const chosenSlot = candidateSlots.find((s) => s.slotId === action.slotId);
+        if (!chosenSlot) {
+          return fail(
+            state,
+            'INVALID_SLOT',
+            `Слот ${action.slotId} недоступен для карточки ${card.name} в этом раунде.`,
+          );
+        }
+        return commitPickIntoSlot(state, card, chosenSlot.slotId);
+      }
+
+      if (representativeSlotIds.length === 1) {
+        return commitPickIntoSlot(state, card, representativeSlotIds[0]!);
+      }
+
+      return {
+        ok: true,
+        awaitingSlotSelection: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          pendingSlotSelection: {
+            side: state.currentTurn!.side,
+            cardId: card.id,
+            eligibleSlotIds: representativeSlotIds,
+            isOutOfPosition: Boolean(pickability.isOutOfPosition),
+          },
+        },
+      };
+    }
+
+    case 'SELECT_SLOT': {
+      const auth = canActorPerformTurnAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      if (!state.pendingSlotSelection) {
+        return fail(state, 'NO_PENDING_SLOT_SELECTION', 'Нет активного ожидания выбора слота.');
+      }
+
+      const pending = state.pendingSlotSelection;
+      const pickability = getCardPickability(state, pending.cardId);
+      if (!pickability.allowed) {
+        return fail(state, pickability.reason!, pickability.message!);
+      }
+
+      const chosenSlot = pickability.candidateSlots!.find((s) => s.slotId === action.slotId);
+      if (!chosenSlot) {
+        return fail(
+          state,
+          'INVALID_SLOT',
+          `Слот ${action.slotId} нельзя выбрать для текущей карточки.`,
+        );
+      }
+
+      const round = state.rounds[state.currentRoundIndex]!;
+      const card = round.cards.find((c) => c.id === pending.cardId)!;
+      return commitPickIntoSlot(state, card, chosenSlot.slotId);
+    }
+
+    case 'CANCEL_SLOT_SELECTION': {
+      const auth = canActorPerformTurnAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      if (!state.pendingSlotSelection) {
+        return fail(state, 'NO_PENDING_SLOT_SELECTION', 'Нет активного ожидания выбора слота.');
+      }
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          pendingSlotSelection: null,
+        },
+      };
+    }
+
+    case 'OPEN_PANDORA': {
+      const auth = canActorPerformTurnAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      const side = state.currentTurn!.side;
+      const check = canOpenPandora(state, side);
+      if (!check.allowed) {
+        return fail(state, check.reason!, check.message!);
+      }
+
+      const player = state.players[side];
+      const playerAlreadyHasGk = Object.values(player.slots).some((c) =>
+        Boolean(c && c.positions.every((pos) => pos === 'GK')),
+      );
+      const filterEligible = (pool: readonly DraftCard[]): DraftCard[] =>
+        pool.filter(
+          (card) =>
+            isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
+            !state.usedPandoraCardIds.includes(card.id) &&
+            !hasDuplicateBasePlayer(player, card.basePlayerId) &&
+            !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),
+        );
+
+      const eligibleGood = filterEligible(state.pandoraPool.good);
+      const eligibleWeak = filterEligible(state.pandoraPool.weak);
+
+      const roll1 = nextDeterministicRandom(state.rngState);
+      const wantsGood = roll1.value < state.settings.pandoraGoodChance;
+
+      let chosenOutcome: 'GOOD' | 'WEAK' = wantsGood ? 'GOOD' : 'WEAK';
+      let candidates = wantsGood ? eligibleGood : eligibleWeak;
+
+      if (candidates.length === 0) {
+        chosenOutcome = wantsGood ? 'WEAK' : 'GOOD';
+        candidates = wantsGood ? eligibleWeak : eligibleGood;
+      }
+
+      if (candidates.length === 0) {
+        return fail(
+          state,
+          'PANDORA_POOL_EXHAUSTED',
+          'В Ящике Пандоры не осталось карт без дубликатов.',
+        );
+      }
+
+      const roll2 = nextDeterministicRandom(roll1.nextState);
+      const pickedIndex = Math.floor(roll2.value * candidates.length);
+      const drawnCard = candidates[pickedIndex]!;
+
+      const snapshot = createSnapshot(state, `Пандора: ${drawnCard.name} (${player.name})`);
+      const nextPlayerBase = clonePlayerState(player);
+      nextPlayerBase.budget -= state.settings.pandoraCost;
+      nextPlayerBase.pandoraUsed = true;
+      nextPlayerBase.pandoraCard = drawnCard;
+      nextPlayerBase.pandoraOutcome = chosenOutcome;
+
+      const updatedPlayer = recomputePlayerOptimalSquad(
+        nextPlayerBase,
+        state.settings.useOptimalManager,
+      );
+
+      const roundNumber = state.rounds[state.currentRoundIndex]?.roundNumber ?? 1;
+      const nextLog = appendLog(
+        state.actionLog,
+        roundNumber,
+        'OPEN_PANDORA',
+        `${updatedPlayer.name} открыл Ящик Пандоры (${state.settings.pandoraCost} PTS) и получил 12-го игрока: ${drawnCard.name} (${drawnCard.ovr} OVR)`,
+        side,
+      );
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date().toISOString(),
+          players: {
+            ...state.players,
+            [side]: updatedPlayer,
+          },
+          usedPandoraCardIds: [...state.usedPandoraCardIds, drawnCard.id],
+          rngState: roll2.nextState,
+          actionLog: nextLog,
+          history: [...state.history, snapshot].slice(-25),
+          future: [],
+        },
+      };
+    }
+
+    default: {
+      const exhaustiveCheck: never = action;
+      return fail(state, 'UNAUTHORIZED_ACTION', `Неизвестное действие: ${String(exhaustiveCheck)}`);
+    }
+  }
+}

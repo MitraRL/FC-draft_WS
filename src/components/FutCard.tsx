@@ -1,0 +1,811 @@
+import { useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { Ban, Check, Coins, Lock, Sparkles } from 'lucide-react';
+import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from '@shared/leagueBadges';
+import { getSpecialDynamicImageUrl, supportsSpecialCardDetails } from '@shared/specialCardDetails';
+import {
+  buildFutDbAssetProxyUrl,
+  buildFutwizClubBadgeUrl,
+  buildFutwizLeagueLogoUrl,
+  buildFutwizNationFlagUrl,
+  buildLazyCardImageUrl,
+  estimateFaceStats,
+  migrateEaCardPortrait,
+  resolveCardShellId,
+  resolveKnownClubId,
+  resolveKnownNationId,
+} from '@shared/tierEngine';
+import type {
+  CardFaceStats,
+  CardShellId,
+  CardType,
+  ChemLinkType,
+  DraftCard,
+  PlayerSide,
+  Position,
+} from '@shared/types';
+import './FutCard.css';
+
+export type FutCardSize = 'board' | 'pitch' | 'mini' | 'modal' | 'preview';
+
+let portraitCacheRevision = 0;
+const portraitCacheListeners = new Set<() => void>();
+
+function subscribeToPortraitCache(listener: () => void): () => void {
+  portraitCacheListeners.add(listener);
+  return () => { portraitCacheListeners.delete(listener); };
+}
+
+function getPortraitCacheRevision(): number {
+  return portraitCacheRevision;
+}
+
+export function refreshCardPortraits(): void {
+  portraitCacheRevision++;
+  portraitCacheListeners.forEach((listener) => listener());
+}
+
+export type FutCardVisualState =
+  | 'available'
+  | 'waiting'
+  | 'picked-red'
+  | 'picked-blue'
+  | 'banned'
+  | 'locked';
+
+/** Чёткие русские названия для 5 типов карт (отдельно от rarityName / названия кампании) */
+export const CARD_TYPE_LABELS_RU: Record<CardType, string> = {
+  STANDARD: 'Золото',
+  TOTW: 'TOTW',
+  PROMO: 'Промо',
+  ICON: 'Кумир (ICON)',
+  HERO: 'Герой (HERO)',
+};
+
+interface ShellVisualConfig {
+  /** Светлая (золотая/мраморная) или тёмная палитра — определяет тёмные или светлые чернила прямо на щите */
+  isLightSurface: boolean;
+  ovrText: string;
+  posText: string;
+  nameText: string;
+  statValText: string;
+  statLblText: string;
+  emblemPrimary: string;
+  emblemSecondary: string;
+  svgTopColor: string;
+  svgMidColor: string;
+  svgBotColor: string;
+  svgStrokeColor: string;
+  accentHoverGlow: string;
+}
+
+/**
+ * Палитры щитов. Геометрия всех вариантов задана в FutCard.css.
+ */
+const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
+  gold_rare: {
+    isLightSurface: true,
+    ovrText: 'text-[#291d05] drop-shadow-[0_1px_0_rgba(255,248,200,0.65)]',
+    posText: 'text-[#3d2b08]',
+    nameText: 'text-[#261a05] drop-shadow-[0_1px_0_rgba(255,246,195,0.55)]',
+    statValText: 'text-[#261a05]',
+    statLblText: 'text-[#4d370d]',
+    emblemPrimary: '#3b2b0a',
+    emblemSecondary: '#b0892a',
+    svgTopColor: '#f5d77f',
+    svgMidColor: '#d1a337',
+    svgBotColor: '#bc8d28',
+    svgStrokeColor: '#fff2b8',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_16px_rgba(250,204,21,0.5)]',
+  },
+  gold_common: {
+    isLightSurface: true,
+    ovrText: 'text-[#2b1f07] drop-shadow-[0_1px_0_rgba(255,246,200,0.6)]',
+    posText: 'text-[#3f2e0a]',
+    nameText: 'text-[#261b06] drop-shadow-[0_1px_0_rgba(255,246,200,0.5)]',
+    statValText: 'text-[#261b06]',
+    statLblText: 'text-[#503a10]',
+    emblemPrimary: '#3b2b0a',
+    emblemSecondary: '#a8832c',
+    svgTopColor: '#e8cd82',
+    svgMidColor: '#c9a145',
+    svgBotColor: '#b38c34',
+    svgStrokeColor: '#f8e5a7',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_15px_rgba(234,179,8,0.45)]',
+  },
+  icon: {
+    isLightSurface: true,
+    ovrText: 'text-[#3b2d14] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    posText: 'text-[#54401d]',
+    nameText: 'text-[#31240f] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    statValText: 'text-[#2f230e]',
+    statLblText: 'text-[#624d26]',
+    emblemPrimary: '#4d3a18',
+    emblemSecondary: '#c7a454',
+    svgTopColor: '#fbf7eb',
+    svgMidColor: '#efe6cf',
+    svgBotColor: '#e2d2aa',
+    svgStrokeColor: '#d9be7b',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(245,223,166,0.62)]',
+  },
+  winter_wildcards_icon: {
+    isLightSurface: true,
+    ovrText: 'text-[#1c2b3a] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    posText: 'text-[#2b4257]',
+    nameText: 'text-[#182634] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    statValText: 'text-[#182634]',
+    statLblText: 'text-[#3a556e]',
+    emblemPrimary: '#1f3b54',
+    emblemSecondary: '#5bb4e5',
+    svgTopColor: '#f4f9fc',
+    svgMidColor: '#dcecf5',
+    svgBotColor: '#c3dfee',
+    svgStrokeColor: '#7dd3fc',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(125,211,252,0.62)]',
+  },
+  barclaysmen_icon: {
+    isLightSurface: true,
+    ovrText: 'text-[#1c2540] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    posText: 'text-[#2d3b66]',
+    nameText: 'text-[#18213a] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    statValText: 'text-[#18213a]',
+    statLblText: 'text-[#3c4d7a]',
+    emblemPrimary: '#1e2f5c',
+    emblemSecondary: '#60a5fa',
+    svgTopColor: '#f5f7ff',
+    svgMidColor: '#e2e8fa',
+    svgBotColor: '#cbd5f5',
+    svgStrokeColor: '#93c5fd',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(147,197,253,0.6)]',
+  },
+  totw: {
+    isLightSurface: false,
+    ovrText: 'text-[#fde047] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-[#fef08a] drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-[#fffbeb] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-[#fde047] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-[#e2cf9a]',
+    emblemPrimary: '#fde047',
+    emblemSecondary: '#b45309',
+    svgTopColor: '#262117',
+    svgMidColor: '#12100d',
+    svgBotColor: '#060607',
+    svgStrokeColor: '#f59e0b',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,191,36,0.55)]',
+  },
+  hero: {
+    isLightSurface: false,
+    ovrText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-fuchsia-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    statLblText: 'text-fuchsia-200/90',
+    emblemPrimary: '#f5d0fe',
+    emblemSecondary: '#c026d3',
+    svgTopColor: '#6d28d9',
+    svgMidColor: '#2e1065',
+    svgBotColor: '#1a0a2e',
+    svgStrokeColor: '#e879f9',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(217,70,239,0.58)]',
+  },
+  winter_wildcards: {
+    isLightSurface: false,
+    ovrText: 'text-[#e0f2fe] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-cyan-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-sky-200/90',
+    emblemPrimary: '#bae6fd',
+    emblemSecondary: '#0284c7',
+    svgTopColor: '#0284c7',
+    svgMidColor: '#0f2f4a',
+    svgBotColor: '#071422',
+    svgStrokeColor: '#7dd3fc',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(56,189,248,0.58)]',
+  },
+  winter_wildcards_hero: {
+    isLightSurface: false,
+    ovrText: 'text-cyan-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-fuchsia-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-fuchsia-200/90',
+    emblemPrimary: '#a5f3fc',
+    emblemSecondary: '#a855f7',
+    svgTopColor: '#3b82f6',
+    svgMidColor: '#4c1d95',
+    svgBotColor: '#0c152e',
+    svgStrokeColor: '#67e8f9',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(103,232,249,0.58)]',
+  },
+  thunderstruck: {
+    isLightSurface: false,
+    ovrText: 'text-[#fef08a] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-amber-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-[#fde68a] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-slate-200/90',
+    emblemPrimary: '#fde68a',
+    emblemSecondary: '#dc2626',
+    svgTopColor: '#7f1d1d',
+    svgMidColor: '#1e1b24',
+    svgBotColor: '#090b10',
+    svgStrokeColor: '#fbbf24',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,191,36,0.58)]',
+  },
+  thunderstruck_icon: {
+    isLightSurface: true,
+    ovrText: 'text-[#302318] drop-shadow-[0_1px_2px_rgba(255,255,255,0.7)]',
+    posText: 'text-[#302318]',
+    nameText: 'text-[#302318]',
+    statValText: 'text-[#302318]',
+    statLblText: 'text-[#493b29]',
+    emblemPrimary: '#fef3c7',
+    emblemSecondary: '#d97706',
+    svgTopColor: '#78350f',
+    svgMidColor: '#292014',
+    svgBotColor: '#0f0c07',
+    svgStrokeColor: '#fde68a',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(253,230,138,0.6)]',
+  },
+  barclaysmen: {
+    isLightSurface: false,
+    ovrText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-emerald-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-emerald-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-sky-100/90',
+    emblemPrimary: '#a7f3d0',
+    emblemSecondary: '#2563eb',
+    svgTopColor: '#1d4ed8',
+    svgMidColor: '#1e1b4b',
+    svgBotColor: '#091224',
+    svgStrokeColor: '#34d399',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(52,211,153,0.58)]',
+  },
+  ultimate_scream: {
+    isLightSurface: false,
+    ovrText: 'text-orange-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-rose-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-orange-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-rose-200/90',
+    emblemPrimary: '#fed7aa',
+    emblemSecondary: '#ea580c',
+    svgTopColor: '#9a3412',
+    svgMidColor: '#4c0519',
+    svgBotColor: '#120408',
+    svgStrokeColor: '#fb923c',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,146,60,0.58)]',
+  },
+  promo_live: {
+    isLightSurface: false,
+    ovrText: 'text-cyan-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    posText: 'text-sky-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
+    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    statLblText: 'text-sky-200/90',
+    emblemPrimary: '#bae6fd',
+    emblemSecondary: '#0284c7',
+    svgTopColor: '#0ea5e9',
+    svgMidColor: '#312e81',
+    svgBotColor: '#090f26',
+    svgStrokeColor: '#38bdf8',
+    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(56,189,248,0.58)]',
+  },
+};
+
+const SURNAME_PARTICLES = new Set([
+  'van',
+  'von',
+  'de',
+  'del',
+  'della',
+  'der',
+  'den',
+  'da',
+  'do',
+  'dos',
+  'das',
+  'di',
+  'la',
+  'le',
+  'lo',
+  'el',
+  'al',
+  'mac',
+  'mc',
+  'st',
+  'st.',
+  'san',
+  'santa',
+  'ben',
+  'bin',
+  'o',
+]);
+
+function getInitials(name: string): string {
+  const parts = name.trim().split(/\s+/);
+  if (parts.length === 1) {
+    return parts[0]!.slice(0, 2).toUpperCase();
+  }
+  return `${parts[0]![0] ?? ''}${parts[parts.length - 1]![0] ?? ''}`.toUpperCase();
+}
+
+/**
+ * Аккуратное сокращение имени для полосы карточки EA FC:
+ * сохраняет составные фамилии (`Micky van de Ven` -> `van de Ven`,
+ * `Edwin van der Sar` -> `van der Sar`, `Alexis Mac Allister` -> `Mac Allister`, `Kim Min Jae` -> `Min Jae`).
+ */
+export function getShortPlayerName(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length <= 1) return name.trim();
+
+  let startIdx = parts.length - 1;
+  while (startIdx > 0) {
+    const prevWord = parts[startIdx - 1]!.toLowerCase();
+    const curWord = parts[startIdx]!;
+    if (SURNAME_PARTICLES.has(prevWord) || (curWord.length <= 3 && startIdx === parts.length - 1)) {
+      startIdx -= 1;
+    } else {
+      break;
+    }
+  }
+
+  if (startIdx === 0 && parts.length > 2) {
+    return parts.slice(1).join(' ');
+  }
+  return parts.slice(startIdx).join(' ');
+}
+
+const POSITION_LABELS_RU: Record<Position, string> = {
+  GK: 'ВРТ', CB: 'ЦЗ', LB: 'ЛЗ', RB: 'ПЗ', CDM: 'ЦОП', CM: 'ЦП',
+  CAM: 'ЦАП', LM: 'ЛП', RM: 'ПП', LW: 'ЛВ', RW: 'ПВ', ST: 'ФРВ',
+};
+
+export function getPositionLabel(position: Position): string {
+  return POSITION_LABELS_RU[position];
+}
+
+export function getCardStats(card: DraftCard) {
+  const primary = card.positions[0] ?? 'ST';
+  const stats: CardFaceStats | undefined = (card.statsEstimated ? undefined : card.stats) ??
+    (card.cardType === 'STANDARD' ? estimateFaceStats(card.ovr, primary) : undefined);
+  const labels = primary === 'GK'
+    ? ['НЫР', 'ИГР', 'ВЫБ', 'РЕФ', 'СКР', 'ПОЗ']
+    : ['СКР', 'УД', 'ПРД', 'ДРБ', 'ЗАЩ', 'ФИЗ'];
+  const values = [stats?.pac, stats?.sho, stats?.pas, stats?.dri, stats?.def, stats?.phy];
+  return values.map((value, index) => ({ label: labels[index]!, value: value ?? '—' }));
+}
+
+export function getCardPlayStylesPlus(card: DraftCard): string[] {
+  const { playStylePlus } = card as DraftCard & { playStylePlus?: string | string[] };
+  const names = Array.isArray(playStylePlus) ? playStylePlus : [playStylePlus];
+  return names.filter((name): name is string => typeof name === 'string' && name.trim().length > 0);
+}
+
+const priceFormatter = new Intl.NumberFormat('ru-RU');
+const compactPriceFormatter = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
+
+/**
+ * Разрешает URL портрета или ассета EA FC 27 / FUT-DB для Electron, браузера друга и Vite dev.
+ */
+export function resolveCardImageUrl(
+  imageUrl?: string,
+  sourceImageUrl?: string,
+): string | undefined {
+  if (!imageUrl) {
+    return sourceImageUrl;
+  }
+
+  const isElectron = typeof window !== 'undefined' && Boolean(window.electronBridge);
+  const isViteDev = typeof window !== 'undefined' && !isElectron && (window.location.port === '5173' || window.location.hostname.endsWith('.github.io') || new URLSearchParams(window.location.search).has('room'));
+
+  const futDbMatch = imageUrl.match(/^\/api\/futdb\/(player|club|nation|league)-image\/(.+)$/);
+  if (futDbMatch) {
+    const kind = futDbMatch[1] as 'player' | 'club' | 'nation' | 'league';
+    const encodedId = futDbMatch[2]!;
+    if (isElectron) {
+      return `fc-card://futdb-${kind}/${encodedId}`;
+    }
+    if (isViteDev) {
+      if (sourceImageUrl) return sourceImageUrl;
+      const id = decodeURIComponent(encodedId);
+      if (kind === 'club') return buildFutwizClubBadgeUrl(id);
+      if (kind === 'nation') return buildFutwizNationFlagUrl(id);
+      if (kind === 'league') return buildFutwizLeagueLogoUrl(id);
+      return undefined;
+    }
+    return imageUrl;
+  }
+
+  if (imageUrl.startsWith('/api/card-image/')) {
+    const encodedId = imageUrl.slice('/api/card-image/'.length);
+    if (isElectron) {
+      return `fc-card://image/${encodedId}`;
+    }
+    if (isViteDev && sourceImageUrl) {
+      return sourceImageUrl;
+    }
+    return imageUrl;
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'file:' &&
+    imageUrl.startsWith('/cards/')
+  ) {
+    return `.${imageUrl}`;
+  }
+
+  return imageUrl;
+}
+
+/** Разрешает URL флага нации, эмблемы клуба и логотипа лиги (с приоритетом официальных EA URLs из JSON карты) */
+export function resolveCardEmblemUrls(card: DraftCard): {
+  nationUrl?: string;
+  clubUrl?: string;
+  leagueUrl?: string;
+} {
+  const rawNation =
+    card.nationImageUrl ??
+    (card.futdbNationId
+      ? buildFutDbAssetProxyUrl('nation', card.futdbNationId)
+      : (() => {
+          const known = resolveKnownNationId(card.nationName);
+          return known ? buildFutDbAssetProxyUrl('nation', known) : undefined;
+        })());
+
+  // Для ICON и HERO вместо клубной эмблемы рендерится фирменный SVG-герб FC 27
+  const rawClub =
+    card.cardType === 'ICON' || card.cardType === 'HERO'
+      ? undefined
+      : card.clubImageUrl ??
+        (card.futdbClubId
+          ? buildFutDbAssetProxyUrl('club', card.futdbClubId)
+          : (() => {
+              const known = resolveKnownClubId(card.clubName);
+              return known ? buildFutDbAssetProxyUrl('club', known) : undefined;
+            })());
+
+  const badgeCard = migrateLeagueBadge(card);
+  const leagueKey = getLeagueBadgeKey(badgeCard);
+
+  return {
+    nationUrl: resolveCardImageUrl(rawNation, card.nationSourceImageUrl),
+    clubUrl: rawClub ? resolveCardImageUrl(rawClub, card.clubSourceImageUrl) : undefined,
+    leagueUrl: resolveCardImageUrl(
+      badgeCard.leagueImageUrl,
+      badgeCard.leagueSourceImageUrl ?? (leagueKey ? getPublicLeagueBadgeUrl(leagueKey) : undefined),
+    ),
+  };
+}
+
+/** Фирменный SVG-герб Кумира (ICON) в стиле EA FC 27 — без текстового кружка «ICN» */
+function Fc27IconCrest({
+  primary,
+  secondary,
+  className,
+}: {
+  primary: string;
+  secondary: string;
+  className: string;
+}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      aria-label="Кумир EA FC 27"
+      role="img"
+    >
+      <path
+        d="M12 2.2 L20.5 6.4 L19.2 15.8 L12 21.8 L4.8 15.8 L3.5 6.4 Z"
+        fill={secondary}
+        fillOpacity="0.22"
+        stroke={primary}
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M12 5.4 L14.2 10 L18.2 10.4 L15 13.4 L15.8 17.5 L12 15.4 L8.2 17.5 L9 13.4 L5.8 10.4 L9.8 10 Z"
+        fill={primary}
+      />
+    </svg>
+  );
+}
+
+/** Фирменный SVG-герб Героя (HERO) в стиле EA FC 27 */
+function Fc27HeroCrest({
+  primary,
+  secondary,
+  className,
+}: {
+  primary: string;
+  secondary: string;
+  className: string;
+}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      aria-label="Герой EA FC 27"
+      role="img"
+    >
+      <path
+        d="M12 2.2 L20.2 5.6 L19.4 14.5 C19.1 17.8 16.3 20.3 12 21.8 C7.7 20.3 4.9 17.8 4.6 14.5 L3.8 5.6 Z"
+        fill={secondary}
+        fillOpacity="0.32"
+        stroke={primary}
+        strokeWidth="1.7"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M13.2 5.8 L7.8 13 L11.7 13 L10.6 18.4 L16.4 11 L12.4 11 Z"
+        fill={primary}
+      />
+    </svg>
+  );
+}
+
+function Emblem({ src, label, abbreviation, league = false }: {
+  src?: string; label: string; abbreviation?: string; league?: boolean;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (src && src !== failedSrc) {
+    return <img className={league ? 'fc-card__league-logo' : undefined} src={src} alt={label} title={label} loading="lazy" onError={() => setFailedSrc(src)} />;
+  }
+  if (league) return <span aria-hidden="true" />;
+  return <span className="fc-card__emblem-fallback" title={label} aria-label={label}>{abbreviation || getInitials(label) || '—'}</span>;
+}
+
+const LINK_LABELS: Record<ChemLinkType, { label: string; color: string }> = {
+  club: { label: 'Клуб', color: 'bg-emerald-500/95 text-slate-950' },
+  league: { label: 'Лига', color: 'bg-sky-400/95 text-slate-950' },
+  nation: { label: 'Нация', color: 'bg-amber-400/95 text-slate-950' },
+  icon: { label: 'Кумир', color: 'bg-[#f5dfa6] text-slate-950' },
+};
+
+export interface FutCardProps {
+  showGgRating?: boolean;
+  card: DraftCard;
+  size?: FutCardSize;
+  visualState?: FutCardVisualState;
+  /** Ромбы сыгранности 0..3 (для карточек на тактическом поле) */
+  chemistry?: 0 | 1 | 2 | 3;
+  inPosition?: boolean;
+  /** Подсветка линков при наведении на кандидата на доске */
+  highlightLinks?: ChemLinkType[];
+  /** Метка стороны владельца при пике */
+  pickedBySide?: PlayerSide;
+  /** Подпись причины блокировки (для tooltip / aria) */
+  disabledReason?: string;
+  onClick?: () => void;
+  onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
+  onMouseLeave?: () => void;
+}
+
+export function FutCard({
+  showGgRating = true,
+  card,
+  size = 'board',
+  visualState = 'available',
+  chemistry,
+  inPosition = true,
+  highlightLinks,
+  pickedBySide,
+  disabledReason,
+  onClick,
+  onMouseEnter,
+  onMouseLeave,
+}: FutCardProps) {
+  const [portraitFailed, setPortraitFailed] = useState(false);
+  const [failedShellSrc, setFailedShellSrc] = useState<string>();
+  const shellId = resolveCardShellId(card);
+  const shellConfig = SHELL_CONFIGS[shellId] ?? SHELL_CONFIGS.gold_rare;
+  const shellSrc = card.rarityId !== undefined
+    ? `./shells/rarity-${card.rarityId}.png`
+    : `./shells/${shellId}.png`;
+  const portraitCard = migrateEaCardPortrait(card);
+  const hasDynamicPhotoSource = portraitCard.specialImageIsDynamic === true &&
+    Boolean(getSpecialDynamicImageUrl(portraitCard));
+  const useEaPortraitProxy = portraitCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
+    portraitCard.imageKind === 'PORTRAIT' &&
+    portraitCard.sourceImageUrl?.startsWith('https://ratings-images-prod.pulse.ea.com/FC27/');
+  const portraitRevision = useSyncExternalStore(subscribeToPortraitCache, getPortraitCacheRevision);
+  const portraitUrl = resolveCardImageUrl(
+    useEaPortraitProxy ? buildLazyCardImageUrl(card.id) : portraitCard.imageUrl,
+    portraitCard.sourceImageUrl,
+  );
+  const resolvedPortraitSrc = portraitUrl &&
+    /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(portraitUrl)
+    ? `${portraitUrl}?v=fc27&r=${portraitRevision}`
+    : portraitUrl;
+
+  useEffect(() => setPortraitFailed(false), [resolvedPortraitSrc]);
+
+  const hasPortrait = Boolean(resolvedPortraitSrc) && !portraitFailed;
+  const hasFullRender = hasPortrait && portraitCard.imageKind === 'FULL_CARD';
+  const { nationUrl, leagueUrl, clubUrl } = resolveCardEmblemUrls(card);
+  const [primary = 'ST', ...alternates] = [...new Set(card.positions)];
+  const displayedAlternates = primary === 'GK' ? [] : alternates.slice(0, 3);
+  const playStyles = getCardPlayStylesPlus(card);
+  const showStars = (card.skillMoves ?? 0) > 0 && (card.weakFoot ?? 0) > 0;
+  const displayName = getShortPlayerName(card.name);
+  const displayNameSize = Math.min(11.25, 137 / Math.max(1, displayName.length));
+  const isMini = size === 'mini';
+  const isBoard = size === 'board';
+  const isDetail = size === 'preview' || size === 'modal';
+  const isClickable = isBoard && visualState === 'available' && Boolean(onClick);
+  const isBanned = isMini || (isBoard && visualState === 'banned');
+  const owner = pickedBySide ?? (visualState === 'picked-red' ? 'RED' : visualState === 'picked-blue' ? 'BLUE' : undefined);
+  const isLocked = isBoard && visualState === 'locked';
+  const hasHighlight = Boolean(highlightLinks?.length);
+  const gg = showGgRating && Number.isFinite(card.ggRating) ? card.ggRating?.toFixed(1) : undefined;
+  const hasPrice = card.coinPrice > 0;
+  const fullPrice = hasPrice ? priceFormatter.format(card.coinPrice) : '';
+  const price = isDetail || card.coinPrice < 1000 ? fullPrice : compactPriceFormatter.format(card.coinPrice);
+  const stateClasses = isBanned
+    ? 'opacity-55 grayscale'
+    : owner === 'RED'
+      ? 'opacity-75 drop-shadow-[0_0_10px_rgba(244,63,94,0.8)]'
+      : owner === 'BLUE'
+        ? 'opacity-75 drop-shadow-[0_0_10px_rgba(56,189,248,0.8)]'
+        : isLocked
+          ? 'opacity-45 grayscale-[60%]'
+          : hasHighlight
+            ? 'z-20 scale-110 drop-shadow-[0_0_16px_rgba(52,211,153,0.95)]'
+            : size === 'pitch' && !inPosition
+              ? 'opacity-85 grayscale-[35%]'
+              : '';
+
+  const appearance = {
+    '--fc-top': shellConfig.svgTopColor,
+    '--fc-mid': shellConfig.svgMidColor,
+    '--fc-bottom': shellConfig.svgBotColor,
+    '--fc-border': shellConfig.svgStrokeColor,
+    '--fc-name-size': `${displayNameSize}cqw`,
+    '--fc-shield-mask': `url("${new URL(shellSrc, document.baseURI).href}")`,
+  } as CSSProperties;
+  const portrait = hasPortrait ? (
+    <img
+      src={resolvedPortraitSrc}
+      alt={card.name}
+      loading={isDetail ? 'eager' : 'lazy'}
+      onError={() => setPortraitFailed(true)}
+    />
+  ) : (
+    <span className={`fc-card__initials ${shellConfig.nameText}`}>{getInitials(card.name)}</span>
+  );
+
+  return (
+    <div
+      data-card-size={size}
+      data-card-id={card.id}
+      role={isBoard ? 'button' : undefined}
+      tabIndex={isClickable ? 0 : undefined}
+      aria-disabled={isBoard ? !isClickable : undefined}
+      aria-label={isBoard ? `${card.name}, ${card.ovr}, ${getPositionLabel(primary)}` : undefined}
+      title={disabledReason ?? card.name}
+      onClick={isClickable ? onClick : undefined}
+      onKeyDown={isClickable ? (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onClick?.();
+        }
+      } : undefined}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      style={appearance}
+      className={`fc-card ${stateClasses} ${isClickable ? `cursor-pointer hover:z-10 hover:-translate-y-0.5 ${shellConfig.accentHoverGlow}` : ''}`}
+    >
+      <div className={`fc-card__face ${shellConfig.isLightSurface ? 'fc-card__face--light' : ''} ${card.cardType !== 'STANDARD' ? 'fc-card__face--special' : ''}`}>
+        {hasFullRender ? (
+          <div className="fc-card__provided-render">{portrait}</div>
+        ) : (
+          <>
+            {shellSrc !== failedShellSrc ? (
+              <img
+                className="fc-card__shield"
+                src={shellSrc}
+                alt=""
+                decoding="async"
+                onError={() => setFailedShellSrc(shellSrc)}
+              />
+            ) : (
+              <div className="fc-card__shield-fallback" aria-hidden="true" />
+            )}
+            <div className={`fc-card__portrait${hasDynamicPhotoSource ? ' fc-card__portrait--dynamic' : ''}`}>{portrait}</div>
+            {!isMini && (
+              <>
+                <div className="fc-card__rating">
+                  <strong className={shellConfig.ovrText}>{card.ovr}</strong>
+                  <span className={shellConfig.posText}>{getPositionLabel(primary)}</span>
+                </div>
+                {(displayedAlternates.length > 0 || card.foot || showStars) && (
+                  <div className="fc-card__traits">
+                    {displayedAlternates.map((position) => <span key={position}>{getPositionLabel(position)}</span>)}
+                    {(card.foot || showStars) && (
+                      <div className="fc-card__technique">
+                        {card.foot && <span title="Рабочая нога">{card.foot === 'Left' ? 'Л' : 'П'}</span>}
+                        {showStars && <span title="Финты и слабая нога">{card.skillMoves}★{card.weakFoot}</span>}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {playStyles.length > 0 && (
+                  <span className="fc-card__play-style" title={`PlayStyle+ · ${playStyles.join(', ')}`}>
+                    <Sparkles aria-label="PlayStyle+" />
+                  </span>
+                )}
+                <p className={`fc-card__name ${shellConfig.nameText}`} title={card.name}>{displayName}</p>
+                <div
+                  className="fc-card__stats"
+                  title={supportsSpecialCardDetails(card) && !card.stats
+                    ? 'Источник не предоставил характеристики этой версии'
+                    : undefined}
+                >
+                  {getCardStats(card).map(({ label, value }) => (
+                    <div key={label}>
+                      <span className={shellConfig.statLblText}>{label}</span>
+                      <strong className={shellConfig.statValText}>{value}</strong>
+                    </div>
+                  ))}
+                </div>
+                <div className="fc-card__emblems">
+                  <Emblem src={nationUrl} label={card.nationName} abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined} />
+                  <Emblem src={leagueUrl} label={card.leagueName} league />
+                  {card.cardType === 'ICON' ? (
+                    <Fc27IconCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
+                  ) : card.cardType === 'HERO' ? (
+                    <Fc27HeroCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
+                  ) : (
+                    <Emblem src={clubUrl} label={card.clubName} />
+                  )}
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {isBanned && (
+          <span className="fc-card__status bg-rose-700 text-white"><Ban aria-hidden="true" />{!isMini && 'БАН'}</span>
+        )}
+        {!isBanned && isBoard && owner && (
+          <span className={`fc-card__status text-white ${owner === 'RED' ? 'bg-rose-700' : 'bg-sky-700'}`}>
+            <Check aria-hidden="true" />{owner === 'RED' ? 'КРАСН.' : 'СИНИЙ'}
+          </span>
+        )}
+        {isLocked && !owner && (
+          <span className="fc-card__lock"><Lock aria-label="Недоступна" /></span>
+        )}
+        {chemistry !== undefined && (
+          <div className={`fc-card__chemistry ${inPosition ? '' : 'fc-card__chemistry--out'}`} title={`Сыгранность: ${chemistry}/3`}>
+            {[0, 1, 2].map((index) => <span key={index} data-filled={index < chemistry} />)}
+          </div>
+        )}
+        {hasHighlight && (
+          <div className="absolute -top-2 left-1/2 z-10 flex -translate-x-1/2 gap-0.5 whitespace-nowrap">
+            {highlightLinks?.slice(0, 3).map((link) => (
+              <span key={link} className={`rounded px-1 text-[8px] font-bold ${LINK_LABELS[link].color}`}>
+                {LINK_LABELS[link].label}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+      {!isMini && (gg || hasPrice) && (
+        <div className="fc-card__market">
+          {gg && (
+            <span className="fc-card__gg" title={`GG-рейтинг ${gg}`}>
+              {card.ggBestPosition ? getPositionLabel(card.ggBestPosition) : 'GG'} {gg}
+            </span>
+          )}
+          {hasPrice && (
+            <span className="fc-card__price" title={`${fullPrice} монет`}>
+              <Coins aria-hidden="true" /> {price}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

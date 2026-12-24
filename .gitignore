@@ -1,0 +1,34 @@
+# Зависимости и сборки
+node_modules/
+dist/
+dist-electron/
+release/
+
+# Временные папки и локальные архивы
+.tmp/
+_archive_from_parent/
+_recovered/
+
+# Переменные окружения и секреты (пример .env.example разрешён)
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Локальные кэши изображений, портретов и пользовательские конфиги с ключами
+/cards_cache/
+/data/
+/public/cards_cache/
+cloudflared.exe
+*.sqlite
+*.db
+
+# Крупные локальные дампы метаданных (не нужны для веб-сборки и тестов)
+/futgg_fc27_dump.json
+/futgg_ggr_map.json
+
+# Логи и системный мусор
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,87 @@
+{
+  "items": [
+    {
+      "id": 231747,
+      "commonName": "Kylian Mbappé",
+      "overallRating": 92,
+      "position": { "shortLabel": "ST" },
+      "alternatePositions": [{ "shortLabel": "LW" }, { "shortLabel": "CF" }],
+      "team": { "id": 243, "label": "Real Madrid" },
+      "league": { "id": 53, "label": "LALIGA EA SPORTS" },
+      "nationality": { "id": 18, "label": "Франция" },
+      "rarity": { "name": "Gold Rare" },
+      "coinPrice": 1850000
+    },
+    {
+      "eaId": 50583254,
+      "basePlayerEaId": 252371,
+      "name": "Jude Bellingham",
+      "overall": 93,
+      "position": "CM",
+      "alternativePositions": ["CAM"],
+      "club": { "eaId": 243, "name": "Real Madrid" },
+      "league": { "eaId": 53, "name": "LALIGA EA SPORTS" },
+      "nation": { "eaId": 14, "name": "Англия" },
+      "rarity": { "name": "TOTY", "isIcon": false, "isHero": false },
+      "price": { "ps": 3400000, "pc": 3950000 }
+    },
+    {
+      "resource_id": "icon_zidane_94",
+      "base_id": "zidane",
+      "player_name": "Zinédine Zidane",
+      "rating": 94,
+      "position": "CAM",
+      "alt_positions": "CM",
+      "club_name": "ICON",
+      "league_name": "ICONS",
+      "nation_id": "fr",
+      "nation_name": "Франция",
+      "revision": "Icon",
+      "ps_price": "4.5M"
+    },
+    {
+      "resource_id": "hero_lucio_92",
+      "base_id": "lucio",
+      "player_name": "Lúcio",
+      "rating": 92,
+      "position": "CB",
+      "club_name": "FUT Hero",
+      "league_id": "bundesliga",
+      "league_name": "Bundesliga",
+      "nation_id": "br",
+      "nation_name": "Бразилия",
+      "revision": "FUT Hero",
+      "ps_price": "950K"
+    },
+    {
+      "id": "gk-raya-86",
+      "basePlayerId": "david_raya",
+      "name": "David Raya",
+      "ovr": 86,
+      "position": "GK",
+      "clubId": "ars",
+      "clubName": "Arsenal",
+      "leagueId": "epl",
+      "leagueName": "Premier League",
+      "nationId": "es",
+      "nationName": "Испания",
+      "cardType": "STANDARD",
+      "coinPrice": 32000
+    },
+    {
+      "id": "lb-robinson-83",
+      "basePlayerId": "antonee_robinson",
+      "name": "Antonee Robinson",
+      "ovr": 83,
+      "position": "LWB",
+      "clubId": "ful",
+      "clubName": "Fulham",
+      "leagueId": "epl",
+      "leagueName": "Premier League",
+      "nationId": "us",
+      "nationName": "США",
+      "cardType": "STANDARD",
+      "coinPrice": 7800
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { generateDraftPack } from '../shared/data/mockCards';
+import { BALANCED_GRADING, normalizeGgTierGrading, previewGgTierDistribution } from '../shared/engine/ggTierGrading';
+import { TIER_COSTS, type DraftCard } from '../shared/types';
+
+const cards = (JSON.parse(readFileSync('public/data/fc27_cards_db.json', 'utf8')) as { cards: DraftCard[] }).cards;
+
+it('поджимает соседние пороги с шагом 0.1 и нормирует положительные доли', () => {
+  const grading = normalizeGgTierGrading({ thresholds: [80, 80, 80, 80, 80], percentiles: [0, -1, 200, 1, 2, 3] }, 2);
+  expect(grading.thresholds).toEqual([80.2, 80.1, 80, 79.9, 79.8]);
+  expect(grading.percentiles.every(p => p > 0)).toBe(true);
+  expect(grading.percentiles.reduce((a, b) => a + b)).toBe(100);
+});
+
+it('считает уникальных игроков и исключает награды из предпросмотра', () => {
+  const card = { ...cards[0]!, positions: ['GK' as const], ggRating: 84.9, isTradeable: true, coinPrice: 1000 };
+  const rows = previewGgTierDistribution([card, { ...card, id: '2' }, { ...card, id: '3', isSbc: true }], BALANCED_GRADING, 'GK');
+  expect(rows[0]).toMatchObject({ uniquePlayers: 1, totalCards: 2, minGG: 84.9, maxGG: 84.9, criticalPool: true, lowPool: true });
+  expect(rows[1]?.examples).toHaveLength(0);
+});
+
+it('добирает недостающих игроков при пустых верхних корзинах и сохраняет порядок GG', () => {
+  const ggTierGrading = { ...BALANCED_GRADING, thresholds: [99, 98, 97, 96, 95] };
+  const pack = generateDraftPack('4-2-1-3', { ggTierGrading, seed: 42 }, cards);
+  for (const round of pack.rounds) {
+    expect(new Set(round.cards.map(card => card.basePlayerId)).size).toBe(30);
+    expect(round.cards.map(card => card.ggRating)).toEqual(round.cards.map(card => card.ggRating).sort((a,b) => b! - a!));
+    for (const tier of TIER_COSTS) expect(round.cards.filter(card => card.tierCost === tier)).toHaveLength(5);
+  }
+  expect(pack.pandoraPool.good.every(card => card.ggRating! >= 97)).toBe(true);
+});
+
+it('использует пользовательские доли по уникальным игрокам', () => {
+  const rows = previewGgTierDistribution(cards, { ...BALANCED_GRADING, mode: 'PERCENTILES', percentiles: [30, 10, 15, 15, 15, 15] }, 'CB');
+  expect(rows[0]!.uniquePlayers).toBeGreaterThan(previewGgTierDistribution(cards, { ...BALANCED_GRADING, mode: 'PERCENTILES' }, 'CB')[0]!.uniquePlayers);
+})

@@ -1,0 +1,75 @@
+{
+  "name": "ea-fc-27-fantasy-draft",
+  "version": "0.1.0",
+  "private": true,
+  "author": "EA FC 27 Fantasy Draft",
+  "description": "EA FC 27 Fantasy Draft — десктопное приложение для фэнтези-драфта составов",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "dev:electron": "node scripts/dev-electron.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build:web": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/build-electron.mjs",
+    "build:exe": "npm run build && node scripts/build-exe.mjs",
+    "build:exe:single": "npm run build && node scripts/build-exe.mjs --portable",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
+    "express": "^5.3.0",
+    "lucide-react": "^1.94.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.21",
+    "electron": "^35.0.2",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.1",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  },
+  "build": {
+    "appId": "com.eafc27.fantasydraft",
+    "productName": "EA FC 27 Fantasy Draft",
+    "asar": true,
+    "directories": {
+      "output": ".tmp/electron-builder"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "public/cards/**/*",
+      "public/shells/**/*",
+      "public/data/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "EA-FC-27-Fantasy-Draft-portable.exe"
+    }
+  }
+}

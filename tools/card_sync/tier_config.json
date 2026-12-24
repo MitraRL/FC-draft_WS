@@ -1,0 +1,35 @@
+{
+  "mode": "coinPrice",
+  "fallbackToOvrWhenPriceZero": true,
+  "pricePlatformPriority": ["ps", "console", "pc", "xb"],
+  "coinPriceThresholds": {
+    "15": 1500000,
+    "12": 600000,
+    "10": 220000,
+    "5": 60000,
+    "3": 15000,
+    "1": 0
+  },
+  "ovrThresholds": {
+    "15": 88,
+    "12": 86,
+    "10": 84,
+    "5": 81,
+    "3": 78,
+    "1": 75
+  },
+  "filters": {
+    "minOvr": 75,
+    "maxOvr": 99,
+    "excludeCardTypes": []
+  },
+  "download": {
+    "concurrency": 10,
+    "timeoutSeconds": 15,
+    "maxRetries": 3,
+    "retryBackoffSeconds": 1.0,
+    "skipExisting": true,
+    "convertToPng": true,
+    "userAgent": "EA-FC-27-Fantasy-Draft-CardSync/1.0"
+  }
+}
