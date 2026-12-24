@@ -28,6 +28,8 @@ cloudflared.exe
 /futgg_ggr_map.json
 
 # Логи и системный мусор
+__pycache__/
+*.pyc
 *.log
 npm-debug.log*
 .DS_Store
