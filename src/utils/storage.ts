@@ -1,5 +1,5 @@
 import { normalizeGgTierGrading } from '@shared/engine/ggTierGrading';
-import { FORMATIONS } from '@shared/formations';
+import { FORMATIONS, normalizeVetoPoolSize } from '@shared/formations';
 import {
   DEFAULT_OVR_TIER_THRESHOLDS,
   DEFAULT_TIER_THRESHOLDS,
@@ -1017,13 +1017,31 @@ export function mergeDraftSettings(
       ? partial.blueFormationId
       : formationId;
   const useIndividualFormations = Boolean(partial.useIndividualFormations);
+  const formationSelectionMode =
+    partial.formationSelectionMode === 'veto' || partial.formationSelectionMode === 'fixed'
+      ? partial.formationSelectionMode
+      : base.formationSelectionMode === 'veto'
+        ? 'veto'
+        : 'fixed';
+  const formationVetoPoolSize = normalizeVetoPoolSize(
+    partial.formationVetoPoolSize ?? base.formationVetoPoolSize,
+  );
+  const formationVetoFirstBan =
+    partial.formationVetoFirstBan === 'RED' ||
+    partial.formationVetoFirstBan === 'BLUE' ||
+    partial.formationVetoFirstBan === 'RANDOM'
+      ? partial.formationVetoFirstBan
+      : (base.formationVetoFirstBan ?? 'RANDOM');
   return {
     ...base,
     ...partial,
     ggTierGrading: normalizeGgTierGrading(partial.ggTierGrading ?? base.ggTierGrading),
-    formationId: useIndividualFormations ? redFormationId : formationId,
-    useIndividualFormations,
-    redFormationId: useIndividualFormations ? redFormationId : formationId,
-    blueFormationId: useIndividualFormations ? blueFormationId : formationId,
+    formationSelectionMode,
+    formationVetoPoolSize,
+    formationVetoFirstBan,
+    formationId: useIndividualFormations && formationSelectionMode !== 'veto' ? redFormationId : formationId,
+    useIndividualFormations: formationSelectionMode === 'veto' ? false : useIndividualFormations,
+    redFormationId: useIndividualFormations && formationSelectionMode !== 'veto' ? redFormationId : formationId,
+    blueFormationId: useIndividualFormations && formationSelectionMode !== 'veto' ? blueFormationId : formationId,
   };
 }

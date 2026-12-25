@@ -68,6 +68,8 @@ export interface DraftRoomServerOptions {
   recommendedCloudflaredDir: string;
   /** Коллбэк уведомления main-процесса Electron об обновлении статуса туннеля */
   onTunnelUpdated?: (tunnel: TunnelState) => void;
+  /** Источник актуальной локальной базы карт (для генерации раундов после фазы вето схем) */
+  getSourceCards?: () => readonly DraftCard[] | undefined;
 }
 
 /** Генерирует случайный 4-значный PIN комнаты (1000..9999) */
@@ -147,7 +149,8 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
     RED: calcRem('RED'),
     BLUE: calcRem('BLUE'),
   };
-  const turnSide = draft.currentTurn?.side ?? null;
+  const isVeto = draft.status === 'FORMATION_VETO';
+  const turnSide = isVeto ? null : (draft.currentTurn?.side ?? null);
   const turnEndsAt =
     draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide
       ? now + pausedRemainingMs[turnSide]
@@ -155,13 +158,16 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
 
   return {
     ...draft,
-    rounds: draft.rounds.map((round, idx) => ({
-      ...round,
-      cards:
-        idx === activeRoundIndex
-          ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(compactCardForNetwork))
-          : [],
-    })),
+    rounds: isVeto
+      ? []
+      : draft.rounds.map((round, idx) => ({
+          ...round,
+          cards:
+            idx === activeRoundIndex
+              ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(compactCardForNetwork))
+              : [],
+        })),
+    currentTurn: isVeto ? null : draft.currentTurn,
     players: {
       RED: { ...compactPlayerForNetwork(draft.players.RED), timeRemainingMs: pausedRemainingMs.RED },
       BLUE: { ...compactPlayerForNetwork(draft.players.BLUE), timeRemainingMs: pausedRemainingMs.BLUE },
@@ -174,9 +180,10 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
     canUndo: isSpectator ? false : (draft.canUndo ?? draft.history.length > 0),
     canRedo: isSpectator ? false : (draft.canRedo ?? draft.future.length > 0),
     lastActionLabel: isSpectator ? undefined : draft.lastActionLabel,
-    remotePandoraAvailable: isSpectator
-      ? false
-      : Boolean(draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed),
+    remotePandoraAvailable:
+      isSpectator || isVeto
+        ? false
+        : Boolean(draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed),
   };
 }
 
@@ -1334,7 +1341,8 @@ export class DraftRoomServer {
 
           this.draftState = createInitialDraftState({
             settings: startSettings,
-            pack: validatedPack,
+            pack: startSettings.formationSelectionMode === 'veto' ? undefined : validatedPack,
+            sourceCards: this.options.getSourceCards?.(),
             seed: payload?.seed ?? Date.now() % 1000000,
           });
           this.lobbyState.phase = 'DRAFTING';
@@ -1396,7 +1404,12 @@ export class DraftRoomServer {
             respond({ ok: false, error: 'UNAUTHORIZED_ACTION', message: 'Таймер управляется сервером.' });
             return;
           }
-          const result = applyDraftAction(this.draftState, action, actor, Date.now());
+          const hadRoundsBefore = this.draftState.rounds.length > 0;
+          const applyOptions =
+            this.draftState.status === 'FORMATION_VETO'
+              ? { sourceCards: this.options.getSourceCards?.() }
+              : undefined;
+          const result = applyDraftAction(this.draftState, action, actor, Date.now(), applyOptions);
           if (!result.ok) {
             respond({
               ok: false,
@@ -1406,8 +1419,23 @@ export class DraftRoomServer {
             return;
           }
 
+          if (!hadRoundsBefore && result.state.rounds.length > 0) {
+            for (const round of result.state.rounds) {
+              this.imageCache.registerCards(round.cards);
+              this.futDbAssetCache.registerCards(round.cards);
+            }
+            this.imageCache.registerCards(result.state.pandoraPool.good);
+            this.imageCache.registerCards(result.state.pandoraPool.weak);
+            this.futDbAssetCache.registerCards(result.state.pandoraPool.good);
+            this.futDbAssetCache.registerCards(result.state.pandoraPool.weak);
+          }
+
           this.draftState = result.state;
           this.lobbyState.controlMode = result.state.controlMode;
+          if (result.state.formation.id !== this.lobbyState.formationId) {
+            this.lobbyState.formationId = result.state.formation.id;
+            this.lobbyState.settings = result.state.settings;
+          }
           this.broadcastSnapshot();
           respond({
             ok: true,

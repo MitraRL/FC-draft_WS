@@ -41,6 +41,7 @@ import {
 } from '@shared/types';
 import { DraftStage } from './components/DraftStage';
 import { DraftSummary, MatchHistoryPanel } from './components/DraftSummary';
+import { FormationVetoStage } from './components/FormationVetoStage';
 import { LobbyScreen } from './components/LobbyScreen';
 import { SettingsStudio, type StudioTab } from './components/SettingsStudio';
 import { useDraftSession } from './hooks/useDraftSession';
@@ -1111,6 +1112,12 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [notice?.at]);
 
+  const showFormationVetoStage =
+    isDrafting &&
+    session.draft &&
+    session.draft.status === 'FORMATION_VETO' &&
+    Boolean(session.draft.formationVeto);
+
   const showSummaryScreen =
     isDrafting &&
     session.draft &&
@@ -1139,6 +1146,8 @@ export function App() {
           }}
           onOpenHistory={() => setHistoryModalOpen(true)}
         />
+      ) : showFormationVetoStage ? (
+        <FormationVetoStage session={session} />
       ) : showSummaryScreen ? (
         <DraftSummary
           draft={session.draft}

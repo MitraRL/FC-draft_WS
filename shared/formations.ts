@@ -259,3 +259,105 @@ export function resolveFormation(formation: FormationPreset | FormationId): Form
   }
   return formation;
 }
+
+/** Максимально возможное нечётное число схем в пуле вето (не меньше 1, для 5 схем -> 5) */
+export function getMaxOddFormationVetoPoolSize(availableCount = FORMATION_LIST.length): number {
+  const safeCount = Math.max(1, Math.floor(availableCount));
+  return safeCount % 2 === 1 ? safeCount : Math.max(1, safeCount - 1);
+}
+
+/** Доступные строго нечётные размеры пула схем для вето (из 3, 5, 7, 9 в пределах базы схем) */
+export function getAvailableVetoPoolSizes(availableCount = FORMATION_LIST.length): number[] {
+  const maxOdd = getMaxOddFormationVetoPoolSize(availableCount);
+  const candidates = [3, 5, 7, 9].filter((n) => n <= maxOdd);
+  if (candidates.length > 0) {
+    return candidates;
+  }
+  return [maxOdd];
+}
+
+/** Размер пула вето по умолчанию (5, либо максимально доступное нечётное >= 3) */
+export function getDefaultVetoPoolSize(availableCount = FORMATION_LIST.length): number {
+  const available = getAvailableVetoPoolSizes(availableCount);
+  if (available.includes(5)) {
+    return 5;
+  }
+  return available[available.length - 1] ?? 3;
+}
+
+/** Нормализует размер пула вето до строго нечётного числа в допустимых границах (минимум 3) */
+export function normalizeVetoPoolSize(
+  raw: number | undefined,
+  availableCount = FORMATION_LIST.length,
+): number {
+  const maxOdd = getMaxOddFormationVetoPoolSize(availableCount);
+  const minOdd = Math.min(3, maxOdd);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return getDefaultVetoPoolSize(availableCount);
+  }
+  let value = Math.round(raw);
+  if (value > maxOdd) value = maxOdd;
+  if (value < minOdd) value = minOdd;
+  if (value % 2 === 0) {
+    value = value - 1 >= minOdd ? value - 1 : Math.min(maxOdd, value + 1);
+  }
+  return value;
+}
+
+/** Короткая сводка линий и ключевых раундов формации для карточки вето */
+export function getFormationLineSummary(formationInput: FormationPreset | FormationId): {
+  defendersCount: number;
+  midfieldersCount: number;
+  attackersCount: number;
+  roundsCount: number;
+  flankTag: string;
+  compactSummary: string;
+} {
+  const preset = resolveFormation(formationInput);
+  const counts = new Map<string, number>();
+  for (const slot of preset.slots) {
+    counts.set(slot.position, (counts.get(slot.position) ?? 0) + 1);
+  }
+
+  const cb = counts.get('CB') ?? 0;
+  const lb = counts.get('LB') ?? 0;
+  const rb = counts.get('RB') ?? 0;
+  const cdm = counts.get('CDM') ?? 0;
+  const cm = counts.get('CM') ?? 0;
+  const cam = counts.get('CAM') ?? 0;
+  const lm = counts.get('LM') ?? 0;
+  const rm = counts.get('RM') ?? 0;
+  const lw = counts.get('LW') ?? 0;
+  const rw = counts.get('RW') ?? 0;
+  const st = counts.get('ST') ?? 0;
+
+  const defendersCount = cb + lb + rb;
+  const midfieldersCount = cdm + cm + cam + lm + rm;
+  const attackersCount = lw + rw + st;
+
+  const backLine = `GK+${cb}CB`;
+  const flankTag = lb > 0 && rb > 0 ? 'LB+RB' : lm > 0 && rm > 0 ? 'LM+RM' : 'Центр';
+
+  const midParts: string[] = [];
+  if (cdm > 0) midParts.push(cdm > 1 ? `${cdm} CDM` : 'CDM');
+  if (cm > 0) midParts.push(cm > 1 ? `${cm} CM` : 'CM');
+  if (cam > 0) midParts.push(cam > 1 ? `${cam} CAM` : 'CAM');
+
+  const attParts: string[] = [];
+  if (lw > 0 && rw > 0) {
+    attParts.push(st > 1 ? `LW+${st}ST+RW` : 'LW+ST+RW');
+  } else if (st > 0) {
+    attParts.push(st > 1 ? `${st} ФРВ` : '1 ФРВ');
+  }
+
+  const parts = [backLine, flankTag, ...midParts.slice(0, 2), ...attParts];
+
+  return {
+    defendersCount,
+    midfieldersCount,
+    attackersCount,
+    roundsCount: preset.rounds.length,
+    flankTag,
+    compactSummary: parts.join(' · '),
+  };
+}

@@ -17,11 +17,13 @@ import type {
   ConnectedParticipant,
   ControlMode,
   DraftCard,
+  DraftLifecycleStatus,
   DraftLogEntry,
   DraftRoundState,
   DraftSettings,
   DraftState,
   FormationId,
+  FormationVetoState,
   LobbyState,
   OptimalSquadResult,
   PendingSlotSelection,
@@ -98,10 +100,11 @@ export interface PublicActiveDraftSnapshot {
   id: string;
   createdAt: string;
   updatedAt: string;
-  status: 'IN_PROGRESS' | 'FINISHED';
+  status: DraftLifecycleStatus;
   controlMode: ControlMode;
   isPaused: boolean;
   formationId: FormationId;
+  formationVeto?: FormationVetoState | null;
   currentRoundIndex: number;
   currentStepIndex: number;
   currentTurn: TurnStep | null;
@@ -314,6 +317,9 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
 function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
   return {
     formationId: settings.formationId,
+    formationSelectionMode: settings.formationSelectionMode === 'veto' ? 'veto' : 'fixed',
+    formationVetoPoolSize: settings.formationVetoPoolSize,
+    formationVetoFirstBan: settings.formationVetoFirstBan ?? 'RANDOM',
     useIndividualFormations: settings.useIndividualFormations,
     redFormationId: settings.redFormationId,
     blueFormationId: settings.blueFormationId,
@@ -503,26 +509,42 @@ export function buildPublicDraftSnapshot(
             }
           : null;
 
-  const serializedRounds: PublicRoundSnapshot[] = draft.rounds.map((round, idx) => ({
-    roundNumber: round.roundNumber,
-    title: round.title,
-    slotIds: [...round.slotIds],
-    slotIdsBySide: round.slotIdsBySide
-      ? { RED: [...round.slotIdsBySide.RED], BLUE: [...round.slotIdsBySide.BLUE] }
-      : undefined,
-    positions: [...round.positions],
-    requireGkFirstPick: round.requireGkFirstPick,
-    cards:
-      idx === activeRoundIndex
-        ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(sanitizeCardForPublicSnapshot))
-        : [],
-    bannedCardIds: idx === activeRoundIndex ? [...round.bannedCardIds] : [],
-    pickedCardIds: idx === activeRoundIndex ? { ...round.pickedCardIds } : {},
-    turnTape: idx === activeRoundIndex ? round.turnTape.map((step) => ({ ...step })) : [],
-  }));
+  const isFormationVeto = draft.status === 'FORMATION_VETO';
+  const serializedRounds: PublicRoundSnapshot[] = isFormationVeto
+    ? []
+    : draft.rounds.map((round, idx) => ({
+        roundNumber: round.roundNumber,
+        title: round.title,
+        slotIds: [...round.slotIds],
+        slotIdsBySide: round.slotIdsBySide
+          ? { RED: [...round.slotIdsBySide.RED], BLUE: [...round.slotIdsBySide.BLUE] }
+          : undefined,
+        positions: [...round.positions],
+        requireGkFirstPick: round.requireGkFirstPick,
+        cards:
+          idx === activeRoundIndex
+            ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(sanitizeCardForPublicSnapshot))
+            : [],
+        bannedCardIds: idx === activeRoundIndex ? [...round.bannedCardIds] : [],
+        pickedCardIds: idx === activeRoundIndex ? { ...round.pickedCardIds } : {},
+        turnTape: idx === activeRoundIndex ? round.turnTape.map((step) => ({ ...step })) : [],
+      }));
   const activeRoundCardIds = new Set(
     (serializedRounds[activeRoundIndex]?.cards ?? []).map((c) => c.id),
   );
+
+  const serializedVeto: FormationVetoState | null = draft.formationVeto
+    ? {
+        pool: [...draft.formationVeto.pool],
+        bans: draft.formationVeto.bans.map((b) => ({
+          formationId: b.formationId,
+          by: b.by,
+        })),
+        currentTurnSide: draft.formationVeto.currentTurnSide,
+        selectedFormationId: draft.formationVeto.selectedFormationId ?? null,
+        completedAtMs: draft.formationVeto.completedAtMs ?? null,
+      }
+    : null;
 
   const publicDraft: PublicActiveDraftSnapshot = {
     id: draft.id,
@@ -532,9 +554,10 @@ export function buildPublicDraftSnapshot(
     controlMode: draft.controlMode,
     isPaused: draft.isPaused,
     formationId: draft.formation.id,
+    ...(serializedVeto ? { formationVeto: serializedVeto } : {}),
     currentRoundIndex: draft.currentRoundIndex,
     currentStepIndex: draft.currentStepIndex,
-    currentTurn: draft.currentTurn ? { ...draft.currentTurn } : null,
+    currentTurn: isFormationVeto ? null : draft.currentTurn ? { ...draft.currentTurn } : null,
     turnEndsAt,
     pausedRemainingMs,
     rounds: serializedRounds,
@@ -550,7 +573,7 @@ export function buildPublicDraftSnapshot(
       : null,
     timeoutDebuff: draft.timeoutDebuff ? { ...draft.timeoutDebuff } : null,
     remotePandoraAvailable: Boolean(
-      draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed,
+      !isFormationVeto && draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed,
     ),
     // Храним только последние 5 записей лога для компактности и детекции новых событий
     actionLog: draft.actionLog.slice(-5).map((entry) => ({ ...entry })),
@@ -773,11 +796,45 @@ export function hydratePublicSnapshotToRoomSnapshot(
       ? Math.max(0, Math.min(d.currentRoundIndex ?? 0, rounds.length - 1))
       : 0;
 
+  const hydratedVeto: FormationVetoState | null =
+    d.formationVeto && Array.isArray(d.formationVeto.pool)
+      ? {
+          pool: d.formationVeto.pool.filter(
+            (id): id is FormationId => typeof id === 'string' && id in FORMATIONS,
+          ),
+          bans: Array.isArray(d.formationVeto.bans)
+            ? d.formationVeto.bans
+                .filter(
+                  (b) =>
+                    b &&
+                    typeof b.formationId === 'string' &&
+                    b.formationId in FORMATIONS &&
+                    (b.by === 'RED' || b.by === 'BLUE'),
+                )
+                .map((b) => ({ formationId: b.formationId, by: b.by }))
+            : [],
+          currentTurnSide: d.formationVeto.currentTurnSide === 'BLUE' ? 'BLUE' : 'RED',
+          selectedFormationId:
+            d.formationVeto.selectedFormationId && d.formationVeto.selectedFormationId in FORMATIONS
+              ? d.formationVeto.selectedFormationId
+              : null,
+          completedAtMs:
+            typeof d.formationVeto.completedAtMs === 'number'
+              ? d.formationVeto.completedAtMs
+              : null,
+        }
+      : null;
+
   const draft: DraftState = {
     id: d.id || 'cloud-draft',
     createdAt: d.createdAt || new Date(snapshot.hostNow ?? localNow).toISOString(),
     updatedAt: d.updatedAt || new Date(snapshot.hostNow ?? localNow).toISOString(),
-    status: d.status === 'FINISHED' ? 'FINISHED' : 'IN_PROGRESS',
+    status:
+      d.status === 'FINISHED'
+        ? 'FINISHED'
+        : d.status === 'FORMATION_VETO'
+          ? 'FORMATION_VETO'
+          : 'IN_PROGRESS',
     settings: safeSettings,
     controlMode: d.controlMode ?? lobby.controlMode,
     isPaused: Boolean(d.isPaused),
@@ -787,6 +844,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
       ? { message: snapshot.lastEventToast.message, at: snapshot.lastEventToast.at }
       : undefined,
     formation: mainFormation,
+    formationVeto: hydratedVeto,
     rounds,
     currentRoundIndex: safeRoundIndex,
     currentStepIndex: Math.max(0, d.currentStepIndex ?? 0),

@@ -26,15 +26,21 @@ import { generateDraftPack } from '@shared/data/mockCards';
 import { isMarketEligibleCard } from '@shared/marketEligibility';
 import { readRecentDraftSessions, rememberDraftSession } from '../utils/recentDraftSessions';
 import { resolvePlayerStartingBudget } from '@shared/engine/draftEngine';
-import { FORMATION_LIST } from '@shared/formations';
+import {
+  FORMATION_LIST,
+  getAvailableVetoPoolSizes,
+  normalizeVetoPoolSize,
+} from '@shared/formations';
 import {
   HARD_MIN_OVR,
   type ControlMode,
   type DraftCard,
   type DraftSettings,
   type FormationId,
+  type FormationSelectionMode,
   type GeneratedDraftPack,
   type PlayerSide,
+  type VetoFirstBanRule,
 } from '@shared/types';
 import type { DraftSessionController } from '../hooks/useDraftSession';
 
@@ -109,11 +115,39 @@ export function LobbyScreen({
     setLocalFormation(studioSettings.formationId);
   }, [studioSettings.formationId]);
 
+  const availableVetoPoolSizes = useMemo(() => getAvailableVetoPoolSizes(FORMATION_LIST.length), []);
+  const studioFormationMode: FormationSelectionMode =
+    studioSettings.formationSelectionMode === 'veto' ? 'veto' : 'fixed';
+  const studioVetoPoolSize = normalizeVetoPoolSize(
+    studioSettings.formationVetoPoolSize,
+    FORMATION_LIST.length,
+  );
+  const studioVetoFirstBan: VetoFirstBanRule = studioSettings.formationVetoFirstBan ?? 'RANDOM';
+
+  const applyFormationModePatch = (patch: {
+    formationSelectionMode?: FormationSelectionMode;
+    formationVetoPoolSize?: number;
+    formationVetoFirstBan?: VetoFirstBanRule;
+  }) => {
+    const nextMode = patch.formationSelectionMode ?? studioFormationMode;
+    onChangeSettings?.({
+      ...studioSettings,
+      formationSelectionMode: nextMode,
+      formationVetoPoolSize: normalizeVetoPoolSize(
+        patch.formationVetoPoolSize ?? studioVetoPoolSize,
+        FORMATION_LIST.length,
+      ),
+      formationVetoFirstBan: patch.formationVetoFirstBan ?? studioVetoFirstBan,
+      ...(nextMode === 'veto' ? { useIndividualFormations: false } : {}),
+    });
+  };
+
   const applyUnifiedFormation = (nextFormation: FormationId) => {
     setOnlineFormation(nextFormation);
     setLocalFormation(nextFormation);
     onChangeSettings?.({
       ...studioSettings,
+      formationSelectionMode: 'fixed',
       formationId: nextFormation,
       useIndividualFormations: false,
       redFormationId: nextFormation,
@@ -216,24 +250,31 @@ export function LobbyScreen({
   const handleCreateOnlineRoom = async (transport: 'CLOUD' | 'LAN' = 'CLOUD') => {
     const clean = hostName.trim() || 'Хост';
     writeStoredName(STORAGE_HOST_NAME, clean);
+    const isVeto = studioFormationMode === 'veto';
     const keepDistinctIndividual = Boolean(
-      studioSettings.useIndividualFormations &&
+      !isVeto &&
+        studioSettings.useIndividualFormations &&
         studioSettings.redFormationId === onlineFormation &&
         studioSettings.blueFormationId &&
         studioSettings.blueFormationId !== onlineFormation,
     );
-    const compatiblePack = resolvePackForFormation(
-      onlineFormation,
-      false,
-      false,
-      !keepDistinctIndividual,
-    );
+    const compatiblePack = isVeto
+      ? null
+      : resolvePackForFormation(
+          onlineFormation,
+          false,
+          false,
+          !keepDistinctIndividual,
+        );
     await session.createOnlineRoom({
       hostName: clean,
       formationId: onlineFormation,
       controlMode: onlineControlMode,
       settings: {
         ...studioSettings,
+        formationSelectionMode: studioFormationMode,
+        formationVetoPoolSize: studioVetoPoolSize,
+        formationVetoFirstBan: studioVetoFirstBan,
         formationId: onlineFormation,
         useIndividualFormations: keepDistinctIndividual,
         redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : onlineFormation,
@@ -241,6 +282,7 @@ export function LobbyScreen({
         initialControlMode: onlineControlMode,
       },
       customPack: compatiblePack,
+      sourceCards: cardDatabase,
       transport,
     });
   };
@@ -289,7 +331,13 @@ export function LobbyScreen({
             <p className="mt-1 text-slate-400">
               {lobby ? (
                 <>
-                  Схема: <strong className="text-slate-200">{lobby.formationId}</strong> • Зрителей:{' '}
+                  Схема:{' '}
+                  <strong className="text-slate-200">
+                    {lobby.settings.formationSelectionMode === 'veto'
+                      ? `Бан схем (${normalizeVetoPoolSize(lobby.settings.formationVetoPoolSize, FORMATION_LIST.length)})`
+                      : lobby.formationId}
+                  </strong>{' '}
+                  • Зрителей:{' '}
                   <strong className="text-violet-300">👁 {session.spectatorCount}</strong>
                 </>
               ) : session.connectionStatus === 'CONNECTING' ? (
@@ -410,7 +458,9 @@ export function LobbyScreen({
                   </p>
                 </div>
                 <span className="rounded-xl border border-sky-400/30 bg-sky-500/15 px-3.5 py-1.5 text-xs font-bold text-sky-200">
-                  Схема: {lobby.formationId}
+                  {lobby.settings.formationSelectionMode === 'veto'
+                    ? `Бан схем (${normalizeVetoPoolSize(lobby.settings.formationVetoPoolSize, FORMATION_LIST.length)} шт.)`
+                    : `Схема: ${lobby.formationId}`}
                 </span>
               </div>
 
@@ -1034,47 +1084,193 @@ export function LobbyScreen({
           {/* Настройки схемы и режима управления */}
           <section className="grid gap-4 lg:grid-cols-2">
             <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-5 backdrop-blur-xl">
-              <h3 className="text-sm font-bold text-white">Тактическая схема</h3>
-              <p className="mt-1 text-xs text-slate-400">
-                Выбирается хостом и синхронизируется обоим участникам (активная база EA FC 27 сохраняется).
-              </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {FORMATION_LIST.map((preset) => {
-                  const active = lobby.formationId === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      disabled={!session.isHost}
-                      onClick={() => {
-                        applyUnifiedFormation(preset.id);
-                        const nextPack = resolvePackForFormation(preset.id, true, false, true);
-                        void session.setFormation(preset.id).then(() => {
-                          void session.updateLobbyConfig({ customPack: nextPack });
-                        });
-                      }}
-                      className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                        active
-                          ? 'border-sky-400/60 bg-sky-500/25 text-white'
-                          : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:cursor-default disabled:opacity-70'
-                      }`}
-                    >
-                      {preset.name}
-                    </button>
-                  );
-                })}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-white">Тактическая схема</h3>
+                <div className="inline-flex rounded-xl border border-white/10 bg-slate-950/75 p-0.5 text-[11px] font-bold">
+                  <button
+                    type="button"
+                    disabled={!session.isHost}
+                    onClick={() => {
+                      applyFormationModePatch({ formationSelectionMode: 'fixed' });
+                      void session.updateLobbyConfig({
+                        settings: { formationSelectionMode: 'fixed' },
+                      });
+                    }}
+                    className={`rounded-lg px-2.5 py-1 transition ${
+                      (lobby.settings.formationSelectionMode ?? 'fixed') === 'fixed'
+                        ? 'bg-sky-500/30 text-white'
+                        : 'text-slate-400 hover:text-slate-200 disabled:cursor-default'
+                    }`}
+                  >
+                    Фиксированная
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!session.isHost}
+                    onClick={() => {
+                      applyFormationModePatch({ formationSelectionMode: 'veto' });
+                      void session.updateLobbyConfig({
+                        settings: {
+                          formationSelectionMode: 'veto',
+                          formationVetoPoolSize: normalizeVetoPoolSize(
+                            lobby.settings.formationVetoPoolSize ?? studioVetoPoolSize,
+                            FORMATION_LIST.length,
+                          ),
+                          formationVetoFirstBan:
+                            lobby.settings.formationVetoFirstBan ?? studioVetoFirstBan,
+                          useIndividualFormations: false,
+                        },
+                      });
+                    }}
+                    className={`rounded-lg px-2.5 py-1 transition ${
+                      lobby.settings.formationSelectionMode === 'veto'
+                        ? 'bg-amber-500/30 text-amber-100'
+                        : 'text-slate-400 hover:text-slate-200 disabled:cursor-default'
+                    }`}
+                  >
+                    Бан схем (Вето)
+                  </button>
+                </div>
               </div>
-              {session.isHost && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const pack = resolvePackForFormation(lobby.formationId, true);
-                    void session.updateLobbyConfig({ customPack: pack });
-                  }}
-                  className="mt-3 rounded-xl border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
-                >
-                  Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
-                </button>
+
+              {lobby.settings.formationSelectionMode === 'veto' ? (
+                <div className="mt-3 space-y-3">
+                  <p className="text-xs text-slate-400">
+                    Перед 1-м раундом на стол выкладывается нечётный пул схем. Игроки по очереди банят
+                    по схеме — последняя оставшаяся становится схемой матча.
+                  </p>
+
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                      Схем в пуле (доступно в базе: {FORMATION_LIST.length})
+                    </p>
+                    <div className="mt-1.5 flex flex-wrap gap-2">
+                      {availableVetoPoolSizes.map((size) => {
+                        const currentSize = normalizeVetoPoolSize(
+                          lobby.settings.formationVetoPoolSize,
+                          FORMATION_LIST.length,
+                        );
+                        const active = currentSize === size;
+                        return (
+                          <button
+                            key={size}
+                            type="button"
+                            disabled={!session.isHost}
+                            onClick={() => {
+                              applyFormationModePatch({
+                                formationSelectionMode: 'veto',
+                                formationVetoPoolSize: size,
+                              });
+                              void session.updateLobbyConfig({
+                                settings: {
+                                  formationSelectionMode: 'veto',
+                                  formationVetoPoolSize: size,
+                                },
+                              });
+                            }}
+                            className={`rounded-xl border px-3 py-1.5 text-xs font-extrabold transition ${
+                              active
+                                ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
+                                : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:cursor-default disabled:opacity-70'
+                            }`}
+                          >
+                            {size} схем ({size - 1} бана)
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                      Кто банит первым
+                    </p>
+                    <div className="mt-1.5 grid grid-cols-3 gap-2">
+                      {(
+                        [
+                          { id: 'RED' as const, label: 'Красный', activeCls: 'border-rose-400/70 bg-rose-500/25 text-rose-100' },
+                          { id: 'BLUE' as const, label: 'Синий', activeCls: 'border-sky-400/70 bg-sky-500/25 text-sky-100' },
+                          { id: 'RANDOM' as const, label: 'Жребий', activeCls: 'border-violet-400/70 bg-violet-500/25 text-violet-100' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (lobby.settings.formationVetoFirstBan ?? 'RANDOM') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={!session.isHost}
+                            onClick={() => {
+                              applyFormationModePatch({
+                                formationSelectionMode: 'veto',
+                                formationVetoFirstBan: opt.id,
+                              });
+                              void session.updateLobbyConfig({
+                                settings: {
+                                  formationSelectionMode: 'veto',
+                                  formationVetoFirstBan: opt.id,
+                                },
+                              });
+                            }}
+                            className={`rounded-xl border px-2.5 py-1.5 text-xs font-bold transition ${
+                              active
+                                ? opt.activeCls
+                                : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:cursor-default disabled:opacity-70'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Выбирается хостом и синхронизируется обоим участникам (активная база EA FC 27 сохраняется).
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {FORMATION_LIST.map((preset) => {
+                      const active = lobby.formationId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={!session.isHost}
+                          onClick={() => {
+                            applyUnifiedFormation(preset.id);
+                            const nextPack = resolvePackForFormation(preset.id, true, false, true);
+                            void session.setFormation(preset.id).then(() => {
+                              void session.updateLobbyConfig({
+                                settings: { formationSelectionMode: 'fixed' },
+                                customPack: nextPack,
+                              });
+                            });
+                          }}
+                          className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                            active
+                              ? 'border-sky-400/60 bg-sky-500/25 text-white'
+                              : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:cursor-default disabled:opacity-70'
+                          }`}
+                        >
+                          {preset.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {session.isHost && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pack = resolvePackForFormation(lobby.formationId, true);
+                        void session.updateLobbyConfig({ customPack: pack });
+                      }}
+                      className="mt-3 rounded-xl border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
+                    >
+                      Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
+                    </button>
+                  )}
+                </>
               )}
             </div>
 
@@ -1187,20 +1383,26 @@ export function LobbyScreen({
                 <button
                   type="button"
                   disabled={!canHostStart}
-                  onClick={() =>
+                  onClick={() => {
+                    const isVeto = lobby.settings.formationSelectionMode === 'veto';
                     void session.startOnlineDraft(
-                      resolvePackForFormation(
-                        lobby.formationId,
-                        true,
-                        true,
-                        !lobby.settings.useIndividualFormations,
-                      ),
-                    )
-                  }
+                      isVeto
+                        ? null
+                        : resolvePackForFormation(
+                            lobby.formationId,
+                            true,
+                            true,
+                            !lobby.settings.useIndividualFormations,
+                          ),
+                      cardDatabase,
+                    );
+                  }}
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-500 to-sky-500 px-6 py-2.5 text-sm font-bold text-white shadow-lg shadow-sky-900/30 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Play className="h-4 w-4" />
-                  Начать драфт
+                  {lobby.settings.formationSelectionMode === 'veto'
+                    ? 'Начать бан схем'
+                    : 'Начать драфт'}
                 </button>
               )}
             </div>
@@ -1407,18 +1609,94 @@ export function LobbyScreen({
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-300">Схема</label>
-                  <select
-                    value={onlineFormation}
-                    onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
-                    className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-rose-400/60"
-                  >
-                    {FORMATION_LIST.map((preset) => (
-                      <option key={preset.id} value={preset.id} className="bg-slate-950">
-                        {preset.name} ({preset.rounds.length} раунда)
-                      </option>
-                    ))}
-                  </select>
+                  <label className="mb-1 block text-xs font-semibold text-slate-300">
+                    Выбор схемы
+                  </label>
+                  <div className="mb-2 grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyFormationModePatch({ formationSelectionMode: 'fixed' })}
+                      className={`rounded-xl border px-2 py-1.5 text-[11px] font-bold transition ${
+                        studioFormationMode === 'fixed'
+                          ? 'border-sky-400/60 bg-sky-500/20 text-white'
+                          : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Фиксированная
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyFormationModePatch({ formationSelectionMode: 'veto' })}
+                      className={`rounded-xl border px-2 py-1.5 text-[11px] font-bold transition ${
+                        studioFormationMode === 'veto'
+                          ? 'border-amber-400/65 bg-amber-500/20 text-amber-100'
+                          : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Бан схем (Вето)
+                    </button>
+                  </div>
+
+                  {studioFormationMode === 'fixed' ? (
+                    <select
+                      value={onlineFormation}
+                      onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
+                      className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-rose-400/60"
+                    >
+                      {FORMATION_LIST.map((preset) => (
+                        <option key={preset.id} value={preset.id} className="bg-slate-950">
+                          {preset.name} ({preset.rounds.length} раунда)
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="space-y-2 rounded-xl border border-amber-400/25 bg-slate-950/70 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-300">Схем в пуле:</span>
+                        <div className="flex gap-1">
+                          {availableVetoPoolSizes.map((size) => (
+                            <button
+                              key={size}
+                              type="button"
+                              onClick={() => applyFormationModePatch({ formationVetoPoolSize: size })}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-extrabold transition ${
+                                studioVetoPoolSize === size
+                                  ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
+                                  : 'border-white/10 bg-slate-900 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {size}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-300">1-й бан:</span>
+                        <div className="flex gap-1">
+                          {(
+                            [
+                              { id: 'RED' as const, label: 'Красн.' },
+                              { id: 'BLUE' as const, label: 'Синий' },
+                              { id: 'RANDOM' as const, label: 'Жребий' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => applyFormationModePatch({ formationVetoFirstBan: opt.id })}
+                              className={`rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                                studioVetoFirstBan === opt.id
+                                  ? 'border-sky-400/70 bg-sky-500/25 text-white'
+                                  : 'border-white/10 bg-slate-900 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -1662,35 +1940,115 @@ export function LobbyScreen({
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-300">Схема</label>
-                  <select
-                    value={localFormation}
-                    onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
-                    className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-emerald-400/60"
-                  >
-                    {FORMATION_LIST.map((preset) => (
-                      <option key={preset.id} value={preset.id} className="bg-slate-950">
-                        {preset.name} ({preset.rounds.length} раунда)
-                      </option>
-                    ))}
-                  </select>
+                  <label className="mb-1 block text-xs font-semibold text-slate-300">
+                    Выбор схемы
+                  </label>
+                  <div className="mb-2 grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => applyFormationModePatch({ formationSelectionMode: 'fixed' })}
+                      className={`rounded-xl border px-2 py-1.5 text-[11px] font-bold transition ${
+                        studioFormationMode === 'fixed'
+                          ? 'border-emerald-400/60 bg-emerald-500/20 text-white'
+                          : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Фиксированная
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyFormationModePatch({ formationSelectionMode: 'veto' })}
+                      className={`rounded-xl border px-2 py-1.5 text-[11px] font-bold transition ${
+                        studioFormationMode === 'veto'
+                          ? 'border-amber-400/65 bg-amber-500/20 text-amber-100'
+                          : 'border-white/10 bg-slate-950/60 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Бан схем (Вето)
+                    </button>
+                  </div>
+
+                  {studioFormationMode === 'fixed' ? (
+                    <select
+                      value={localFormation}
+                      onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
+                      className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-emerald-400/60"
+                    >
+                      {FORMATION_LIST.map((preset) => (
+                        <option key={preset.id} value={preset.id} className="bg-slate-950">
+                          {preset.name} ({preset.rounds.length} раунда)
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="space-y-2 rounded-xl border border-amber-400/25 bg-slate-950/70 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-300">Схем в пуле:</span>
+                        <div className="flex gap-1">
+                          {availableVetoPoolSizes.map((size) => (
+                            <button
+                              key={size}
+                              type="button"
+                              onClick={() => applyFormationModePatch({ formationVetoPoolSize: size })}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-extrabold transition ${
+                                studioVetoPoolSize === size
+                                  ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
+                                  : 'border-white/10 bg-slate-900 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {size}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-300">1-й бан:</span>
+                        <div className="flex gap-1">
+                          {(
+                            [
+                              { id: 'RED' as const, label: 'Красн.' },
+                              { id: 'BLUE' as const, label: 'Синий' },
+                              { id: 'RANDOM' as const, label: 'Жребий' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => applyFormationModePatch({ formationVetoFirstBan: opt.id })}
+                              className={`rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
+                                studioVetoFirstBan === opt.id
+                                  ? 'border-emerald-400/70 bg-emerald-500/25 text-white'
+                                  : 'border-white/10 bg-slate-900 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
             <div className="mt-6 space-y-2.5">
-              <button
-                type="button"
-                onClick={() => resolvePackForFormation(localFormation, true)}
-                className="w-full rounded-xl border border-sky-400/40 bg-sky-500/10 px-4 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
-              >
-                Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
-              </button>
+              {studioFormationMode === 'fixed' && (
+                <button
+                  type="button"
+                  onClick={() => resolvePackForFormation(localFormation, true)}
+                  className="w-full rounded-xl border border-sky-400/40 bg-sky-500/10 px-4 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
+                >
+                  Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
+                  const isVeto = studioFormationMode === 'veto';
                   const keepDistinctIndividual = Boolean(
-                    studioSettings.useIndividualFormations &&
+                    !isVeto &&
+                      studioSettings.useIndividualFormations &&
                       studioSettings.redFormationId === localFormation &&
                       studioSettings.blueFormationId &&
                       studioSettings.blueFormationId !== localFormation,
@@ -1702,12 +2060,18 @@ export function LobbyScreen({
                     blueName: localBlueName,
                     settings: {
                       ...studioSettings,
+                      formationSelectionMode: studioFormationMode,
+                      formationVetoPoolSize: studioVetoPoolSize,
+                      formationVetoFirstBan: studioVetoFirstBan,
                       formationId: localFormation,
                       useIndividualFormations: keepDistinctIndividual,
                       redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : localFormation,
                       blueFormationId: keepDistinctIndividual ? studioSettings.blueFormationId : localFormation,
                     },
-                    customPack: resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                    customPack: isVeto
+                      ? null
+                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                    sourceCards: cardDatabase,
                   });
                 }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400"
@@ -1719,8 +2083,10 @@ export function LobbyScreen({
               <button
                 type="button"
                 onClick={() => {
+                  const isVeto = studioFormationMode === 'veto';
                   const keepDistinctIndividual = Boolean(
-                    studioSettings.useIndividualFormations &&
+                    !isVeto &&
+                      studioSettings.useIndividualFormations &&
                       studioSettings.redFormationId === localFormation &&
                       studioSettings.blueFormationId &&
                       studioSettings.blueFormationId !== localFormation,
@@ -1732,12 +2098,18 @@ export function LobbyScreen({
                     blueName: localBlueName,
                     settings: {
                       ...studioSettings,
+                      formationSelectionMode: studioFormationMode,
+                      formationVetoPoolSize: studioVetoPoolSize,
+                      formationVetoFirstBan: studioVetoFirstBan,
                       formationId: localFormation,
                       useIndividualFormations: keepDistinctIndividual,
                       redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : localFormation,
                       blueFormationId: keepDistinctIndividual ? studioSettings.blueFormationId : localFormation,
                     },
-                    customPack: resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                    customPack: isVeto
+                      ? null
+                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                    sourceCards: cardDatabase,
                   });
                 }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/25"

@@ -25,30 +25,33 @@ import {
   computeLivePlayerRemainingMs,
   hydratePublicSnapshotToRoomSnapshot,
 } from '@shared/publicSnapshot';
-import type {
-  ActionActor,
-  AppMode,
-  CloudOnlineConfig,
-  ConnectedParticipant,
-  ControlMode,
-  DraftAction,
-  DraftSettings,
-  DraftState,
-  FormationId,
-  GeneratedDraftPack,
-  JoinRoomAck,
-  JoinRoomPayload,
-  LobbyState,
-  PlayerSide,
-  PublicRoomMeta,
-  RoomSnapshot,
-  SessionIdentity,
-  SessionPhase,
-  SocketDraftActionAck,
-  SocketSimpleAck,
-  TunnelState,
-  WatchRoomAck,
+import {
+  HARD_MIN_OVR,
+  type ActionActor,
+  type AppMode,
+  type CloudOnlineConfig,
+  type ConnectedParticipant,
+  type ControlMode,
+  type DraftAction,
+  type DraftCard,
+  type DraftSettings,
+  type DraftState,
+  type FormationId,
+  type GeneratedDraftPack,
+  type JoinRoomAck,
+  type JoinRoomPayload,
+  type LobbyState,
+  type PlayerSide,
+  type PublicRoomMeta,
+  type RoomSnapshot,
+  type SessionIdentity,
+  type SessionPhase,
+  type SocketDraftActionAck,
+  type SocketSimpleAck,
+  type TunnelState,
+  type WatchRoomAck,
 } from '@shared/types';
+import { readRecentDraftSessions, rememberDraftSession } from '../utils/recentDraftSessions';
 import {
   getPinFromCurrentUrl,
   getWatchCodeFromCurrentUrl,
@@ -78,12 +81,14 @@ interface CloudHostRoomRuntime {
   playerPin: string;
   stateVersion: number;
   customPack: GeneratedDraftPack | null;
+  sourceCards: readonly DraftCard[] | null;
   lobbyState: LobbyState;
   draftState: DraftState | null;
   transport: CloudHostTransport;
 }
 
 const GUEST_ALLOWED_ACTIONS = new Set<DraftAction['type']>([
+  'BAN_FORMATION',
   'BAN_CARD',
   'PICK_CARD',
   'SELECT_SLOT',
@@ -204,6 +209,7 @@ export interface DraftSessionController {
     hostSide?: PlayerSide;
     settings?: Partial<DraftSettings>;
     customPack?: GeneratedDraftPack | null;
+    sourceCards?: readonly DraftCard[];
     transport?: 'CLOUD' | 'LAN';
   }) => Promise<boolean>;
 
@@ -224,6 +230,7 @@ export interface DraftSessionController {
     blueName: string;
     settings?: Partial<DraftSettings>;
     customPack?: GeneratedDraftPack | null;
+    sourceCards?: readonly DraftCard[];
   }) => void;
 
   toggleReady: () => Promise<void>;
@@ -235,7 +242,10 @@ export interface DraftSessionController {
     settings?: Partial<DraftSettings>;
     customPack?: GeneratedDraftPack | null;
   }) => Promise<void>;
-  startOnlineDraft: (customPack?: GeneratedDraftPack | null) => Promise<void>;
+  startOnlineDraft: (
+    customPack?: GeneratedDraftPack | null,
+    sourceCards?: readonly DraftCard[],
+  ) => Promise<void>;
   returnToLobby: () => Promise<void>;
 
   startTunnel: (provider: import('@shared/types').PublicProvider) => Promise<void>;
@@ -308,6 +318,7 @@ export function useDraftSession(
   const joinPayloadRef = useRef<JoinRoomPayload | null>(null);
   const cloudHostRef = useRef<CloudHostRoomRuntime | null>(null);
   const cloudClientRef = useRef<CloudClientTransport | null>(null);
+  const localSourceCardsRef = useRef<readonly DraftCard[] | null>(null);
   const cloudConnectSeqRef = useRef<number>(0);
   const clockOffsetRef = useRef<number>(0);
 
@@ -1139,6 +1150,7 @@ export function useDraftSession(
       hostSide?: PlayerSide;
       settings?: Partial<DraftSettings>;
       customPack?: GeneratedDraftPack | null;
+      sourceCards?: readonly DraftCard[];
       transport?: 'CLOUD' | 'LAN';
     }): Promise<boolean> => {
       const preferredTransport = options.transport ?? 'CLOUD';
@@ -1332,14 +1344,38 @@ export function useDraftSession(
                 (p) => p.role === 'GUEST' && p.clientId === clientId,
               );
               if (!guest) return;
+              const hadRoundsBefore = rt.draftState.rounds.length > 0;
+              const applyOptions =
+                rt.draftState.status === 'FORMATION_VETO'
+                  ? {
+                      sourceCards: rt.sourceCards ?? undefined,
+                      packFilters: {
+                        minOvr: HARD_MIN_OVR,
+                        prioritizeSpecialCards: true,
+                        recentSessionCardIds: readRecentDraftSessions(),
+                      },
+                    }
+                  : undefined;
               const res = applyDraftAction(
                 rt.draftState,
                 action,
                 { isHost: false, actorSide: guest.side },
                 Date.now(),
+                applyOptions,
               );
               if (!res.ok) return;
+              if (!hadRoundsBefore && res.state.rounds.length > 0) {
+                rememberDraftSession({
+                  formationId: res.state.formation.id,
+                  rounds: res.state.rounds,
+                  pandoraPool: res.state.pandoraPool,
+                });
+              }
               rt.draftState = res.state;
+              if (res.state.formation.id !== rt.lobbyState.formationId) {
+                rt.lobbyState.formationId = res.state.formation.id;
+                rt.lobbyState.settings = res.state.settings;
+              }
               commitCloudHostUpdate(true, true);
             },
           },
@@ -1350,6 +1386,7 @@ export function useDraftSession(
           playerPin,
           stateVersion: 1,
           customPack: options.customPack ?? null,
+          sourceCards: options.sourceCards ?? null,
           lobbyState: initialLobby,
           draftState: null,
           transport,
@@ -1497,10 +1534,12 @@ export function useDraftSession(
       blueName: string;
       settings?: Partial<DraftSettings>;
       customPack?: GeneratedDraftPack | null;
+      sourceCards?: readonly DraftCard[];
     }) => {
       void teardownCloudTransports(false);
       disconnectSocket();
       saveGuestSession(null);
+      localSourceCardsRef.current = options.sourceCards ?? null;
 
       const normalizedLocalSettings = normalizeDraftFormationSettings(
         {
@@ -1515,12 +1554,16 @@ export function useDraftSession(
         options.formationId,
       );
 
+      const isVetoMode = normalizedLocalSettings.formationSelectionMode === 'veto';
       const newDraft = createInitialDraftState({
         settings: normalizedLocalSettings,
         pack:
-          options.customPack && options.customPack.formationId === normalizedLocalSettings.formationId
+          !isVetoMode &&
+          options.customPack &&
+          options.customPack.formationId === normalizedLocalSettings.formationId
             ? options.customPack
             : undefined,
+        sourceCards: options.sourceCards,
         seed: Date.now() % 1000000,
       });
 
@@ -1757,9 +1800,12 @@ export function useDraftSession(
   );
 
   const startOnlineDraft = useCallback(
-    async (customPack?: GeneratedDraftPack | null) => {
+    async (customPack?: GeneratedDraftPack | null, sourceCards?: readonly DraftCard[]) => {
       if (cloudHostRef.current) {
         const rt = cloudHostRef.current;
+        if (sourceCards && sourceCards.length > 0) {
+          rt.sourceCards = sourceCards;
+        }
         const hostP = rt.lobbyState.participants.find((p) => p.role === 'HOST');
         const guestP = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
         const hostLabel = hostP?.name ?? rt.lobbyState.hostName;
@@ -1784,14 +1830,16 @@ export function useDraftSession(
           },
           rt.lobbyState.formationId,
         );
+        const isVetoMode = startSettings.formationSelectionMode === 'veto';
         const validatedPack =
-          activePack && activePack.formationId === startSettings.formationId
+          !isVetoMode && activePack && activePack.formationId === startSettings.formationId
             ? activePack
             : undefined;
 
         rt.draftState = createInitialDraftState({
           settings: startSettings,
           pack: validatedPack,
+          sourceCards: rt.sourceCards ?? undefined,
           seed: Date.now() % 1000000,
         });
         rt.lobbyState.phase = 'DRAFTING';
@@ -1878,18 +1926,42 @@ export function useDraftSession(
         if (!current) {
           return { ok: false, error: 'NO_ACTIVE_DRAFT', message: 'Драфт не запущен.' };
         }
+        const hadRoundsBefore = current.rounds.length > 0;
+        const applyOptions =
+          current.status === 'FORMATION_VETO'
+            ? {
+                sourceCards: rt.sourceCards ?? undefined,
+                packFilters: {
+                  minOvr: HARD_MIN_OVR,
+                  prioritizeSpecialCards: true,
+                  recentSessionCardIds: readRecentDraftSessions(),
+                },
+              }
+            : undefined;
         const result = applyDraftAction(
           current,
           action,
           { isHost: true, actorSide: rt.lobbyState.hostSide },
           Date.now(),
+          applyOptions,
         );
         if (!result.ok) {
           setErrorMessage(result.message);
           return { ok: false, error: result.error, message: result.message };
         }
+        if (!hadRoundsBefore && result.state.rounds.length > 0) {
+          rememberDraftSession({
+            formationId: result.state.formation.id,
+            rounds: result.state.rounds,
+            pandoraPool: result.state.pandoraPool,
+          });
+        }
         rt.draftState = result.state;
         rt.lobbyState.controlMode = result.state.controlMode;
+        if (result.state.formation.id !== rt.lobbyState.formationId) {
+          rt.lobbyState.formationId = result.state.formation.id;
+          rt.lobbyState.settings = result.state.settings;
+        }
         setErrorMessage(null);
         commitCloudHostUpdate(true, true);
         return { ok: true, awaitingSlotSelection: result.awaitingSlotSelection };
@@ -1911,14 +1983,36 @@ export function useDraftSession(
         if (!current) {
           return { ok: false, error: 'NO_ACTIVE_DRAFT', message: 'Драфт не запущен.' };
         }
+        const hadRoundsBefore = current.rounds.length > 0;
         const actor: ActionActor = {
           isHost: true,
-          actorSide: current.currentTurn?.side ?? 'RED',
+          actorSide:
+            current.status === 'FORMATION_VETO'
+              ? (current.formationVeto?.currentTurnSide ?? 'RED')
+              : (current.currentTurn?.side ?? 'RED'),
         };
-        const result = applyDraftAction(current, action, actor, Date.now());
+        const applyOptions =
+          current.status === 'FORMATION_VETO'
+            ? {
+                sourceCards: localSourceCardsRef.current ?? undefined,
+                packFilters: {
+                  minOvr: HARD_MIN_OVR,
+                  prioritizeSpecialCards: true,
+                  recentSessionCardIds: readRecentDraftSessions(),
+                },
+              }
+            : undefined;
+        const result = applyDraftAction(current, action, actor, Date.now(), applyOptions);
         if (!result.ok) {
           setErrorMessage(result.message);
           return { ok: false, error: result.error, message: result.message };
+        }
+        if (!hadRoundsBefore && result.state.rounds.length > 0) {
+          rememberDraftSession({
+            formationId: result.state.formation.id,
+            rounds: result.state.rounds,
+            pandoraPool: result.state.pandoraPool,
+          });
         }
         setDraft(result.state);
         setErrorMessage(null);
@@ -1979,6 +2073,24 @@ export function useDraftSession(
       (!isElectron && parsedCloudUrl.role === 'spectator') ||
       (!isElectron && Boolean(watchCodeFromUrl) && parsedCloudUrl.role === 'none'),
   );
+
+  // Плавный автоматический переход (~1.8с) от победившей схемы вето к Раунду 1 на стороне хоста
+  useEffect(() => {
+    if (!isHost || !draft || draft.status !== 'FORMATION_VETO') {
+      return;
+    }
+    const veto = draft.formationVeto;
+    if (!veto || !veto.selectedFormationId) {
+      return;
+    }
+    const completedAt = veto.completedAtMs ?? Date.now();
+    const delayMs = Math.max(0, 1800 - (Date.now() - completedAt));
+    const timer = window.setTimeout(() => {
+      void dispatchDraftAction({ type: 'START_DRAFT_AFTER_VETO' });
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [dispatchDraftAction, draft, isHost]);
+
   const spectatorCount = lobby?.spectatorCount ?? publicRoomMeta?.spectatorCount ?? 0;
   const isSpectatorNow = useMemo(() => {
     if (isWatchSpectator) return true;
@@ -1991,7 +2103,23 @@ export function useDraftSession(
     if (isWatchSpectator) {
       return false;
     }
-    if (!draft || draft.status !== 'IN_PROGRESS' || draft.isPaused || !draft.currentTurn) {
+    if (!draft || draft.isPaused) {
+      return false;
+    }
+    if (draft.status === 'FORMATION_VETO') {
+      const veto = draft.formationVeto;
+      if (!veto || veto.selectedFormationId) {
+        return false;
+      }
+      if (appMode === 'LOCAL') {
+        return true;
+      }
+      if (draft.controlMode === 'HOST_ONLY') {
+        return isHost;
+      }
+      return identity?.side === veto.currentTurnSide;
+    }
+    if (draft.status !== 'IN_PROGRESS' || !draft.currentTurn) {
       return false;
     }
     if (appMode === 'LOCAL') {

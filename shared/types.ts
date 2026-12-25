@@ -76,6 +76,35 @@ export type RoundStarterRule = 'ALTERNATE' | 'ALWAYS_RED' | 'ALWAYS_BLUE' | 'RAN
 /** Идентификаторы встроенных тактических схем */
 export type FormationId = '4-2-1-3' | '4-4-2' | '4-3-3 (4)' | '4-2-3-1' | '3-5-2';
 
+/** Режим выбора тактической схемы перед стартом драфта */
+export type FormationSelectionMode = 'fixed' | 'veto';
+
+/** Правило первого бана в предматчевой фазе «Бан схем (Вето)» */
+export type VetoFirstBanRule = 'RED' | 'BLUE' | 'RANDOM';
+
+/** Запись об одном бане схемы в фазе вето */
+export interface FormationVetoBan {
+  formationId: FormationId;
+  by: PlayerSide;
+}
+
+/** Компактное состояние предматчевой фазы «Бан схем (Вето)» */
+export interface FormationVetoState {
+  /** Пул схем (строго нечётная длина 2k + 1, минимум 3, без дубликатов) */
+  pool: FormationId[];
+  /** История банов схем в хронологическом порядке */
+  bans: FormationVetoBan[];
+  /** Сторона, которая банит схему прямо сейчас */
+  currentTurnSide: PlayerSide;
+  /** Победившая схема матча (заполняется, когда осталась ровно 1 незабаненная схема) */
+  selectedFormationId: FormationId | null;
+  /** Метка времени завершения вето (epoch ms) для плавного 1.5–2с перехода в Раунд 1 */
+  completedAtMs?: number | null;
+}
+
+/** Жизненный цикл состояния партии драфта */
+export type DraftLifecycleStatus = 'FORMATION_VETO' | 'IN_PROGRESS' | 'FINISHED';
+
 /** Настраиваемые пороги рыночной цены (в монетах) для расчёта тиров 15/12/10/5/3/1 PTS */
 export interface TierPriceThresholds {
   tier15: number;
@@ -715,6 +744,12 @@ export interface DraftSettings {
   /** Целевая доля спецкарт при создании раундов. */
   specialCardsSharePercent?: number;
   formationId: FormationId;
+  /** Режим выбора схемы: 'fixed' (фиксированная сразу) или 'veto' (предматчевый бан схем) */
+  formationSelectionMode?: FormationSelectionMode;
+  /** Размер пула схем в режиме вето (строго нечётный, минимум 3) */
+  formationVetoPoolSize?: number;
+  /** Кто банит первым в фазе вето схем */
+  formationVetoFirstBan?: VetoFirstBanRule;
   /** Включить индивидуальные схемы для Красного и Синего */
   useIndividualFormations?: boolean;
   redFormationId?: FormationId;
@@ -799,12 +834,15 @@ export interface DraftLogEntry {
 /** Снимок состояния партии для стеков Undo / Redo (без рекурсивной истории) */
 export interface DraftStateSnapshot {
   actionLabel?: string;
-  status: 'IN_PROGRESS' | 'FINISHED';
+  status: DraftLifecycleStatus;
+  formation?: FormationPreset;
+  formationVeto?: FormationVetoState | null;
   rounds: DraftRoundState[];
   currentRoundIndex: number;
   currentStepIndex: number;
   currentTurn: TurnStep | null;
   players: Record<PlayerSide, PlayerDraftState>;
+  pandoraPool?: PandoraPool;
   usedPandoraCardIds: string[];
   rngState: number;
   actionLog: DraftLogEntry[];
@@ -827,6 +865,8 @@ export interface DraftState extends DraftStateSnapshot {
   lastActionLabel?: string;
   hostNotice?: { message: string; at: number };
   formation: FormationPreset;
+  /** Состояние предматчевой фазы «Бан схем (Вето)» (или null в режиме fixed) */
+  formationVeto?: FormationVetoState | null;
   pendingSlotSelection: PendingSlotSelection | null;
   pandoraPool: PandoraPool;
   /** Доступность Пандоры в сетевом представлении без передачи всего пула. */
@@ -851,6 +891,8 @@ export interface ActionActor {
 
 /** Все действия редюсера драфта */
 export type DraftAction =
+  | { type: 'BAN_FORMATION'; formationId: FormationId }
+  | { type: 'START_DRAFT_AFTER_VETO' }
   | { type: 'BAN_CARD'; cardId: string }
   | { type: 'PICK_CARD'; cardId: string; slotId?: string }
   | { type: 'SELECT_SLOT'; slotId: string }
@@ -869,6 +911,10 @@ export type DraftErrorCode =
   | 'UNAUTHORIZED_ACTION'
   | 'WRONG_TURN_SIDE'
   | 'WRONG_TURN_PHASE'
+  | 'INVALID_FORMATION'
+  | 'FORMATION_ALREADY_BANNED'
+  | 'VETO_ALREADY_COMPLETED'
+  | 'VETO_NOT_COMPLETED'
   | 'PENDING_SLOT_SELECTION'
   | 'NO_PENDING_SLOT_SELECTION'
   | 'INVALID_SLOT'

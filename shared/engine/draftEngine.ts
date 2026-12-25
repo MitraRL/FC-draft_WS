@@ -2,7 +2,13 @@ import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
 import { getCardEffectiveGgr, stampCardEffectiveGgr } from './positionalGgr';
 import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
-import { FORMATIONS, resolveFormation } from '../formations';
+import {
+  FORMATION_LIST,
+  FORMATIONS,
+  getDefaultVetoPoolSize,
+  normalizeVetoPoolSize,
+  resolveFormation,
+} from '../formations';
 import type {
   ActionActor,
   ActiveTimeoutDebuff,
@@ -18,13 +24,16 @@ import type {
   DraftStateSnapshot,
   FormationId,
   FormationPreset,
+  FormationSelectionMode,
   FormationSlot,
+  FormationVetoState,
   GeneratedDraftPack,
   PlayerDraftState,
   PlayerSide,
   RoundDefinition,
   TimeoutDebuffMode,
   TurnStep,
+  VetoFirstBanRule,
 } from '../types';
 import { findOptimalSquadChemistry } from './chemistryEngine';
 import { isMarketEligibleCard } from '../marketEligibility';
@@ -37,6 +46,9 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
   ggTierGrading: BALANCED_GRADING,
   excludeUntradeableCards: true,
   formationId: '4-2-1-3',
+  formationSelectionMode: 'fixed',
+  formationVetoPoolSize: getDefaultVetoPoolSize(),
+  formationVetoFirstBan: 'RANDOM',
   useIndividualFormations: false,
   redFormationId: '4-2-1-3',
   blueFormationId: '4-2-1-3',
@@ -112,6 +124,33 @@ export function normalizeDraftFormationSettings(
       ? settings.blueFormationId
       : safeMain;
 
+  const safeSelectionMode: FormationSelectionMode =
+    settings.formationSelectionMode === 'veto' ? 'veto' : 'fixed';
+  const safeVetoPoolSize = normalizeVetoPoolSize(settings.formationVetoPoolSize);
+  const safeVetoFirstBan: VetoFirstBanRule =
+    settings.formationVetoFirstBan === 'RED' ||
+    settings.formationVetoFirstBan === 'BLUE' ||
+    settings.formationVetoFirstBan === 'RANDOM'
+      ? settings.formationVetoFirstBan
+      : 'RANDOM';
+
+  const vetoNormalized = {
+    formationSelectionMode: safeSelectionMode,
+    formationVetoPoolSize: safeVetoPoolSize,
+    formationVetoFirstBan: safeVetoFirstBan,
+  };
+
+  if (safeSelectionMode === 'veto') {
+    return {
+      ...settings,
+      ...vetoNormalized,
+      formationId: safeMain,
+      useIndividualFormations: false,
+      redFormationId: safeMain,
+      blueFormationId: safeMain,
+    };
+  }
+
   if (explicitFormationId) {
     // Сохраняем раздельные схемы только если пользователь реально задал разные схемы для Красного и Синего
     // и не менял основную схему на другую
@@ -123,6 +162,7 @@ export function normalizeDraftFormationSettings(
     if (keepDistinctIndividual) {
       return {
         ...settings,
+        ...vetoNormalized,
         formationId: safeMain,
         useIndividualFormations: true,
         redFormationId: safeRed,
@@ -131,6 +171,7 @@ export function normalizeDraftFormationSettings(
     }
     return {
       ...settings,
+      ...vetoNormalized,
       formationId: safeMain,
       useIndividualFormations: false,
       redFormationId: safeMain,
@@ -145,6 +186,7 @@ export function normalizeDraftFormationSettings(
     if (safeRed === safeBlue) {
       return {
         ...settings,
+        ...vetoNormalized,
         formationId: safeMain,
         useIndividualFormations: false,
         redFormationId: safeMain,
@@ -153,6 +195,7 @@ export function normalizeDraftFormationSettings(
     }
     return {
       ...settings,
+      ...vetoNormalized,
       formationId: safeRed,
       useIndividualFormations: true,
       redFormationId: safeRed,
@@ -162,6 +205,7 @@ export function normalizeDraftFormationSettings(
 
   return {
     ...settings,
+    ...vetoNormalized,
     formationId: safeMain,
     useIndividualFormations: false,
     redFormationId: safeMain,
@@ -381,52 +425,105 @@ export interface CreateDraftOptions {
   now?: string;
 }
 
-/** Создаёт начальное авторитарное состояние новой партии драфта */
-export function createInitialDraftState(options: CreateDraftOptions = {}): DraftState {
-  const settings: DraftSettings = normalizeDraftFormationSettings({
-    ...DEFAULT_DRAFT_SETTINGS,
-    ...options.settings,
-    ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
-  });
+export interface ApplyDraftActionOptions {
+  sourceCards?: readonly DraftCard[];
+  packFilters?: DraftPackFilters;
+  pregeneratedPack?: GeneratedDraftPack;
+}
 
-  const redFormation = resolvePlayerFormation(settings, 'RED');
-  const blueFormation = resolvePlayerFormation(settings, 'BLUE');
-  // Основная схема доски (для структуры раундов) — общая или схема Красного
-  const formation = settings.useIndividualFormations
-    ? redFormation
-    : resolveFormation(settings.formationId);
+/** Собирает случайный пул из N уникальных схем (строго нечётное число >= 3) без дубликатов */
+export function buildFormationVetoState(
+  settings: DraftSettings,
+  initialRngState: number,
+): { veto: FormationVetoState; rngState: number } {
+  let rngState = initialRngState >>> 0;
+  const allIds: FormationId[] = FORMATION_LIST.map((f) => f.id);
+  const shuffled = [...allIds];
+  for (let i = shuffled.length - 1; i > 0; i -= 1) {
+    const roll = nextDeterministicRandom(rngState);
+    rngState = roll.nextState;
+    const j = Math.floor(roll.value * (i + 1));
+    const tmp = shuffled[i]!;
+    shuffled[i] = shuffled[j]!;
+    shuffled[j] = tmp;
+  }
 
-  const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
-  // Используем переданный пак только если он реально собран под активную схему (иначе перегенерируем под неё)
+  const poolSize = normalizeVetoPoolSize(settings.formationVetoPoolSize, allIds.length);
+  const pool = shuffled.slice(0, poolSize);
+
+  const firstRule: VetoFirstBanRule = settings.formationVetoFirstBan ?? 'RANDOM';
+  let currentTurnSide: PlayerSide;
+  if (firstRule === 'RED') {
+    currentTurnSide = 'RED';
+  } else if (firstRule === 'BLUE') {
+    currentTurnSide = 'BLUE';
+  } else {
+    const coin = nextDeterministicRandom(rngState);
+    rngState = coin.nextState;
+    currentTurnSide = coin.value < 0.5 ? 'RED' : 'BLUE';
+  }
+
+  return {
+    veto: {
+      pool,
+      bans: [],
+      currentTurnSide,
+      selectedFormationId: null,
+      completedAtMs: null,
+    },
+    rngState,
+  };
+}
+
+/** Строит раунды, ленты ходов, 11 слотов обоих составов и пул Пандоры под выбранную схему */
+function initializeDraftRoundsForFormation(params: {
+  formation: FormationPreset;
+  redFormation: FormationPreset;
+  blueFormation: FormationPreset;
+  settings: DraftSettings;
+  rngState: number;
+  pack?: GeneratedDraftPack;
+  filters?: DraftPackFilters;
+  sourceCards?: readonly DraftCard[];
+}): {
+  rounds: DraftRoundState[];
+  players: Record<PlayerSide, PlayerDraftState>;
+  pandoraPool: { good: DraftCard[]; weak: DraftCard[] };
+  firstTurn: TurnStep | null;
+  rngState: number;
+} {
+  const { formation, redFormation, blueFormation, settings, pack: inputPack, filters, sourceCards } = params;
+  let rngState = params.rngState >>> 0;
+
   const packMatchesFormation = Boolean(
-    options.pack &&
-      options.pack.formationId === formation.id &&
-      options.pack.rounds.length === formation.rounds.length,
+    inputPack &&
+      inputPack.formationId === formation.id &&
+      inputPack.rounds.length === formation.rounds.length,
   );
   const pack =
-    packMatchesFormation && options.pack
-      ? options.pack
+    packMatchesFormation && inputPack
+      ? inputPack
       : generateDraftPack(
           formation,
           {
-            ...options.filters,
+            ...filters,
             ggTierGrading: settings.ggTierGrading,
-            tierCriteria: options.filters?.tierCriteria ?? settings.tierCriteria,
+            tierCriteria: filters?.tierCriteria ?? settings.tierCriteria,
             excludeUntradeableCards: settings.excludeUntradeableCards,
+            specialCardsSharePercent:
+              filters?.specialCardsSharePercent ?? settings.specialCardsSharePercent,
             secondaryFormationId:
               settings.useIndividualFormations && blueFormation.id !== redFormation.id
                 ? blueFormation.id
                 : undefined,
-            seed,
+            seed: rngState,
           },
-          options.sourceCards,
+          sourceCards,
         );
 
   const roundPickCounts = pack.rounds.map((r) => r.slotIds.length);
   const redSlotsByRound = partitionSlotsByRoundCounts(redFormation, roundPickCounts);
   const blueSlotsByRound = partitionSlotsByRoundCounts(blueFormation, roundPickCounts);
-
-  let rngState = seed >>> 0;
   const rule = settings.roundStarterRule ?? 'ALTERNATE';
 
   const rounds: DraftRoundState[] = pack.rounds.map((roundPack, roundIndex) => {
@@ -467,24 +564,8 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     };
   });
 
-  const now = options.now ?? new Date().toISOString();
-  const firstTurn = rounds[0]?.turnTape[0] ?? null;
-
   return {
-    id: options.id ?? `draft-${seed}`,
-    createdAt: now,
-    updatedAt: now,
-    status: firstTurn ? 'IN_PROGRESS' : 'FINISHED',
-    settings,
-    controlMode: settings.initialControlMode,
-    isPaused: false,
-    clockAtMs: Date.parse(now),
-    formation,
     rounds,
-    currentRoundIndex: 0,
-    currentStepIndex: 0,
-    currentTurn: firstTurn,
-    pendingSlotSelection: null,
     players: {
       RED: createInitialPlayerState('RED', settings.redName, redFormation, settings),
       BLUE: createInitialPlayerState('BLUE', settings.blueName, blueFormation, settings),
@@ -493,8 +574,94 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
       good: [...pack.pandoraPool.good],
       weak: [...pack.pandoraPool.weak],
     },
-    usedPandoraCardIds: [],
+    firstTurn: rounds[0]?.turnTape[0] ?? null,
     rngState,
+  };
+}
+
+/** Создаёт начальное авторитарное состояние новой партии драфта */
+export function createInitialDraftState(options: CreateDraftOptions = {}): DraftState {
+  const settings: DraftSettings = normalizeDraftFormationSettings({
+    ...DEFAULT_DRAFT_SETTINGS,
+    ...options.settings,
+    ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
+  });
+
+  const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
+  const now = options.now ?? new Date().toISOString();
+
+  // Предматчевая фаза «Бан схем (Вето)»: таймеры не идут, раунды генерируются после определения победившей схемы
+  if (settings.formationSelectionMode === 'veto') {
+    const { veto, rngState } = buildFormationVetoState(settings, seed >>> 0);
+    const placeholderFormation = resolveFormation(veto.pool[0] ?? settings.formationId);
+    return {
+      id: options.id ?? `draft-${seed}`,
+      createdAt: now,
+      updatedAt: now,
+      status: 'FORMATION_VETO',
+      settings,
+      controlMode: settings.initialControlMode,
+      isPaused: false,
+      clockAtMs: null,
+      formation: placeholderFormation,
+      formationVeto: veto,
+      rounds: [],
+      currentRoundIndex: 0,
+      currentStepIndex: 0,
+      currentTurn: null,
+      pendingSlotSelection: null,
+      players: {
+        RED: createInitialPlayerState('RED', settings.redName, placeholderFormation, settings),
+        BLUE: createInitialPlayerState('BLUE', settings.blueName, placeholderFormation, settings),
+      },
+      pandoraPool: { good: [], weak: [] },
+      usedPandoraCardIds: [],
+      rngState,
+      actionLog: [],
+      timeoutDebuff: null,
+      history: [],
+      future: [],
+    };
+  }
+
+  const redFormation = resolvePlayerFormation(settings, 'RED');
+  const blueFormation = resolvePlayerFormation(settings, 'BLUE');
+  // Основная схема доски (для структуры раундов) — общая или схема Красного
+  const formation = settings.useIndividualFormations
+    ? redFormation
+    : resolveFormation(settings.formationId);
+
+  const initialized = initializeDraftRoundsForFormation({
+    formation,
+    redFormation,
+    blueFormation,
+    settings,
+    rngState: seed >>> 0,
+    pack: options.pack,
+    filters: options.filters,
+    sourceCards: options.sourceCards,
+  });
+
+  return {
+    id: options.id ?? `draft-${seed}`,
+    createdAt: now,
+    updatedAt: now,
+    status: initialized.firstTurn ? 'IN_PROGRESS' : 'FINISHED',
+    settings,
+    controlMode: settings.initialControlMode,
+    isPaused: false,
+    clockAtMs: Date.parse(now),
+    formation,
+    formationVeto: null,
+    rounds: initialized.rounds,
+    currentRoundIndex: 0,
+    currentStepIndex: 0,
+    currentTurn: initialized.firstTurn,
+    pendingSlotSelection: null,
+    players: initialized.players,
+    pandoraPool: initialized.pandoraPool,
+    usedPandoraCardIds: [],
+    rngState: initialized.rngState,
     actionLog: [],
     timeoutDebuff: null,
     history: [],
@@ -532,11 +699,101 @@ function cloneRoundState(round: DraftRoundState): DraftRoundState {
   };
 }
 
-function createSnapshot(state: DraftState, actionLabel?: string): DraftStateSnapshot {
-  const { status, rounds, currentRoundIndex, currentStepIndex, currentTurn, players,
-    usedPandoraCardIds, rngState, actionLog, timeoutDebuff } = state;
-  return structuredClone({ status, rounds, currentRoundIndex, currentStepIndex, currentTurn,
-    players, usedPandoraCardIds, rngState, actionLog, timeoutDebuff: timeoutDebuff ?? null, actionLabel });
+function cloneFormationVetoState(
+  veto: FormationVetoState | null | undefined,
+): FormationVetoState | null {
+  if (!veto) return null;
+  return {
+    pool: [...veto.pool],
+    bans: veto.bans.map((b) => ({ ...b })),
+    currentTurnSide: veto.currentTurnSide,
+    selectedFormationId: veto.selectedFormationId,
+    completedAtMs: veto.completedAtMs ?? null,
+  };
+}
+
+function createSnapshot(
+  state: DraftState,
+  actionLabel?: string,
+  includeVetoStructuralFields = false,
+): DraftStateSnapshot {
+  const {
+    status,
+    rounds,
+    currentRoundIndex,
+    currentStepIndex,
+    currentTurn,
+    players,
+    usedPandoraCardIds,
+    rngState,
+    actionLog,
+    timeoutDebuff,
+    formation,
+    formationVeto,
+    pandoraPool,
+  } = state;
+  const includeStructure = includeVetoStructuralFields || status === 'FORMATION_VETO';
+  return structuredClone({
+    status,
+    formationVeto: cloneFormationVetoState(formationVeto),
+    ...(includeStructure ? { formation, pandoraPool } : {}),
+    rounds,
+    currentRoundIndex,
+    currentStepIndex,
+    currentTurn,
+    players,
+    usedPandoraCardIds,
+    rngState,
+    actionLog,
+    timeoutDebuff: timeoutDebuff ?? null,
+    actionLabel,
+  });
+}
+
+/** Проверка прав доступа на бан схемы в предматчевой фазе formation_veto */
+export function canActorPerformVetoAction(
+  state: DraftState,
+  actor: ActionActor,
+): { allowed: boolean; reason?: DraftErrorCode; message?: string } {
+  if (state.status !== 'FORMATION_VETO' || !state.formationVeto) {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_PHASE',
+      message: 'Сейчас не фаза бана схем.',
+    };
+  }
+  if (state.formationVeto.selectedFormationId) {
+    return {
+      allowed: false,
+      reason: 'VETO_ALREADY_COMPLETED',
+      message: 'Схема матча уже определена.',
+    };
+  }
+  if (state.isPaused) {
+    return {
+      allowed: false,
+      reason: 'DRAFT_PAUSED',
+      message: 'Драфт поставлен на паузу.',
+    };
+  }
+  if (state.controlMode === 'HOST_ONLY') {
+    if (!actor.isHost) {
+      return {
+        allowed: false,
+        reason: 'UNAUTHORIZED_ACTION',
+        message: 'Включён режим ведущего (HOST_ONLY): ходы выполняет только хост.',
+      };
+    }
+    return { allowed: true };
+  }
+  if (actor.actorSide !== state.formationVeto.currentTurnSide) {
+    return {
+      allowed: false,
+      reason: 'WRONG_TURN_SIDE',
+      message: `Сейчас схему банит ${state.formationVeto.currentTurnSide === 'RED' ? 'Красный' : 'Синий'}.`,
+    };
+  }
+  return { allowed: true };
 }
 
 /** Возвращает сторону, имеющую право клика на текущем ходе (с учётом дебаффа opponent_picks) */
@@ -1214,17 +1471,18 @@ export function applyDraftAction(
   action: DraftAction,
   actor: ActionActor,
   nowMs?: number,
+  applyOptions?: ApplyDraftActionOptions,
 ): DraftActionResult {
   const now = nowMs ?? Date.now();
   let current = state;
   if (nowMs !== undefined && !state.isPaused && state.currentTurn && state.status === 'IN_PROGRESS') {
     const elapsed = Math.max(0, now - (state.clockAtMs ?? now));
-    current = reduceDraftAction(state, { type: 'TICK_TIMER', deltaMs: elapsed }, { isHost: true }).state;
+    current = reduceDraftAction(state, { type: 'TICK_TIMER', deltaMs: elapsed }, { isHost: true }, now).state;
   }
-  const result = reduceDraftAction(current, action, actor);
+  const result = reduceDraftAction(current, action, actor, now, applyOptions);
   if (!result.ok) return { ...result, state };
   const next = result.state;
-  if (action.type === 'UNDO' && next.currentTurn && !next.timeoutDebuff) {
+  if (action.type === 'UNDO' && next.status === 'IN_PROGRESS' && next.currentTurn && !next.timeoutDebuff) {
     const side = next.currentTurn.side;
     next.players[side].timeRemainingMs = Math.round(next.settings.initialTimerSeconds * 1000);
   }
@@ -1237,7 +1495,7 @@ export function applyDraftAction(
   if (next === state && !notice) return result;
   return { ...result, state: {
     ...next,
-    clockAtMs: next.isPaused || !next.currentTurn ? null : now,
+    clockAtMs: next.status !== 'IN_PROGRESS' || next.isPaused || !next.currentTurn ? null : now,
     canUndo: next.history.length > 0,
     canRedo: next.future.length > 0,
     lastActionLabel: label,
@@ -1249,8 +1507,206 @@ function reduceDraftAction(
   state: DraftState,
   action: DraftAction,
   actor: ActionActor,
+  nowMs: number,
+  applyOptions?: ApplyDraftActionOptions,
 ): DraftActionResult {
   switch (action.type) {
+    case 'BAN_FORMATION': {
+      const auth = canActorPerformVetoAction(state, actor);
+      if (!auth.allowed) {
+        return fail(state, auth.reason!, auth.message!);
+      }
+      const veto = state.formationVeto!;
+      if (!(action.formationId in FORMATIONS) || !veto.pool.includes(action.formationId)) {
+        return fail(state, 'INVALID_FORMATION', 'Эта схема не участвует в текущем вето.');
+      }
+      if (veto.bans.some((b) => b.formationId === action.formationId)) {
+        return fail(state, 'FORMATION_ALREADY_BANNED', 'Эта схема уже забанена.');
+      }
+
+      const bannerSide = veto.currentTurnSide;
+      const bannerName = state.players[bannerSide].name;
+      const snapshot = createSnapshot(
+        state,
+        `Бан схемы: ${action.formationId} (${bannerName})`,
+        true,
+      );
+
+      const nextBans = [...veto.bans, { formationId: action.formationId, by: bannerSide }];
+      const bannedSet = new Set(nextBans.map((b) => b.formationId));
+      const remaining = veto.pool.filter((id) => !bannedSet.has(id));
+
+      // Вето продолжается — ход переходит сопернику
+      if (remaining.length > 1) {
+        const nextVeto: FormationVetoState = {
+          pool: [...veto.pool],
+          bans: nextBans,
+          currentTurnSide: getOppositeSide(bannerSide),
+          selectedFormationId: null,
+          completedAtMs: null,
+        };
+        const nextLog = appendLog(
+          state.actionLog,
+          0,
+          'BAN_FORMATION',
+          `${bannerName} забанил схему ${action.formationId}`,
+          bannerSide,
+        );
+        return {
+          ok: true,
+          state: {
+            ...state,
+            updatedAt: new Date(nowMs).toISOString(),
+            formationVeto: nextVeto,
+            actionLog: nextLog,
+            history: [...state.history, snapshot].slice(-25),
+            future: [],
+          },
+        };
+      }
+
+      // Осталась ровно 1 незабаненная схема — фиксируем победителя и перестраиваем Раунд 1 строго под неё
+      const winningFormationId = remaining[0]!;
+      const winningFormation = resolveFormation(winningFormationId);
+      const nextSettings = normalizeDraftFormationSettings(
+        {
+          ...state.settings,
+          formationId: winningFormationId,
+          useIndividualFormations: false,
+          redFormationId: winningFormationId,
+          blueFormationId: winningFormationId,
+        },
+        winningFormationId,
+      );
+
+      const initialized = initializeDraftRoundsForFormation({
+        formation: winningFormation,
+        redFormation: winningFormation,
+        blueFormation: winningFormation,
+        settings: nextSettings,
+        rngState: state.rngState,
+        pack: applyOptions?.pregeneratedPack,
+        filters: applyOptions?.packFilters,
+        sourceCards: applyOptions?.sourceCards,
+      });
+
+      const completedVeto: FormationVetoState = {
+        pool: [...veto.pool],
+        bans: nextBans,
+        currentTurnSide: bannerSide,
+        selectedFormationId: winningFormationId,
+        completedAtMs: nowMs,
+      };
+
+      const nextLog = appendLog(
+        state.actionLog,
+        0,
+        'BAN_FORMATION',
+        `${bannerName} забанил схему ${action.formationId} · Выбрана схема матча: ${winningFormation.name}`,
+        bannerSide,
+      );
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          status: 'FORMATION_VETO',
+          settings: nextSettings,
+          formation: winningFormation,
+          formationVeto: completedVeto,
+          rounds: initialized.rounds,
+          currentRoundIndex: 0,
+          currentStepIndex: 0,
+          currentTurn: initialized.firstTurn,
+          players: initialized.players,
+          pandoraPool: initialized.pandoraPool,
+          pendingSlotSelection: null,
+          timeoutDebuff: null,
+          rngState: initialized.rngState,
+          actionLog: nextLog,
+          history: [...state.history, snapshot].slice(-25),
+          future: [],
+        },
+      };
+    }
+
+    case 'START_DRAFT_AFTER_VETO': {
+      if (!actor.isHost) {
+        return fail(state, 'UNAUTHORIZED_ACTION', 'Запустить Раунд 1 после вето может только хост.');
+      }
+      if (state.status !== 'FORMATION_VETO' || !state.formationVeto?.selectedFormationId) {
+        return fail(state, 'VETO_NOT_COMPLETED', 'Сначала завершите бан схем.');
+      }
+
+      const winningFormationId = state.formationVeto.selectedFormationId;
+      const winningFormation = resolveFormation(winningFormationId);
+      let rounds = state.rounds;
+      let players = state.players;
+      let pandoraPool = state.pandoraPool;
+      let currentTurn = state.currentTurn;
+      let rngState = state.rngState;
+      const nextSettings = normalizeDraftFormationSettings(
+        {
+          ...state.settings,
+          formationId: winningFormationId,
+          useIndividualFormations: false,
+          redFormationId: winningFormationId,
+          blueFormationId: winningFormationId,
+        },
+        winningFormationId,
+      );
+
+      if (rounds.length === 0 || state.formation.id !== winningFormationId) {
+        const initialized = initializeDraftRoundsForFormation({
+          formation: winningFormation,
+          redFormation: winningFormation,
+          blueFormation: winningFormation,
+          settings: nextSettings,
+          rngState: state.rngState,
+          pack: applyOptions?.pregeneratedPack,
+          filters: applyOptions?.packFilters,
+          sourceCards: applyOptions?.sourceCards,
+        });
+        rounds = initialized.rounds;
+        players = initialized.players;
+        pandoraPool = initialized.pandoraPool;
+        currentTurn = initialized.firstTurn;
+        rngState = initialized.rngState;
+      }
+
+      const nextLog = appendLog(
+        state.actionLog,
+        1,
+        'START_DRAFT_AFTER_VETO',
+        `Старт Раунда 1 по схеме ${winningFormation.name}`,
+      );
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          status: currentTurn ? 'IN_PROGRESS' : 'FINISHED',
+          isPaused: false,
+          settings: nextSettings,
+          formation: winningFormation,
+          rounds,
+          currentRoundIndex: 0,
+          currentStepIndex: 0,
+          currentTurn,
+          players,
+          pandoraPool,
+          pendingSlotSelection: null,
+          timeoutDebuff: null,
+          rngState,
+          actionLog: nextLog,
+          history: [],
+          future: [],
+        },
+      };
+    }
+
     case 'SET_CONTROL_MODE': {
       if (!actor.isHost) {
         return fail(state, 'UNAUTHORIZED_ACTION', 'Менять режим управления может только хост.');
@@ -1331,14 +1787,36 @@ function reduceDraftAction(
         return fail(state, 'NOTHING_TO_UNDO', 'Нет действий для отката.');
       }
       const previousSnapshot = state.history[state.history.length - 1]!;
-      const currentSnapshot = createSnapshot(state, previousSnapshot.actionLabel);
+      const currentSnapshot = createSnapshot(
+        state,
+        previousSnapshot.actionLabel,
+        state.status === 'FORMATION_VETO' || previousSnapshot.status === 'FORMATION_VETO',
+      );
       const nextHistory = state.history.slice(0, -1);
+      const restoredFormation = previousSnapshot.formation ?? state.formation;
+      const restoredSettings = previousSnapshot.formation
+        ? {
+            ...state.settings,
+            formationId: restoredFormation.id,
+            redFormationId: restoredFormation.id,
+            blueFormationId: restoredFormation.id,
+          }
+        : state.settings;
 
       return {
         ok: true,
         state: {
           ...state,
           ...previousSnapshot,
+          formation: restoredFormation,
+          settings: restoredSettings,
+          formationVeto: cloneFormationVetoState(previousSnapshot.formationVeto),
+          pandoraPool: previousSnapshot.pandoraPool
+            ? {
+                good: [...previousSnapshot.pandoraPool.good],
+                weak: [...previousSnapshot.pandoraPool.weak],
+              }
+            : state.pandoraPool,
           rounds: previousSnapshot.rounds.map(cloneRoundState),
           players: {
             RED: clonePlayerState(previousSnapshot.players.RED),
@@ -1347,7 +1825,7 @@ function reduceDraftAction(
           usedPandoraCardIds: [...previousSnapshot.usedPandoraCardIds],
           actionLog: [...previousSnapshot.actionLog],
           pendingSlotSelection: null,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
           history: nextHistory,
           future: [...state.future, currentSnapshot],
         },
@@ -1362,14 +1840,36 @@ function reduceDraftAction(
         return fail(state, 'NOTHING_TO_REDO', 'Нет действий для повтора.');
       }
       const nextSnapshot = state.future[state.future.length - 1]!;
-      const currentSnapshot = createSnapshot(state, nextSnapshot.actionLabel);
+      const currentSnapshot = createSnapshot(
+        state,
+        nextSnapshot.actionLabel,
+        state.status === 'FORMATION_VETO' || nextSnapshot.status === 'FORMATION_VETO',
+      );
       const nextFuture = state.future.slice(0, -1);
+      const restoredFormation = nextSnapshot.formation ?? state.formation;
+      const restoredSettings = nextSnapshot.formation
+        ? {
+            ...state.settings,
+            formationId: restoredFormation.id,
+            redFormationId: restoredFormation.id,
+            blueFormationId: restoredFormation.id,
+          }
+        : state.settings;
 
       return {
         ok: true,
         state: {
           ...state,
           ...nextSnapshot,
+          formation: restoredFormation,
+          settings: restoredSettings,
+          formationVeto: cloneFormationVetoState(nextSnapshot.formationVeto),
+          pandoraPool: nextSnapshot.pandoraPool
+            ? {
+                good: [...nextSnapshot.pandoraPool.good],
+                weak: [...nextSnapshot.pandoraPool.weak],
+              }
+            : state.pandoraPool,
           rounds: nextSnapshot.rounds.map(cloneRoundState),
           players: {
             RED: clonePlayerState(nextSnapshot.players.RED),
@@ -1378,7 +1878,7 @@ function reduceDraftAction(
           usedPandoraCardIds: [...nextSnapshot.usedPandoraCardIds],
           actionLog: [...nextSnapshot.actionLog],
           pendingSlotSelection: null,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
           history: [...state.history, currentSnapshot].slice(-25),
           future: nextFuture,
         },

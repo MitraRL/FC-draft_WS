@@ -4,12 +4,14 @@ import {
   type RealtimePresenceState,
   type SupabaseClient,
 } from '@supabase/supabase-js';
+import { FORMATIONS } from './formations';
 import type { PublicDraftSnapshot, PublicEventToast } from './publicSnapshot';
 import type {
   CloudConnectionTestResult,
   CloudOnlineConfig,
   CloudRoomLinks,
   DraftAction,
+  FormationId,
 } from './types';
 
 export const CLOUD_CHANNEL_PREFIX = 'fc27-draft:';
@@ -24,6 +26,7 @@ const SAFE_PIN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz2345
 /** Разрешённые игровые действия гостя (пауза, undo/redo, настройки и таймер строго запрещены) */
 export type GuestAllowedDraftAction = Extract<
   DraftAction,
+  | { type: 'BAN_FORMATION' }
   | { type: 'BAN_CARD' }
   | { type: 'PICK_CARD' }
   | { type: 'SELECT_SLOT' }
@@ -32,6 +35,7 @@ export type GuestAllowedDraftAction = Extract<
 >;
 
 const GUEST_ALLOWED_ACTION_TYPES = new Set<string>([
+  'BAN_FORMATION',
   'BAN_CARD',
   'PICK_CARD',
   'SELECT_SLOT',
@@ -332,6 +336,19 @@ export function authorizeCloudPlayerAction(
     return { ok: false, error: 'FORBIDDEN_HOST_COMMAND' };
   }
 
+  if (action.type === 'BAN_FORMATION') {
+    if (typeof action.formationId !== 'string' || !(action.formationId in FORMATIONS)) {
+      return { ok: false, error: 'INVALID_PAYLOAD' };
+    }
+    return {
+      ok: true,
+      payload: {
+        pin: obj.pin.trim(),
+        clientId,
+        action: { type: 'BAN_FORMATION', formationId: action.formationId as FormationId },
+      },
+    };
+  }
   if (action.type === 'BAN_CARD') {
     if (typeof action.cardId !== 'string' || !action.cardId) {
       return { ok: false, error: 'INVALID_PAYLOAD' };

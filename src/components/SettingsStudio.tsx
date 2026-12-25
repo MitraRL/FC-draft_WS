@@ -33,7 +33,11 @@ import {
 } from 'lucide-react';
 import { MOCK_CARDS, generateDraftPack } from '@shared/data/mockCards';
 import { STAGE_WIN_BONUS_PTS } from '@shared/engine/draftEngine';
-import { FORMATION_LIST } from '@shared/formations';
+import {
+  FORMATION_LIST,
+  getAvailableVetoPoolSizes,
+  normalizeVetoPoolSize,
+} from '@shared/formations';
 import { SAMPLE_PROMO_PATCH_JSON, createPromoCardFromBase } from '@shared/promoPatch';
 import {
   DEFAULT_OVR_TIER_THRESHOLDS,
@@ -1459,94 +1463,201 @@ export function SettingsStudio({
           {activeTab === 'RULES' && (
             <div className="grid gap-4 lg:grid-cols-2">
               <div className="space-y-4 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-white">Тактическая схема</h3>
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-sky-300">
-                    <input
-                      type="checkbox"
+                  <div className="inline-flex rounded-xl border border-white/10 bg-slate-950/75 p-0.5 text-xs font-bold">
+                    <button
+                      type="button"
                       disabled={readOnly}
-                      checked={Boolean(settings.useIndividualFormations)}
-                      onChange={(e) =>
+                      onClick={() => updateSettings({ formationSelectionMode: 'fixed' })}
+                      className={`rounded-lg px-2.5 py-1 transition ${
+                        (settings.formationSelectionMode ?? 'fixed') === 'fixed'
+                          ? 'bg-sky-500/30 text-white'
+                          : 'text-slate-400 hover:text-slate-200 disabled:opacity-60'
+                      }`}
+                    >
+                      Фиксированная схема
+                    </button>
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      onClick={() =>
                         updateSettings({
-                          useIndividualFormations: e.target.checked,
-                          redFormationId: settings.redFormationId ?? settings.formationId,
-                          blueFormationId: settings.blueFormationId ?? settings.formationId,
+                          formationSelectionMode: 'veto',
+                          formationVetoPoolSize: normalizeVetoPoolSize(
+                            settings.formationVetoPoolSize,
+                            FORMATION_LIST.length,
+                          ),
+                          formationVetoFirstBan: settings.formationVetoFirstBan ?? 'RANDOM',
+                          useIndividualFormations: false,
                         })
                       }
-                      className="h-4 w-4 accent-sky-400"
-                    />
-                    Индивидуальные схемы
-                  </label>
+                      className={`rounded-lg px-2.5 py-1 transition ${
+                        settings.formationSelectionMode === 'veto'
+                          ? 'bg-amber-500/30 text-amber-100'
+                          : 'text-slate-400 hover:text-slate-200 disabled:opacity-60'
+                      }`}
+                    >
+                      Бан схем (Вето)
+                    </button>
+                  </div>
                 </div>
 
-                {!settings.useIndividualFormations ? (
-                  <div className="flex flex-wrap gap-2">
-                    {FORMATION_LIST.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        disabled={readOnly}
-                        onClick={() =>
-                          updateSettings({
-                            formationId: preset.id,
-                            redFormationId: preset.id,
-                            blueFormationId: preset.id,
-                          })
-                        }
-                        className={`rounded-xl border px-3 py-2 text-xs font-bold transition ${
-                          settings.formationId === preset.id
-                            ? 'border-sky-400/70 bg-sky-500/25 text-white'
-                            : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:opacity-60'
-                        }`}
-                      >
-                        {preset.name} ({preset.rounds.length} р.)
-                      </button>
-                    ))}
+                {settings.formationSelectionMode === 'veto' ? (
+                  <div className="space-y-3 rounded-xl border border-amber-400/25 bg-slate-950/55 p-3.5">
+                    <p className="text-xs text-slate-300">
+                      Перед 1-м раундом игроки по очереди банят схемы из случайного нечётного пула;
+                      последняя оставшаяся автоматически становится схемой матча.
+                    </p>
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Количество схем в пуле (строго нечётное · доступно {FORMATION_LIST.length})
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {getAvailableVetoPoolSizes(FORMATION_LIST.length).map((size) => {
+                          const currentSize = normalizeVetoPoolSize(
+                            settings.formationVetoPoolSize,
+                            FORMATION_LIST.length,
+                          );
+                          return (
+                            <button
+                              key={size}
+                              type="button"
+                              disabled={readOnly}
+                              onClick={() => updateSettings({ formationVetoPoolSize: size })}
+                              className={`rounded-xl border px-3.5 py-2 text-xs font-extrabold transition ${
+                                currentSize === size
+                                  ? 'border-amber-400/70 bg-amber-500/25 text-amber-100'
+                                  : 'border-white/10 bg-slate-900 text-slate-300 hover:bg-white/10 disabled:opacity-60'
+                              }`}
+                            >
+                              {size} схем ({size - 1} бана)
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Кто банит первым
+                      </p>
+                      <div className="mt-2 grid grid-cols-3 gap-2">
+                        {(
+                          [
+                            { id: 'RED' as const, label: 'Красный', activeCls: 'border-rose-400/70 bg-rose-500/25 text-rose-100' },
+                            { id: 'BLUE' as const, label: 'Синий', activeCls: 'border-sky-400/70 bg-sky-500/25 text-sky-100' },
+                            { id: 'RANDOM' as const, label: 'Случайно (жребий)', activeCls: 'border-violet-400/70 bg-violet-500/25 text-violet-100' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={readOnly}
+                            onClick={() => updateSettings({ formationVetoFirstBan: opt.id })}
+                            className={`rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                              (settings.formationVetoFirstBan ?? 'RANDOM') === opt.id
+                                ? opt.activeCls
+                                : 'border-white/10 bg-slate-900 text-slate-300 hover:bg-white/10 disabled:opacity-60'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
                 ) : (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-rose-300">
-                        Схема Красного
+                  <>
+                    <div className="flex justify-end">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-sky-300">
+                        <input
+                          type="checkbox"
+                          disabled={readOnly}
+                          checked={Boolean(settings.useIndividualFormations)}
+                          onChange={(e) =>
+                            updateSettings({
+                              useIndividualFormations: e.target.checked,
+                              redFormationId: settings.redFormationId ?? settings.formationId,
+                              blueFormationId: settings.blueFormationId ?? settings.formationId,
+                            })
+                          }
+                          className="h-4 w-4 accent-sky-400"
+                        />
+                        Индивидуальные схемы
                       </label>
-                      <select
-                        disabled={readOnly}
-                        value={settings.redFormationId ?? settings.formationId}
-                        onChange={(e) =>
-                          updateSettings({
-                            redFormationId: e.target.value as FormationId,
-                            formationId: e.target.value as FormationId,
-                          })
-                        }
-                        className="w-full rounded-xl border border-rose-500/35 bg-slate-950 px-3 py-2 text-xs font-bold text-white outline-none"
-                      >
-                        {FORMATION_LIST.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({p.rounds.length} р.)
-                          </option>
-                        ))}
-                      </select>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-sky-300">
-                        Схема Синего
-                      </label>
-                      <select
-                        disabled={readOnly}
-                        value={settings.blueFormationId ?? settings.formationId}
-                        onChange={(e) =>
-                          updateSettings({ blueFormationId: e.target.value as FormationId })
-                        }
-                        className="w-full rounded-xl border border-sky-500/35 bg-slate-950 px-3 py-2 text-xs font-bold text-white outline-none"
-                      >
-                        {FORMATION_LIST.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name} ({p.rounds.length} р.)
-                          </option>
+
+                    {!settings.useIndividualFormations ? (
+                      <div className="flex flex-wrap gap-2">
+                        {FORMATION_LIST.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            disabled={readOnly}
+                            onClick={() =>
+                              updateSettings({
+                                formationId: preset.id,
+                                redFormationId: preset.id,
+                                blueFormationId: preset.id,
+                              })
+                            }
+                            className={`rounded-xl border px-3 py-2 text-xs font-bold transition ${
+                              settings.formationId === preset.id
+                                ? 'border-sky-400/70 bg-sky-500/25 text-white'
+                                : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:opacity-60'
+                            }`}
+                          >
+                            {preset.name} ({preset.rounds.length} р.)
+                          </button>
                         ))}
-                      </select>
-                    </div>
-                  </div>
+                      </div>
+                    ) : (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-rose-300">
+                            Схема Красного
+                          </label>
+                          <select
+                            disabled={readOnly}
+                            value={settings.redFormationId ?? settings.formationId}
+                            onChange={(e) =>
+                              updateSettings({
+                                redFormationId: e.target.value as FormationId,
+                                formationId: e.target.value as FormationId,
+                              })
+                            }
+                            className="w-full rounded-xl border border-rose-500/35 bg-slate-950 px-3 py-2 text-xs font-bold text-white outline-none"
+                          >
+                            {FORMATION_LIST.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} ({p.rounds.length} р.)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-sky-300">
+                            Схема Синего
+                          </label>
+                          <select
+                            disabled={readOnly}
+                            value={settings.blueFormationId ?? settings.formationId}
+                            onChange={(e) =>
+                              updateSettings({ blueFormationId: e.target.value as FormationId })
+                            }
+                            className="w-full rounded-xl border border-sky-500/35 bg-slate-950 px-3 py-2 text-xs font-bold text-white outline-none"
+                          >
+                            {FORMATION_LIST.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} ({p.rounds.length} р.)
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    )}
+                  </>
                 )}
 
                 <div>

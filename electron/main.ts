@@ -217,6 +217,7 @@ function getOrCreateRoomServer(): DraftRoomServer {
       ...paths,
       cardImageCache: getCardImageCache(),
       futDbAssetCache: getFutDbSyncService().getAssetCache(),
+      getSourceCards: () => getFc27SyncService().loadLocal()?.cards,
       onTunnelUpdated: (tunnel: TunnelState) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('tunnel:updated', tunnel);
