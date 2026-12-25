@@ -65,8 +65,13 @@ const OFFICIAL_EA_HOSTS = new Set([
 ]);
 
 export function getOfficialLeagueBadgeUrl(url: string | undefined): string | undefined {
-  if (!url || !URL.canParse(url)) return;
-  const parsed = new URL(url);
+  if (!url) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
   if (parsed.protocol === 'https:' && !parsed.port && OFFICIAL_EA_HOSTS.has(parsed.hostname)) {
     return parsed.href;
   }

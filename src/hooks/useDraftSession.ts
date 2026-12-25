@@ -283,9 +283,15 @@ export function useDraftSession(
 
   const [phase, setPhase] = useState<SessionPhase>('START');
   const [appMode, setAppMode] = useState<AppMode | null>(null);
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('DISCONNECTED');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() =>
+    !isElectron && (parsedCloudUrl.role === 'spectator' || parsedCloudUrl.role === 'player' || Boolean(watchCodeFromUrl))
+      ? 'CONNECTING'
+      : 'DISCONNECTED',
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isBusy, setIsBusy] = useState(false);
+  const [isBusy, setIsBusy] = useState<boolean>(() =>
+    !isElectron && (parsedCloudUrl.role === 'spectator' || Boolean(watchCodeFromUrl)),
+  );
 
   const [identity, setIdentity] = useState<SessionIdentity | null>(null);
   const [lobby, setLobby] = useState<LobbyState | null>(null);
@@ -302,6 +308,7 @@ export function useDraftSession(
   const joinPayloadRef = useRef<JoinRoomPayload | null>(null);
   const cloudHostRef = useRef<CloudHostRoomRuntime | null>(null);
   const cloudClientRef = useRef<CloudClientTransport | null>(null);
+  const cloudConnectSeqRef = useRef<number>(0);
   const clockOffsetRef = useRef<number>(0);
 
   const draftRef = useRef<DraftState | null>(null);
@@ -678,11 +685,17 @@ export function useDraftSession(
         return false;
       }
 
+      const connectSeq = ++cloudConnectSeqRef.current;
       await teardownCloudTransports(false);
+      if (cloudConnectSeqRef.current !== connectSeq) {
+        return false;
+      }
       disconnectSocket();
       setErrorMessage(null);
       setIsBusy(true);
+      setConnectionStatus('CONNECTING');
 
+      const normalizedRoomId = options.roomId.trim().toUpperCase();
       const clientId = getOrCreateClientId();
       if (options.role === 'spectator') {
         const specIdentity: SessionIdentity = {
@@ -710,22 +723,26 @@ export function useDraftSession(
 
       const transport = new CloudClientTransport({
         config: cfg,
-        roomId: options.roomId,
+        roomId: normalizedRoomId,
         role: options.role,
         clientId,
         pin: options.pin,
         playerName: options.playerName,
         callbacks: {
           onStatusChanged: (status, err) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
             setConnectionStatus(status);
             if (status === 'CONNECTED') {
-              setIsBusy(false);
+              if (lobbyRef.current || draftRef.current) {
+                setIsBusy(false);
+              }
             } else if (status === 'ERROR') {
               setIsBusy(false);
               if (err) setErrorMessage(err);
             }
           },
           onPresenceChanged: (summary) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
             setLobby((prev) =>
               prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
             );
@@ -734,25 +751,42 @@ export function useDraftSession(
             );
           },
           onSnapshot: (publicSnap, clockOffsetMs) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
             clockOffsetRef.current = clockOffsetMs;
-            const roomSnap = hydratePublicSnapshotToRoomSnapshot(
-              publicSnap,
-              Date.now(),
-              clockOffsetMs,
-            );
+            let roomSnap: RoomSnapshot;
+            try {
+              roomSnap = hydratePublicSnapshotToRoomSnapshot(
+                publicSnap,
+                Date.now(),
+                clockOffsetMs,
+              );
+            } catch (err) {
+              setIsBusy(false);
+              setConnectionStatus('ERROR');
+              setErrorMessage(
+                err instanceof Error
+                  ? `Ошибка обработки состояния комнаты: ${err.message}`
+                  : 'Не удалось обработать снимок состояния комнаты.',
+              );
+              return;
+            }
+
+            setErrorMessage(null);
+            setIsBusy(false);
+            setConnectionStatus('CONNECTED');
 
             setPublicRoomMeta({
               appName: 'EA FC 27 Fantasy Draft',
               active: true,
               requiresPin: true,
-              hostName: publicSnap.lobby.hostName,
-              phase: publicSnap.phase,
-              formationId: publicSnap.lobby.formationId,
-              controlMode: publicSnap.lobby.controlMode,
-              guestConnected: publicSnap.lobby.participants.some(
+              hostName: roomSnap.lobby.hostName,
+              phase: roomSnap.lobby.phase,
+              formationId: roomSnap.lobby.formationId,
+              controlMode: roomSnap.lobby.controlMode,
+              guestConnected: roomSnap.lobby.participants.some(
                 (p) => p.role === 'GUEST' && p.connected,
               ),
-              spectatorCount: publicSnap.spectatorCount,
+              spectatorCount: roomSnap.lobby.spectatorCount ?? 0,
             });
 
             // Если гость ещё не ввёл ник (cloudJoinPending активен), не переводим его на экран лобби до ввода ника
@@ -765,11 +799,13 @@ export function useDraftSession(
             applyRoomSnapshot(roomSnap);
           },
           onToast: (toast) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
             setDraft((prev) =>
               prev ? { ...prev, hostNotice: { message: toast.message, at: toast.at } } : prev,
             );
           },
           onRoomClosed: (reason) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
             saveCloudGuestSession(null);
             void teardownCloudTransports(false);
             setLobby(null);
@@ -777,6 +813,7 @@ export function useDraftSession(
             setIdentity(null);
             setAppMode(null);
             setPhase('START');
+            setIsBusy(false);
             setConnectionStatus('DISCONNECTED');
             setErrorMessage(reason || 'Хост закрыл комнату.');
           },
@@ -841,12 +878,10 @@ export function useDraftSession(
     if (typeof window === 'undefined' || !watchCodeFromUrl) {
       return false;
     }
-    if (
-      isCloudSupabaseConfigured(cloudConfigRef.current) &&
-      (window.location.hostname.endsWith('.github.io') || parsedCloudUrl.role === 'spectator')
-    ) {
+    const isGitHubPages = window.location.hostname.endsWith('.github.io');
+    if (isGitHubPages || parsedCloudUrl.role === 'spectator') {
       const origin = window.location.origin;
-      if (window.location.protocol === 'http:' && window.location.port !== '5173') {
+      if (!isGitHubPages && window.location.protocol === 'http:' && window.location.port !== '5173') {
         try {
           const metaRes = await fetch(`${origin}/api/room-meta`);
           const contentType = metaRes.headers.get('content-type') ?? '';
@@ -860,10 +895,13 @@ export function useDraftSession(
           // Нет локального Express — подключаемся через Supabase Cloud
         }
       }
-      return connectCloudClient({ roomId: watchCodeFromUrl, role: 'spectator' });
+      return connectCloudClient({
+        roomId: parsedCloudUrl.role === 'spectator' ? parsedCloudUrl.roomId : watchCodeFromUrl.toUpperCase(),
+        role: 'spectator',
+      });
     }
     return connectLanWatch(window.location.origin, watchCodeFromUrl);
-  }, [connectCloudClient, connectLanWatch, parsedCloudUrl.role, watchCodeFromUrl]);
+  }, [connectCloudClient, connectLanWatch, parsedCloudUrl, watchCodeFromUrl]);
 
   // Подписка на обновления статуса туннеля из Electron IPC
   useEffect(() => {
@@ -909,8 +947,13 @@ export function useDraftSession(
 
     // 2. Режим наблюдателя (?watch=<roomId>)
     if (parsedCloudUrl.role === 'spectator' && watchCodeFromUrl) {
+      const targetRoomId = parsedCloudUrl.roomId;
       void (async () => {
-        if (window.location.protocol === 'http:' && window.location.port !== '5173') {
+        if (
+          !window.location.hostname.endsWith('.github.io') &&
+          window.location.protocol === 'http:' &&
+          window.location.port !== '5173'
+        ) {
           try {
             const res = await fetch(`${origin}/api/room-meta`);
             const ct = res.headers.get('content-type') ?? '';
@@ -926,7 +969,7 @@ export function useDraftSession(
           }
         }
         if (!cancelled) {
-          await connectCloudClient({ roomId: watchCodeFromUrl, role: 'spectator' });
+          await connectCloudClient({ roomId: targetRoomId, role: 'spectator' });
         }
       })();
       return () => {

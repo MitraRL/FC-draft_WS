@@ -344,8 +344,17 @@ export function LobbyScreen({
   if (session.isWatchSpectator) {
     const redParticipant = lobby?.participants.find((p) => p.side === 'RED') ?? null;
     const blueParticipant = lobby?.participants.find((p) => p.side === 'BLUE') ?? null;
+    const isWaitingForInitialSnapshot =
+      !lobby &&
+      !session.errorMessage &&
+      (session.connectionStatus === 'CONNECTING' ||
+        session.connectionStatus === 'RECONNECTING' ||
+        session.connectionStatus === 'CONNECTED' ||
+        session.isBusy);
     const isConnecting =
-      session.connectionStatus === 'CONNECTING' || session.connectionStatus === 'RECONNECTING';
+      session.connectionStatus === 'CONNECTING' ||
+      session.connectionStatus === 'RECONNECTING' ||
+      isWaitingForInitialSnapshot;
 
     return (
       <div className="min-h-screen bg-[radial-gradient(ellipse_at_top_left,_rgba(244,63,94,0.16),_transparent_42%),radial-gradient(ellipse_at_top_right,_rgba(56,189,248,0.16),_transparent_42%),#080c16] px-4 py-8 text-slate-100 sm:px-6">

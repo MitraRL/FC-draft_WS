@@ -585,6 +585,7 @@ export function DraftSummary({
             {hoveredPlayer && (
               <CardHoverTooltip
                 card={hoveredPlayer.card}
+                showGgRating={draft.settings.showGgRating}
                 anchor={hoveredPlayer.anchor}
                 preview={null}
                 previewSide={hoveredPlayer.side}

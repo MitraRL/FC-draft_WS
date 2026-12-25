@@ -1,5 +1,6 @@
 import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
-import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide } from './engine/draftEngine';
+import { findOptimalSquadChemistry } from './engine/chemistryEngine';
+import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide, getPlayerAllCards } from './engine/draftEngine';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
 import { getSpecialDynamicImageUrl } from './specialCardDetails';
@@ -77,11 +78,20 @@ export interface PublicPlayerSnapshot {
   formationId: FormationId;
   timeRemainingMs: number;
   slots: Record<string, DraftCard | null>;
+  /**
+   * Ссылки на карты текущего активного раунда (уже переданные в `rounds[activeRoundIndex].cards`),
+   * чтобы не дублировать одни и те же 1 КБ объекты и удерживать FINISHED-снапшот строго < 50 КБ.
+   */
+  slotCardIds?: Record<string, string>;
   pandoraUsed: boolean;
   /** Открытая карта Пандоры передаётся ТОЛЬКО после реальной активации */
   pandoraCard: DraftCard | null;
   pandoraOutcome: 'GOOD' | 'WEAK' | null;
-  optimalSquad: OptimalSquadResult;
+  /**
+   * Опционально на проводе (в новых снапшотах не дублируется, а мгновенно пересчитывается
+   * на клиенте по `slots + pandoraCard`, удерживая даже FINISHED-снапшот строго < 50 КБ).
+   */
+  optimalSquad?: OptimalSquadResult;
 }
 
 export interface PublicActiveDraftSnapshot {
@@ -141,15 +151,15 @@ export interface BuildPublicSnapshotOptions {
 }
 
 function isDirectHttpsUrl(url: string | undefined): url is string {
-  return Boolean(url && /^https:\/\//i.test(url) && !url.startsWith('data:'));
-}
-
-function normalizeStaticWebCardUrl(url: string | undefined): string | undefined {
-  if (!url || url.startsWith('data:')) return undefined;
-  if (/^https:\/\//i.test(url)) return url;
-  if (url.startsWith('/cards/')) return `.${url}`;
-  if (url.startsWith('./cards/')) return url;
-  return undefined;
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!/^https:\/\//i.test(trimmed) || /^data:/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function isNumericId(val: string | number | undefined): string | undefined {
@@ -158,22 +168,42 @@ function isNumericId(val: string | number | undefined): string | undefined {
   return /^\d{1,12}$/.test(s) && Number(s) > 0 ? s : undefined;
 }
 
+function isFutggHotlinkHost(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    return new URL(url).hostname === 'game-assets.fut.gg';
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Очищает карточку от base64, серверных прокси-полей и лишних метаданных,
- * оставляя только поля, нужные FutCard.tsx, превью химии и экрану итогов,
- * с прямыми HTTPS CDN ссылками для статического веб-клиента (GitHub Pages).
+ * Очищает карточку от base64, локальных путей (`file://`, `fc-card://`, `/api/`, `./cards/`, `E:\`)
+ * и лишних метаданных, оставляя только строго публичные `https://` URL для веб-клиента (GitHub Pages):
+ * - портрет: `dynamicImageUrl` (https) -> `sourceImageUrl` (https) -> `imageUrl` (https) -> EA CDN;
+ *   при наличии `dynamicImageUrl` дополнительно передаёт резервный `sourceImageUrl` на случай 403/ошибки CDN;
+ * - клуб / нация / лига: публичные `https://` URL (для блокируемого по hotlink `game-assets.fut.gg`
+ *   предпочитает стабильный публичный FutWiz CDN по точному EA ID, без 403 и в 2.5× короче).
  */
 export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
   const migrated = migrateEaCardPortrait(card);
-  const dynamicUrl =
+  const rawDynamicUrl =
     migrated.specialImageIsDynamic === true ? getSpecialDynamicImageUrl(migrated) : undefined;
+  const dynamicUrl = isDirectHttpsUrl(rawDynamicUrl) ? rawDynamicUrl : undefined;
 
   const eaBaseId = isNumericId(migrated.basePlayerId);
-  const resolvedPortraitUrl =
-    dynamicUrl ??
-    (isDirectHttpsUrl(migrated.sourceImageUrl) ? migrated.sourceImageUrl : undefined) ??
-    normalizeStaticWebCardUrl(migrated.imageUrl) ??
+  const httpsSourcePortrait = isDirectHttpsUrl(migrated.sourceImageUrl)
+    ? migrated.sourceImageUrl
+    : undefined;
+  const httpsImagePortrait = isDirectHttpsUrl(migrated.imageUrl)
+    ? migrated.imageUrl
+    : undefined;
+  const fallbackPortraitUrl =
+    httpsSourcePortrait ??
+    (httpsImagePortrait && httpsImagePortrait !== dynamicUrl ? httpsImagePortrait : undefined) ??
     (eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined);
+
+  const resolvedPortraitUrl = dynamicUrl ?? fallbackPortraitUrl;
 
   const nationNumeric =
     isNumericId(migrated.futdbNationId) ??
@@ -182,10 +212,14 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
       const known = resolveKnownNationId(migrated.nationName);
       return known ? String(known) : undefined;
     })();
-  const resolvedNationUrl =
+  const futwizNationUrl = nationNumeric ? buildFutwizNationFlagUrl(nationNumeric) : undefined;
+  const rawNationHttps =
     (isDirectHttpsUrl(migrated.nationSourceImageUrl) ? migrated.nationSourceImageUrl : undefined) ??
-    (isDirectHttpsUrl(migrated.nationImageUrl) ? migrated.nationImageUrl : undefined) ??
-    (nationNumeric ? buildFutwizNationFlagUrl(nationNumeric) : undefined);
+    (isDirectHttpsUrl(migrated.nationImageUrl) ? migrated.nationImageUrl : undefined);
+  const resolvedNationUrl =
+    rawNationHttps && !isFutggHotlinkHost(rawNationHttps)
+      ? rawNationHttps
+      : (futwizNationUrl ?? rawNationHttps);
 
   const isIconOrHero = migrated.cardType === 'ICON' || migrated.cardType === 'HERO';
   const clubNumeric = isIconOrHero
@@ -196,17 +230,24 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
         const known = resolveKnownClubId(migrated.clubName);
         return known ? String(known) : undefined;
       })());
-  const resolvedClubUrl = isIconOrHero
+  const futwizClubUrl = clubNumeric ? buildFutwizClubBadgeUrl(clubNumeric) : undefined;
+  const rawClubHttps = isIconOrHero
     ? undefined
     : ((isDirectHttpsUrl(migrated.clubSourceImageUrl) ? migrated.clubSourceImageUrl : undefined) ??
-      (isDirectHttpsUrl(migrated.clubImageUrl) ? migrated.clubImageUrl : undefined) ??
-      (clubNumeric ? buildFutwizClubBadgeUrl(clubNumeric) : undefined));
+      (isDirectHttpsUrl(migrated.clubImageUrl) ? migrated.clubImageUrl : undefined));
+  const resolvedClubUrl = isIconOrHero
+    ? undefined
+    : rawClubHttps && !isFutggHotlinkHost(rawClubHttps)
+      ? rawClubHttps
+      : (futwizClubUrl ?? rawClubHttps);
 
   const badgeCard = migrateLeagueBadge(migrated);
   const leagueKey = getLeagueBadgeKey(badgeCard);
+  const publicLeagueFallback = leagueKey ? getPublicLeagueBadgeUrl(leagueKey) : undefined;
   const resolvedLeagueUrl =
     (isDirectHttpsUrl(badgeCard.leagueSourceImageUrl) ? badgeCard.leagueSourceImageUrl : undefined) ??
-    (leagueKey ? getPublicLeagueBadgeUrl(leagueKey) : undefined) ??
+    (isDirectHttpsUrl(migrated.leagueImageUrl) ? migrated.leagueImageUrl : undefined) ??
+    (isDirectHttpsUrl(publicLeagueFallback) ? publicLeagueFallback : undefined) ??
     (isDirectHttpsUrl(badgeCard.leagueImageUrl) ? badgeCard.leagueImageUrl : undefined);
 
   const compact: DraftCard = {
@@ -214,7 +255,7 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
     basePlayerId: migrated.basePlayerId,
     name: migrated.name,
     ovr: migrated.ovr,
-    positions: [...migrated.positions],
+    positions: Array.isArray(migrated.positions) ? [...migrated.positions] : ['CM'],
     clubId: migrated.clubId,
     clubName: migrated.clubName,
     leagueId: migrated.leagueId,
@@ -243,15 +284,25 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
   if (migrated.weakFoot) compact.weakFoot = migrated.weakFoot;
   if (migrated.rarityId !== undefined) compact.rarityId = migrated.rarityId;
   if (migrated.rarityName) compact.rarityName = migrated.rarityName;
-  if (migrated.promoName) compact.promoName = migrated.promoName;
-  if (migrated.cardShell) compact.cardShell = migrated.cardShell;
-  if (migrated.imageKind) compact.imageKind = migrated.imageKind;
+  if (migrated.promoName && migrated.promoName !== migrated.rarityName) {
+    compact.promoName = migrated.promoName;
+  }
+  if (migrated.imageKind === 'FULL_CARD') compact.imageKind = migrated.imageKind;
   if (migrated.chemProfile) compact.chemProfile = { ...migrated.chemProfile };
 
   if (resolvedPortraitUrl) compact.imageUrl = resolvedPortraitUrl;
   if (dynamicUrl) {
     compact.specialImageIsDynamic = true;
-    compact.dynamicImageUrl = dynamicUrl;
+    // Передаём резервный sourceImageUrl, только если он отличается от стандартного EA FC27 URL по basePlayerId
+    // (стандартный buildEaPortraitUrl(basePlayerId) восстанавливается детерминированно на клиенте без лишних байт).
+    const canonicalEaFallback = eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined;
+    if (
+      fallbackPortraitUrl &&
+      fallbackPortraitUrl !== dynamicUrl &&
+      fallbackPortraitUrl !== canonicalEaFallback
+    ) {
+      compact.sourceImageUrl = fallbackPortraitUrl;
+    }
   }
   if (resolvedNationUrl) compact.nationImageUrl = resolvedNationUrl;
   if (resolvedClubUrl) compact.clubImageUrl = resolvedClubUrl;
@@ -311,10 +362,18 @@ function computeAuthoritativeRemainingMs(
 function serializePlayerForSnapshot(
   player: PlayerDraftState,
   remainingMs: number,
+  activeRoundCardIds?: ReadonlySet<string>,
 ): PublicPlayerSnapshot {
   const slots: Record<string, DraftCard | null> = {};
+  const slotCardIds: Record<string, string> = {};
   for (const [slotId, card] of Object.entries(player.slots)) {
-    slots[slotId] = card ? sanitizeCardForPublicSnapshot(card) : null;
+    if (!card) {
+      slots[slotId] = null;
+    } else if (activeRoundCardIds?.has(card.id)) {
+      slotCardIds[slotId] = card.id;
+    } else {
+      slots[slotId] = sanitizeCardForPublicSnapshot(card);
+    }
   }
 
   const exposedPandoraCard =
@@ -330,19 +389,10 @@ function serializePlayerForSnapshot(
     formationId: player.formation.id,
     timeRemainingMs: remainingMs,
     slots,
+    ...(Object.keys(slotCardIds).length > 0 ? { slotCardIds } : {}),
     pandoraUsed: player.pandoraUsed,
     pandoraCard: exposedPandoraCard,
     pandoraOutcome: player.pandoraUsed ? player.pandoraOutcome : null,
-    optimalSquad: {
-      ...player.optimalSquad,
-      benchedCard: player.optimalSquad.benchedCard
-        ? sanitizeCardForPublicSnapshot(player.optimalSquad.benchedCard)
-        : null,
-      startingAssignments: player.optimalSquad.startingAssignments.map((assignment) => ({
-        ...assignment,
-        card: assignment.card ? sanitizeCardForPublicSnapshot(assignment.card) : null,
-      })),
-    },
   };
 }
 
@@ -453,6 +503,27 @@ export function buildPublicDraftSnapshot(
             }
           : null;
 
+  const serializedRounds: PublicRoundSnapshot[] = draft.rounds.map((round, idx) => ({
+    roundNumber: round.roundNumber,
+    title: round.title,
+    slotIds: [...round.slotIds],
+    slotIdsBySide: round.slotIdsBySide
+      ? { RED: [...round.slotIdsBySide.RED], BLUE: [...round.slotIdsBySide.BLUE] }
+      : undefined,
+    positions: [...round.positions],
+    requireGkFirstPick: round.requireGkFirstPick,
+    cards:
+      idx === activeRoundIndex
+        ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(sanitizeCardForPublicSnapshot))
+        : [],
+    bannedCardIds: idx === activeRoundIndex ? [...round.bannedCardIds] : [],
+    pickedCardIds: idx === activeRoundIndex ? { ...round.pickedCardIds } : {},
+    turnTape: idx === activeRoundIndex ? round.turnTape.map((step) => ({ ...step })) : [],
+  }));
+  const activeRoundCardIds = new Set(
+    (serializedRounds[activeRoundIndex]?.cards ?? []).map((c) => c.id),
+  );
+
   const publicDraft: PublicActiveDraftSnapshot = {
     id: draft.id,
     createdAt: draft.createdAt,
@@ -466,26 +537,10 @@ export function buildPublicDraftSnapshot(
     currentTurn: draft.currentTurn ? { ...draft.currentTurn } : null,
     turnEndsAt,
     pausedRemainingMs,
-    rounds: draft.rounds.map((round, idx) => ({
-      roundNumber: round.roundNumber,
-      title: round.title,
-      slotIds: [...round.slotIds],
-      slotIdsBySide: round.slotIdsBySide
-        ? { RED: [...round.slotIdsBySide.RED], BLUE: [...round.slotIdsBySide.BLUE] }
-        : undefined,
-      positions: [...round.positions],
-      requireGkFirstPick: round.requireGkFirstPick,
-      cards:
-        idx === activeRoundIndex
-          ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(sanitizeCardForPublicSnapshot))
-          : [],
-      bannedCardIds: [...round.bannedCardIds],
-      pickedCardIds: { ...round.pickedCardIds },
-      turnTape: round.turnTape.map((step) => ({ ...step })),
-    })),
+    rounds: serializedRounds,
     players: {
-      RED: serializePlayerForSnapshot(draft.players.RED, redRemaining),
-      BLUE: serializePlayerForSnapshot(draft.players.BLUE, blueRemaining),
+      RED: serializePlayerForSnapshot(draft.players.RED, redRemaining, activeRoundCardIds),
+      BLUE: serializePlayerForSnapshot(draft.players.BLUE, blueRemaining, activeRoundCardIds),
     },
     pendingSlotSelection: draft.pendingSlotSelection
       ? {
@@ -547,26 +602,41 @@ export function hydratePublicSnapshotToRoomSnapshot(
   localNow = Date.now(),
   clockOffsetMs = 0,
 ): RoomSnapshot {
+  const safeSettings: DraftSettings = {
+    ...DEFAULT_DRAFT_SETTINGS,
+    ...(snapshot.lobby?.settings ?? {}),
+    appMode: 'ONLINE',
+  };
+  const safeFormationId: FormationId =
+    snapshot.lobby?.formationId && snapshot.lobby.formationId in FORMATIONS
+      ? snapshot.lobby.formationId
+      : safeSettings.formationId in FORMATIONS
+        ? safeSettings.formationId
+        : '4-2-1-3';
+  const safeParticipants = Array.isArray(snapshot.lobby?.participants)
+    ? snapshot.lobby.participants
+    : [];
+
   const lobby: LobbyState = {
-    phase: snapshot.phase,
+    phase: snapshot.phase === 'DRAFTING' ? 'DRAFTING' : 'LOBBY',
     roomPin: '',
-    spectatorCount: snapshot.spectatorCount,
+    spectatorCount: Math.max(0, Math.floor(snapshot.spectatorCount ?? 0)),
     transportMode: 'CLOUD',
     port: 0,
     appMode: 'ONLINE',
-    controlMode: snapshot.lobby.controlMode,
-    formationId: snapshot.lobby.formationId,
-    hostSide: snapshot.lobby.hostSide,
-    hostName: snapshot.lobby.hostName,
-    guestName: snapshot.lobby.guestName,
-    participants: snapshot.lobby.participants.map((p) => ({
+    controlMode: snapshot.lobby?.controlMode ?? safeSettings.initialControlMode,
+    formationId: safeFormationId,
+    hostSide: snapshot.lobby?.hostSide === 'BLUE' ? 'BLUE' : 'RED',
+    hostName: snapshot.lobby?.hostName || safeSettings.redName,
+    guestName: snapshot.lobby?.guestName ?? null,
+    participants: safeParticipants.map((p) => ({
       clientId: p.role === 'HOST' ? 'cloud-host' : 'cloud-guest',
       socketId: '',
-      name: p.name,
+      name: p.name || (p.role === 'HOST' ? 'Хост' : 'Соперник'),
       role: p.role,
-      side: p.side,
-      ready: p.ready,
-      connected: p.connected,
+      side: p.side === 'BLUE' ? 'BLUE' : 'RED',
+      ready: Boolean(p.ready),
+      connected: Boolean(p.connected),
       connectedAt: '',
     })),
     addresses: [],
@@ -576,68 +646,141 @@ export function hydratePublicSnapshotToRoomSnapshot(
       downloadUrl: '',
       recommendedDir: '',
     },
-    settings: snapshot.lobby.settings,
+    settings: safeSettings,
   };
 
   if (!snapshot.draft) {
     return {
       lobby,
       draft: null,
-      serverTime: snapshot.hostNow,
+      serverTime: snapshot.hostNow ?? localNow,
     };
   }
 
   const d = snapshot.draft;
-  const mainFormation = FORMATIONS[d.formationId] ?? FORMATIONS['4-2-1-3'];
-  const hydratePlayer = (p: PublicPlayerSnapshot): PlayerDraftState => {
-    const formation = FORMATIONS[p.formationId] ?? mainFormation;
+  const mainFormation = FORMATIONS[d.formationId] ?? FORMATIONS[safeFormationId] ?? FORMATIONS['4-2-1-3'];
+  const pausedRemainingMs: Record<PlayerSide, number> = {
+    RED: d.pausedRemainingMs?.RED ?? d.players?.RED?.timeRemainingMs ?? 0,
+    BLUE: d.pausedRemainingMs?.BLUE ?? d.players?.BLUE?.timeRemainingMs ?? 0,
+  };
+
+  const hydrateCard = (card: DraftCard): DraftCard => {
+    if (card.specialImageIsDynamic && !card.sourceImageUrl) {
+      const baseId = isNumericId(card.basePlayerId);
+      if (baseId) {
+        return { ...card, sourceImageUrl: buildEaPortraitUrl(baseId) };
+      }
+    }
+    return card;
+  };
+
+  const rawRounds = Array.isArray(d.rounds) ? d.rounds : [];
+  const rounds: DraftRoundState[] = rawRounds.map((r, idx) => ({
+    roundNumber: r.roundNumber ?? idx + 1,
+    title: r.title ?? `Раунд ${idx + 1}`,
+    slotIds: Array.isArray(r.slotIds) ? [...r.slotIds] : [],
+    slotIdsBySide: r.slotIdsBySide
+      ? {
+          RED: Array.isArray(r.slotIdsBySide.RED) ? [...r.slotIdsBySide.RED] : [],
+          BLUE: Array.isArray(r.slotIdsBySide.BLUE) ? [...r.slotIdsBySide.BLUE] : [],
+        }
+      : undefined,
+    positions: Array.isArray(r.positions) ? [...r.positions] : [],
+    requireGkFirstPick: Boolean(r.requireGkFirstPick),
+    cards: Array.isArray(r.cards) ? r.cards.map(hydrateCard) : [],
+    bannedCardIds: Array.isArray(r.bannedCardIds) ? [...r.bannedCardIds] : [],
+    pickedCardIds: r.pickedCardIds ? { ...r.pickedCardIds } : {},
+    turnTape: Array.isArray(r.turnTape) ? [...r.turnTape] : [],
+  }));
+
+  const roundCardsById = new Map<string, DraftCard>();
+  for (const round of rounds) {
+    for (const card of round.cards) {
+      roundCardsById.set(card.id, card);
+    }
+  }
+
+  const hydratePlayer = (p: PublicPlayerSnapshot | undefined, fallbackSide: PlayerSide): PlayerDraftState => {
+    const side = p?.side ?? fallbackSide;
+    const formation = (p?.formationId ? FORMATIONS[p.formationId] : undefined) ?? mainFormation;
     const isActiveRunning =
       d.status === 'IN_PROGRESS' &&
       !d.isPaused &&
-      d.currentTurn?.side === p.side &&
+      d.currentTurn?.side === side &&
       typeof d.turnEndsAt === 'number';
     const liveMs = isActiveRunning
       ? Math.max(0, Math.round(d.turnEndsAt! - (localNow + clockOffsetMs)))
-      : Math.max(0, Math.round(d.pausedRemainingMs[p.side] ?? p.timeRemainingMs));
+      : Math.max(0, Math.round(pausedRemainingMs[side] ?? p?.timeRemainingMs ?? 0));
 
-    return {
-      side: p.side,
-      name: p.name,
-      startingBudget: p.startingBudget,
-      budget: p.budget,
+    const slots: Record<string, DraftCard | null> = {};
+    for (const slot of formation.slots) {
+      const directCard = p?.slots?.[slot.slotId];
+      const refCardId = p?.slotCardIds?.[slot.slotId];
+      const resolved = directCard
+        ? hydrateCard(directCard)
+        : refCardId
+          ? (roundCardsById.get(refCardId) ?? null)
+          : null;
+      slots[slot.slotId] = resolved;
+    }
+    if (p?.slots) {
+      for (const [slotId, card] of Object.entries(p.slots)) {
+        if (!(slotId in slots) && card) {
+          slots[slotId] = hydrateCard(card);
+        }
+      }
+    }
+    if (p?.slotCardIds) {
+      for (const [slotId, refCardId] of Object.entries(p.slotCardIds)) {
+        if (!(slotId in slots) && refCardId) {
+          slots[slotId] = roundCardsById.get(refCardId) ?? null;
+        }
+      }
+    }
+
+    const pandoraUsed = Boolean(p?.pandoraUsed);
+    const pandoraCard = pandoraUsed && p?.pandoraCard ? hydrateCard(p.pandoraCard) : null;
+    const basePlayer: PlayerDraftState = {
+      side,
+      name: p?.name || (side === 'RED' ? safeSettings.redName : safeSettings.blueName),
+      startingBudget: p?.startingBudget ?? safeSettings.startingBudget,
+      budget: p?.budget ?? safeSettings.startingBudget,
       formation,
       timeRemainingMs: liveMs,
-      slots: { ...p.slots },
-      pandoraUsed: p.pandoraUsed,
-      pandoraCard: p.pandoraUsed ? p.pandoraCard : null,
-      pandoraOutcome: p.pandoraUsed ? p.pandoraOutcome : null,
-      optimalSquad: p.optimalSquad,
+      slots,
+      pandoraUsed,
+      pandoraCard,
+      pandoraOutcome: pandoraUsed ? (p?.pandoraOutcome ?? null) : null,
+      optimalSquad: p?.optimalSquad ?? findOptimalSquadChemistry([], formation, {
+        useOptimalManager: safeSettings.useOptimalManager,
+      }),
     };
+
+    // Если оптимальный состав не передан по сети (компактный формат < 50 КБ) — пересчитываем локально за < 1 мс
+    if (!p?.optimalSquad) {
+      basePlayer.optimalSquad = findOptimalSquadChemistry(
+        getPlayerAllCards(basePlayer),
+        formation,
+        { useOptimalManager: safeSettings.useOptimalManager },
+      );
+    }
+
+    return basePlayer;
   };
 
-  const rounds: DraftRoundState[] = d.rounds.map((r) => ({
-    roundNumber: r.roundNumber,
-    title: r.title,
-    slotIds: [...r.slotIds],
-    slotIdsBySide: r.slotIdsBySide
-      ? { RED: [...r.slotIdsBySide.RED], BLUE: [...r.slotIdsBySide.BLUE] }
-      : undefined,
-    positions: [...r.positions],
-    requireGkFirstPick: r.requireGkFirstPick,
-    cards: [...r.cards],
-    bannedCardIds: [...r.bannedCardIds],
-    pickedCardIds: { ...r.pickedCardIds },
-    turnTape: [...r.turnTape],
-  }));
+  const safeRoundIndex =
+    rounds.length > 0
+      ? Math.max(0, Math.min(d.currentRoundIndex ?? 0, rounds.length - 1))
+      : 0;
 
   const draft: DraftState = {
-    id: d.id,
-    createdAt: d.createdAt,
-    updatedAt: d.updatedAt,
-    status: d.status,
-    settings: snapshot.lobby.settings,
-    controlMode: d.controlMode,
-    isPaused: d.isPaused,
+    id: d.id || 'cloud-draft',
+    createdAt: d.createdAt || new Date(snapshot.hostNow ?? localNow).toISOString(),
+    updatedAt: d.updatedAt || new Date(snapshot.hostNow ?? localNow).toISOString(),
+    status: d.status === 'FINISHED' ? 'FINISHED' : 'IN_PROGRESS',
+    settings: safeSettings,
+    controlMode: d.controlMode ?? lobby.controlMode,
+    isPaused: Boolean(d.isPaused),
     canUndo: false,
     canRedo: false,
     hostNotice: snapshot.lastEventToast
@@ -645,23 +788,23 @@ export function hydratePublicSnapshotToRoomSnapshot(
       : undefined,
     formation: mainFormation,
     rounds,
-    currentRoundIndex: d.currentRoundIndex,
-    currentStepIndex: d.currentStepIndex,
-    currentTurn: d.currentTurn,
+    currentRoundIndex: safeRoundIndex,
+    currentStepIndex: Math.max(0, d.currentStepIndex ?? 0),
+    currentTurn: d.currentTurn ?? null,
     players: {
-      RED: hydratePlayer(d.players.RED),
-      BLUE: hydratePlayer(d.players.BLUE),
+      RED: hydratePlayer(d.players?.RED, 'RED'),
+      BLUE: hydratePlayer(d.players?.BLUE, 'BLUE'),
     },
-    pendingSlotSelection: d.pendingSlotSelection,
+    pendingSlotSelection: d.pendingSlotSelection ?? null,
     timeoutDebuff: d.timeoutDebuff ?? null,
     pandoraPool: { good: [], weak: [] },
-    remotePandoraAvailable: d.remotePandoraAvailable,
+    remotePandoraAvailable: Boolean(d.remotePandoraAvailable),
     usedPandoraCardIds: [],
     rngState: 1,
-    actionLog: d.actionLog,
-    turnEndsAt: d.turnEndsAt,
-    pausedRemainingMs: { ...d.pausedRemainingMs },
-    stateVersion: snapshot.stateVersion,
+    actionLog: Array.isArray(d.actionLog) ? [...d.actionLog] : [],
+    turnEndsAt: typeof d.turnEndsAt === 'number' ? d.turnEndsAt : null,
+    pausedRemainingMs,
+    stateVersion: snapshot.stateVersion ?? 1,
     history: [],
     future: [],
   };
@@ -669,6 +812,6 @@ export function hydratePublicSnapshotToRoomSnapshot(
   return {
     lobby,
     draft,
-    serverTime: snapshot.hostNow,
+    serverTime: snapshot.hostNow ?? localNow,
   };
 }

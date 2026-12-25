@@ -605,12 +605,16 @@ export class CloudHostTransport {
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
         this.callbacks.onStatusChanged?.('CONNECTED');
-        await this.channel.track({
-          role: 'host',
-          name: hostName,
-          clientId: hostClientId,
-          joinedAt: Date.now(),
-        } satisfies CloudPresencePayload);
+        try {
+          await this.channel.track({
+            role: 'host',
+            name: hostName,
+            clientId: hostClientId,
+            joinedAt: Date.now(),
+          } satisfies CloudPresencePayload);
+        } catch {
+          // Даже если Presence track временно не ответил, Broadcast-снапшоты должны продолжить работать
+        }
         this.broadcastSnapshot(true);
         this.startHeartbeat();
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
@@ -727,8 +731,10 @@ export class CloudClientTransport {
   private readonly callbacks: CloudClientTransportCallbacks;
   private jitterTimer: ReturnType<typeof setTimeout> | null = null;
   private hostMissingTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncRetryAttempts = 0;
   private receivedSnapshot = false;
   private subscribed = false;
+  private disconnected = false;
 
   constructor(options: {
     config: CloudOnlineConfig;
@@ -757,9 +763,13 @@ export class CloudClientTransport {
 
   private registerListeners(): void {
     const emitPresence = () => {
+      if (this.disconnected) return;
       const state = this.channel.presenceState<Record<string, unknown>>();
       const summary = summarizeCloudPresence(state);
       this.callbacks.onPresenceChanged?.(summary);
+      if (summary.hostOnline && !this.receivedSnapshot && this.subscribed) {
+        this.scheduleRequestSync();
+      }
     };
 
     this.channel
@@ -767,23 +777,28 @@ export class CloudClientTransport {
       .on('presence', { event: 'join' }, emitPresence)
       .on('presence', { event: 'leave' }, emitPresence)
       .on('broadcast', { event: 'state_snapshot' }, ({ payload }) => {
+        if (this.disconnected) return;
         const snap = (payload as { snapshot?: PublicDraftSnapshot } | undefined)?.snapshot;
         if (!snap || snap.version !== 1) return;
         this.receivedSnapshot = true;
+        this.syncRetryAttempts = 0;
         if (this.hostMissingTimer !== null) {
           clearTimeout(this.hostMissingTimer);
           this.hostMissingTimer = null;
         }
-        const clockOffsetMs = snap.hostNow - Date.now();
+        const clockOffsetMs = (typeof snap.hostNow === 'number' ? snap.hostNow : Date.now()) - Date.now();
+        this.callbacks.onStatusChanged('CONNECTED');
         this.callbacks.onSnapshot(snap, clockOffsetMs);
       })
       .on('broadcast', { event: 'event_toast' }, ({ payload }) => {
+        if (this.disconnected) return;
         const toast = payload as PublicEventToast | undefined;
         if (toast && typeof toast.message === 'string') {
           this.callbacks.onToast?.(toast);
         }
       })
       .on('broadcast', { event: 'room_closed' }, ({ payload }) => {
+        if (this.disconnected) return;
         const reason =
           (payload as { reason?: string } | undefined)?.reason ?? 'Хост закрыл комнату.';
         this.callbacks.onRoomClosed(reason);
@@ -791,16 +806,25 @@ export class CloudClientTransport {
 
     this.callbacks.onStatusChanged('CONNECTING');
     this.channel.subscribe(async (status, err) => {
+      if (this.disconnected) return;
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
-        this.callbacks.onStatusChanged('CONNECTED');
-        await this.channel.track({
-          role: this.role,
-          name: this.role === 'player' ? this.playerName || undefined : undefined,
-          clientId: this.clientId,
-          joinedAt: Date.now(),
-        } satisfies CloudPresencePayload);
+        this.syncRetryAttempts = 0;
+        // До прихода первого state_snapshot оставляем статус CONNECTING,
+        // чтобы экран наблюдателя не мигал ложной ошибкой «Трансляция недоступна».
+        this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
+        try {
+          await this.channel.track({
+            role: this.role,
+            name: this.role === 'player' ? this.playerName || undefined : undefined,
+            clientId: this.clientId,
+            joinedAt: Date.now(),
+          } satisfies CloudPresencePayload);
+        } catch {
+          // Ошибка Presence не должна блокировать запрос снапшота по Broadcast
+        }
 
+        if (this.disconnected) return;
         if (this.role === 'player' && this.playerName) {
           this.sendPlayerJoin(this.playerName);
         }
@@ -809,23 +833,29 @@ export class CloudClientTransport {
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         this.subscribed = false;
         this.callbacks.onStatusChanged(
-          'ERROR',
-          err?.message || 'Не удалось подключиться к облачному каналу комнаты.',
+          this.receivedSnapshot ? 'RECONNECTING' : 'ERROR',
+          this.receivedSnapshot
+            ? undefined
+            : err?.message || 'Не удалось подключиться к облачному каналу комнаты.',
         );
       } else if (status === 'CLOSED') {
         this.subscribed = false;
+        if (!this.disconnected && this.receivedSnapshot) {
+          this.callbacks.onStatusChanged('RECONNECTING');
+        }
       }
     });
   }
 
   private scheduleRequestSync(): void {
+    if (this.disconnected) return;
     if (this.jitterTimer !== null) {
       clearTimeout(this.jitterTimer);
     }
     const delay = computeSyncRequestJitterMs();
     this.jitterTimer = setTimeout(() => {
       this.jitterTimer = null;
-      if (!this.subscribed) return;
+      if (!this.subscribed || this.disconnected) return;
       void this.channel.send({
         type: 'broadcast',
         event: 'request_sync',
@@ -840,19 +870,22 @@ export class CloudClientTransport {
     }
     this.hostMissingTimer = setTimeout(() => {
       this.hostMissingTimer = null;
-      if (this.receivedSnapshot || !this.subscribed) return;
+      if (this.receivedSnapshot || !this.subscribed || this.disconnected) return;
+      this.syncRetryAttempts += 1;
       const summary = summarizeCloudPresence(
         this.channel.presenceState<Record<string, unknown>>(),
       );
-      if (!summary.hostOnline) {
-        this.callbacks.onStatusChanged(
-          'ERROR',
-          'Комната не найдена или хост уже завершил сессию.',
-        );
-      } else {
+      if (summary.hostOnline || this.syncRetryAttempts <= 2) {
+        // Повторяем request_sync до 2 раз (на ~3с и ~6с), чтобы дождаться хоста при медленной сети
         this.scheduleRequestSync();
+        this.scheduleHostPresenceCheck();
+        return;
       }
-    }, 4500);
+      this.callbacks.onStatusChanged(
+        'ERROR',
+        'Комната не найдена или хост уже завершил сессию.',
+      );
+    }, 3000);
   }
 
   public sendPlayerJoin(name: string): void {
@@ -903,6 +936,7 @@ export class CloudClientTransport {
   }
 
   public async disconnect(): Promise<void> {
+    this.disconnected = true;
     if (this.jitterTimer !== null) {
       clearTimeout(this.jitterTimer);
       this.jitterTimer = null;

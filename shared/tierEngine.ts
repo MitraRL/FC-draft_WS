@@ -847,8 +847,12 @@ export function buildEaPortraitUrl(eaId: string | number): string {
 }
 
 export function resolveEaFc27PortraitUrl(sourceUrl: string): string {
-  if (!URL.canParse(sourceUrl)) return sourceUrl;
-  const url = new URL(sourceUrl);
+  let url: URL;
+  try {
+    url = new URL(sourceUrl);
+  } catch {
+    return sourceUrl;
+  }
   if (url.origin !== 'https://ratings-images-prod.pulse.ea.com') return sourceUrl;
 
   // Каталог FC 27 по-прежнему публикует часть avatarUrl в путях прошлых сезонов.

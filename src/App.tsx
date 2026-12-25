@@ -1147,7 +1147,7 @@ export function App() {
           isOnline={session.appMode === 'ONLINE'}
           isWatchSpectator={session.isWatchSpectator}
           spectatorCount={session.spectatorCount}
-          watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel.watchUrl ?? session.lobby?.primaryLanWatchUrl}
+          watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel?.watchUrl ?? session.lobby?.primaryLanWatchUrl}
           history={matchHistory}
           onSaveMatchHistory={handleSaveMatchHistory}
           onDeleteHistoryEntry={handleDeleteHistoryEntry}

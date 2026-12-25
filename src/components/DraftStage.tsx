@@ -35,6 +35,7 @@ import {
 import type {
   ChemLinkType,
   DraftCard,
+  DraftRoundState,
   PlayerSide,
   Position,
   TierCost,
@@ -101,7 +102,24 @@ export interface DraftStageProps {
  */
 export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStageProps) {
   const draft = session.draft!;
-  const currentRound = draft.rounds[draft.currentRoundIndex] ?? draft.rounds[draft.rounds.length - 1]!;
+  const fallbackRound = useMemo<DraftRoundState>(
+    () => ({
+      roundNumber: 1,
+      title: 'Ожидание раунда',
+      slotIds: [],
+      positions: [],
+      requireGkFirstPick: false,
+      cards: [],
+      bannedCardIds: [],
+      pickedCardIds: {},
+      turnTape: [],
+    }),
+    [],
+  );
+  const currentRound =
+    draft.rounds[draft.currentRoundIndex] ??
+    draft.rounds[draft.rounds.length - 1] ??
+    fallbackRound;
   const turn = draft.currentTurn;
 
   const [obsWebcams, setObsWebcams] = useState<boolean>(loadObsWebcamsFlag);
@@ -135,7 +153,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const watchShareUrl =
     session.lobby?.cloudLinks?.spectatorUrl ??
-    session.lobby?.tunnel.watchUrl ??
+    session.lobby?.tunnel?.watchUrl ??
     session.lobby?.primaryLanWatchUrl ??
     '';
 
@@ -720,6 +738,8 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     size="board"
                     showGgRating={false}
                     visualState="banned"
+                    allowInspectClick={session.isWatchSpectator}
+                    onClick={session.isWatchSpectator ? () => handleBoardCardClick(card) : undefined}
                     disabledReason={`Забанил ${player.name}: ${card.name}`}
                   />
                 </div>
@@ -1374,6 +1394,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                             size="board"
                             showGgRating={false}
                             visualState={evalRes.visualState}
+                            allowInspectClick={session.isWatchSpectator}
                             pickedBySide={currentRound.pickedCardIds[card.id]}
                             disabledReason={evalRes.reason ?? undefined}
                             lockLabel={evalRes.lockLabel}

@@ -22,13 +22,17 @@ export function inferMarketResourceId(id: string, basePlayerId: string): string 
 
 export function getSpecialDynamicImageUrl(card: DraftCard): string | undefined {
   if (!supportsSpecialCardDetails(card) || card.imageKind === 'FULL_CARD') return;
-  if (card.dynamicImageUrl && URL.canParse(card.dynamicImageUrl)) {
-    const url = new URL(card.dynamicImageUrl);
-    if (url.protocol === 'https:' && DYNAMIC_IMAGE_HOSTS.has(url.hostname) &&
-      !url.port && !url.username && !url.password && !/\/player-shields\//i.test(url.pathname) &&
-      (url.hostname !== 'game-assets.fut.gg' || /\/2027\/player-item\//.test(url.pathname)) &&
-      (url.hostname !== 'ratings-images-prod.pulse.ea.com' || url.pathname.startsWith('/FC27/'))) {
-      return url.href;
+  if (card.dynamicImageUrl) {
+    try {
+      const url = new URL(card.dynamicImageUrl);
+      if (url.protocol === 'https:' && DYNAMIC_IMAGE_HOSTS.has(url.hostname) &&
+        !url.port && !url.username && !url.password && !/\/player-shields\//i.test(url.pathname) &&
+        (url.hostname !== 'game-assets.fut.gg' || /\/2027\/player-item\//.test(url.pathname)) &&
+        (url.hostname !== 'ratings-images-prod.pulse.ea.com' || url.pathname.startsWith('/FC27/'))) {
+        return url.href;
+      }
+    } catch {
+      // Некорректный URL — переходим к фоллбэку по dynamicAssetGuid
     }
   }
 

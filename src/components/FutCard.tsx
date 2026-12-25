@@ -3,6 +3,8 @@ import { Ban, Check, Coins, Lock, Sparkles } from 'lucide-react';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from '@shared/leagueBadges';
 import { getSpecialDynamicImageUrl, supportsSpecialCardDetails } from '@shared/specialCardDetails';
 import {
+  buildEaOfficialAvatarUrl,
+  buildEaPortraitUrl,
   buildFutDbAssetProxyUrl,
   buildFutwizClubBadgeUrl,
   buildFutwizLeagueLogoUrl,
@@ -386,8 +388,39 @@ export function getCardPlayStylesPlus(card: DraftCard): string[] {
 const priceFormatter = new Intl.NumberFormat('ru-RU');
 const compactPriceFormatter = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 
+function isHttpsAssetUrl(url: string | undefined): url is string {
+  return Boolean(url && /^https:\/\//i.test(url));
+}
+
+function isNumericAssetId(val: string | number | undefined): string | undefined {
+  if (val === undefined || val === null) return undefined;
+  const s = String(val).trim();
+  return /^\d{1,12}$/.test(s) && Number(s) > 0 ? s : undefined;
+}
+
+/** Строит путь к локальному ассету public/ с учётом Vite BASE_URL (работает и на GitHub Pages /FC-draft_WS/) */
+function resolvePublicAssetUrl(relativePath: string): string {
+  const clean = relativePath.replace(/^\/+/, '');
+  const base = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env?.BASE_URL || './';
+  if (base !== '/' && base !== './' && base !== '.') {
+    return `${base.replace(/\/?$/, '/')}${clean}`;
+  }
+  return `./${clean}`;
+}
+
+function resolveMaskUrl(assetPath: string): string {
+  if (typeof document !== 'undefined' && document.baseURI) {
+    try {
+      return `url("${new URL(assetPath, document.baseURI).href}")`;
+    } catch {
+      // Fallback к относительному пути
+    }
+  }
+  return `url("${assetPath}")`;
+}
+
 /**
- * Разрешает URL портрета или ассета EA FC 27 / FUT-DB для Electron, браузера друга и Vite dev.
+ * Разрешает URL портрета или ассета EA FC 27 / FUT-DB для Electron, браузера друга (GitHub Pages) и Vite dev.
  */
 export function resolveCardImageUrl(
   imageUrl?: string,
@@ -398,7 +431,15 @@ export function resolveCardImageUrl(
   }
 
   const isElectron = typeof window !== 'undefined' && Boolean(window.electronBridge);
-  const isViteDev = typeof window !== 'undefined' && !isElectron && (window.location.port === '5173' || window.location.hostname.endsWith('.github.io') || new URLSearchParams(window.location.search).has('room'));
+  const searchParams =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const isStaticWebClient =
+    typeof window !== 'undefined' &&
+    !isElectron &&
+    (window.location.port === '5173' ||
+      window.location.hostname.endsWith('.github.io') ||
+      Boolean(searchParams?.has('room')) ||
+      Boolean(searchParams?.has('watch')));
 
   const futDbMatch = imageUrl.match(/^\/api\/futdb\/(player|club|nation|league)-image\/(.+)$/);
   if (futDbMatch) {
@@ -407,8 +448,8 @@ export function resolveCardImageUrl(
     if (isElectron) {
       return `fc-card://futdb-${kind}/${encodedId}`;
     }
-    if (isViteDev) {
-      if (sourceImageUrl) return sourceImageUrl;
+    if (isStaticWebClient) {
+      if (isHttpsAssetUrl(sourceImageUrl)) return sourceImageUrl;
       const id = decodeURIComponent(encodedId);
       if (kind === 'club') return buildFutwizClubBadgeUrl(id);
       if (kind === 'nation') return buildFutwizNationFlagUrl(id);
@@ -423,7 +464,7 @@ export function resolveCardImageUrl(
     if (isElectron) {
       return `fc-card://image/${encodedId}`;
     }
-    if (isViteDev && sourceImageUrl) {
+    if (isStaticWebClient && isHttpsAssetUrl(sourceImageUrl)) {
       return sourceImageUrl;
     }
     return imageUrl;
@@ -434,49 +475,76 @@ export function resolveCardImageUrl(
     window.location.protocol === 'file:' &&
     imageUrl.startsWith('/cards/')
   ) {
-    return `.${imageUrl}`;
+    return resolvePublicAssetUrl(imageUrl.slice(1));
+  }
+
+  if (!isElectron && imageUrl.startsWith('/cards/')) {
+    return resolvePublicAssetUrl(imageUrl.slice(1));
   }
 
   return imageUrl;
 }
 
-/** Разрешает URL флага нации, эмблемы клуба и логотипа лиги (с приоритетом официальных EA URLs из JSON карты) */
+/** Разрешает URL (и резервные HTTPS-фоллбэки) флага нации, эмблемы клуба и логотипа лиги */
 export function resolveCardEmblemUrls(card: DraftCard): {
   nationUrl?: string;
+  nationFallbackUrl?: string;
   clubUrl?: string;
+  clubFallbackUrl?: string;
   leagueUrl?: string;
+  leagueFallbackUrl?: string;
 } {
+  const isElectron = typeof window !== 'undefined' && Boolean(window.electronBridge);
+
+  const nationNumeric =
+    isNumericAssetId(card.futdbNationId) ??
+    isNumericAssetId(card.nationId) ??
+    (() => {
+      const known = resolveKnownNationId(card.nationName);
+      return known ? String(known) : undefined;
+    })();
+  const nationFallbackUrl = nationNumeric ? buildFutwizNationFlagUrl(nationNumeric) : undefined;
   const rawNation =
     card.nationImageUrl ??
-    (card.futdbNationId
-      ? buildFutDbAssetProxyUrl('nation', card.futdbNationId)
-      : (() => {
-          const known = resolveKnownNationId(card.nationName);
-          return known ? buildFutDbAssetProxyUrl('nation', known) : undefined;
-        })());
+    (nationNumeric ? buildFutDbAssetProxyUrl('nation', nationNumeric) : undefined);
 
   // Для ICON и HERO вместо клубной эмблемы рендерится фирменный SVG-герб FC 27
-  const rawClub =
-    card.cardType === 'ICON' || card.cardType === 'HERO'
-      ? undefined
-      : card.clubImageUrl ??
-        (card.futdbClubId
-          ? buildFutDbAssetProxyUrl('club', card.futdbClubId)
-          : (() => {
-              const known = resolveKnownClubId(card.clubName);
-              return known ? buildFutDbAssetProxyUrl('club', known) : undefined;
-            })());
+  const isIconOrHero = card.cardType === 'ICON' || card.cardType === 'HERO';
+  const clubNumeric = isIconOrHero
+    ? undefined
+    : (isNumericAssetId(card.futdbClubId) ??
+      isNumericAssetId(card.clubId) ??
+      (() => {
+        const known = resolveKnownClubId(card.clubName);
+        return known ? String(known) : undefined;
+      })());
+  const clubFallbackUrl = clubNumeric ? buildFutwizClubBadgeUrl(clubNumeric) : undefined;
+  const rawClub = isIconOrHero
+    ? undefined
+    : (card.clubImageUrl ??
+      (clubNumeric ? buildFutDbAssetProxyUrl('club', clubNumeric) : undefined));
 
-  const badgeCard = migrateLeagueBadge(card);
+  // В веб-клиенте (GitHub Pages) не перезаписываем уже готовый https:// leagueImageUrl прокси-путём /api/futdb/...
+  const badgeCard = !isElectron && isHttpsAssetUrl(card.leagueImageUrl) ? card : migrateLeagueBadge(card);
   const leagueKey = getLeagueBadgeKey(badgeCard);
+  const leagueFallbackUrl = leagueKey ? getPublicLeagueBadgeUrl(leagueKey) : undefined;
+
+  const nationUrl = resolveCardImageUrl(rawNation, card.nationSourceImageUrl ?? nationFallbackUrl);
+  const clubUrl = rawClub
+    ? resolveCardImageUrl(rawClub, card.clubSourceImageUrl ?? clubFallbackUrl)
+    : undefined;
+  const leagueUrl = resolveCardImageUrl(
+    badgeCard.leagueImageUrl,
+    badgeCard.leagueSourceImageUrl ?? leagueFallbackUrl,
+  );
 
   return {
-    nationUrl: resolveCardImageUrl(rawNation, card.nationSourceImageUrl),
-    clubUrl: rawClub ? resolveCardImageUrl(rawClub, card.clubSourceImageUrl) : undefined,
-    leagueUrl: resolveCardImageUrl(
-      badgeCard.leagueImageUrl,
-      badgeCard.leagueSourceImageUrl ?? (leagueKey ? getPublicLeagueBadgeUrl(leagueKey) : undefined),
-    ),
+    nationUrl: nationUrl ?? nationFallbackUrl,
+    nationFallbackUrl: nationFallbackUrl && nationFallbackUrl !== nationUrl ? nationFallbackUrl : undefined,
+    clubUrl: clubUrl ?? clubFallbackUrl,
+    clubFallbackUrl: clubFallbackUrl && clubFallbackUrl !== clubUrl ? clubFallbackUrl : undefined,
+    leagueUrl: leagueUrl ?? leagueFallbackUrl,
+    leagueFallbackUrl: leagueFallbackUrl && leagueFallbackUrl !== leagueUrl ? leagueFallbackUrl : undefined,
   };
 }
 
@@ -546,12 +614,32 @@ function Fc27HeroCrest({
   );
 }
 
-function Emblem({ src, label, abbreviation, league = false }: {
-  src?: string; label: string; abbreviation?: string; league?: boolean;
+function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
+  src?: string; fallbackSrc?: string; label: string; abbreviation?: string; league?: boolean;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string>();
-  if (src && src !== failedSrc) {
-    return <img className={league ? 'fc-card__league-logo' : undefined} src={src} alt={label} title={label} loading="lazy" onError={() => setFailedSrc(src)} />;
+  const candidates: string[] = [];
+  if (src) candidates.push(src);
+  if (fallbackSrc && fallbackSrc !== src) candidates.push(fallbackSrc);
+
+  const [candidateIndex, setCandidateIndex] = useState(0);
+  const keySignature = `${src ?? ''}|${fallbackSrc ?? ''}`;
+  useEffect(() => {
+    setCandidateIndex(0);
+  }, [keySignature]);
+
+  const activeSrc = candidates[candidateIndex];
+  if (activeSrc) {
+    return (
+      <img
+        className={league ? 'fc-card__league-logo' : undefined}
+        src={activeSrc}
+        alt={label}
+        title={label}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setCandidateIndex((idx) => idx + 1)}
+      />
+    );
   }
   if (league) return <span aria-hidden="true" />;
   return <span className="fc-card__emblem-fallback" title={label} aria-label={label}>{abbreviation || getInitials(label) || '—'}</span>;
@@ -580,6 +668,8 @@ export interface FutCardProps {
   disabledReason?: string;
   /** Короткая метка поверх замка (например, «Резерв» или «Только за 1») */
   lockLabel?: string;
+  /** Разрешать клик для просмотра карточки в режиме наблюдателя (?watch=), даже если visualState !== 'available' */
+  allowInspectClick?: boolean;
   onClick?: () => void;
   onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
   onMouseLeave?: () => void;
@@ -596,38 +686,101 @@ export function FutCard({
   pickedBySide,
   disabledReason,
   lockLabel,
+  allowInspectClick = false,
   onClick,
   onMouseEnter,
   onMouseLeave,
 }: FutCardProps) {
-  const [portraitFailed, setPortraitFailed] = useState(false);
-  const [failedShellSrc, setFailedShellSrc] = useState<string>();
   const shellId = resolveCardShellId(card);
   const shellConfig = SHELL_CONFIGS[shellId] ?? SHELL_CONFIGS.gold_rare;
-  const shellSrc = card.rarityId !== undefined
-    ? `./shells/rarity-${card.rarityId}.png`
-    : `./shells/${shellId}.png`;
+  const shellCandidates: string[] = [];
+  if (card.rarityId !== undefined) {
+    shellCandidates.push(resolvePublicAssetUrl(`shells/rarity-${card.rarityId}.png`));
+  }
+  const genericShellSrc = resolvePublicAssetUrl(`shells/${shellId}.png`);
+  if (!shellCandidates.includes(genericShellSrc)) {
+    shellCandidates.push(genericShellSrc);
+  }
+  const [shellIndex, setShellIndex] = useState(0);
+  const shellKey = `${card.rarityId ?? ''}|${shellId}`;
+  useEffect(() => {
+    setShellIndex(0);
+  }, [shellKey]);
+  const activeShellSrc = shellCandidates[shellIndex];
+
   const portraitCard = migrateEaCardPortrait(card);
-  const hasDynamicPhotoSource = portraitCard.specialImageIsDynamic === true &&
-    Boolean(getSpecialDynamicImageUrl(portraitCard));
-  const useEaPortraitProxy = portraitCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
+  const isElectron = typeof window !== 'undefined' && Boolean(window.electronBridge);
+  const dynamicCandidateUrl =
+    portraitCard.specialImageIsDynamic === true
+      ? (getSpecialDynamicImageUrl(portraitCard) ??
+        (isHttpsAssetUrl(portraitCard.imageUrl) ? portraitCard.imageUrl : undefined))
+      : undefined;
+  const useEaPortraitProxy =
+    portraitCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
     portraitCard.imageKind === 'PORTRAIT' &&
     portraitCard.sourceImageUrl?.startsWith('https://ratings-images-prod.pulse.ea.com/FC27/');
-  const portraitRevision = useSyncExternalStore(subscribeToPortraitCache, getPortraitCacheRevision);
-  const portraitUrl = resolveCardImageUrl(
+  const portraitRevision = useSyncExternalStore(
+    subscribeToPortraitCache,
+    getPortraitCacheRevision,
+    getPortraitCacheRevision,
+  );
+  const primaryResolvedUrl = resolveCardImageUrl(
     useEaPortraitProxy ? buildLazyCardImageUrl(card.id) : portraitCard.imageUrl,
     portraitCard.sourceImageUrl,
   );
-  const resolvedPortraitSrc = portraitUrl &&
-    /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(portraitUrl)
-    ? `${portraitUrl}?v=fc27&r=${portraitRevision}`
-    : portraitUrl;
+  const versionedPrimaryUrl =
+    primaryResolvedUrl &&
+    /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(
+      primaryResolvedUrl,
+    )
+      ? `${primaryResolvedUrl}?v=fc27&r=${portraitRevision}`
+      : primaryResolvedUrl;
 
-  useEffect(() => setPortraitFailed(false), [resolvedPortraitSrc]);
+  const portraitCandidates: Array<{ src: string; isDynamic: boolean }> = [];
+  const pushPortraitCandidate = (src: string | undefined, isDynamic: boolean) => {
+    if (!src) return;
+    if (!portraitCandidates.some((entry) => entry.src === src)) {
+      portraitCandidates.push({ src, isDynamic });
+    }
+  };
 
-  const hasPortrait = Boolean(resolvedPortraitSrc) && !portraitFailed;
+  if (isElectron) {
+    pushPortraitCandidate(versionedPrimaryUrl, Boolean(dynamicCandidateUrl));
+  } else {
+    if (dynamicCandidateUrl) {
+      pushPortraitCandidate(dynamicCandidateUrl, true);
+    }
+    pushPortraitCandidate(versionedPrimaryUrl, Boolean(dynamicCandidateUrl) && versionedPrimaryUrl === dynamicCandidateUrl);
+  }
+
+  if (isHttpsAssetUrl(portraitCard.sourceImageUrl)) {
+    pushPortraitCandidate(portraitCard.sourceImageUrl, false);
+  }
+  const baseEaId = isNumericAssetId(card.basePlayerId);
+  if (baseEaId) {
+    pushPortraitCandidate(buildEaPortraitUrl(baseEaId), false);
+    pushPortraitCandidate(buildEaOfficialAvatarUrl(baseEaId), false);
+  }
+
+  const [portraitIndex, setPortraitIndex] = useState(0);
+  const portraitKey = `${card.id}|${versionedPrimaryUrl ?? ''}|${portraitRevision}`;
+  useEffect(() => {
+    setPortraitIndex(0);
+  }, [portraitKey]);
+
+  const activePortrait = portraitCandidates[portraitIndex];
+  const resolvedPortraitSrc = activePortrait?.src;
+  const hasDynamicPhotoSource = Boolean(activePortrait?.isDynamic);
+  const hasPortrait = Boolean(resolvedPortraitSrc);
   const hasFullRender = hasPortrait && portraitCard.imageKind === 'FULL_CARD';
-  const { nationUrl, leagueUrl, clubUrl } = resolveCardEmblemUrls(card);
+  const {
+    nationUrl,
+    nationFallbackUrl,
+    leagueUrl,
+    leagueFallbackUrl,
+    clubUrl,
+    clubFallbackUrl,
+  } = resolveCardEmblemUrls(card);
   const [primary = 'ST', ...alternates] = [...new Set(card.positions)];
   const displayedAlternates = primary === 'GK' ? [] : alternates.slice(0, 3);
   const playStyles = getCardPlayStylesPlus(card);
@@ -637,7 +790,7 @@ export function FutCard({
   const isMini = size === 'mini';
   const isBoard = size === 'board';
   const isDetail = size === 'preview' || size === 'modal';
-  const isClickable = isBoard && visualState === 'available' && Boolean(onClick);
+  const isClickable = isBoard && (visualState === 'available' || allowInspectClick) && Boolean(onClick);
   const isBanned = isMini || (isBoard && visualState === 'banned');
   const owner = pickedBySide ?? (visualState === 'picked-red' ? 'RED' : visualState === 'picked-blue' ? 'BLUE' : undefined);
   const isLocked = isBoard && visualState === 'locked';
@@ -668,14 +821,15 @@ export function FutCard({
     '--fc-bottom': shellConfig.svgBotColor,
     '--fc-border': shellConfig.svgStrokeColor,
     '--fc-name-size': `${displayNameSize}cqw`,
-    '--fc-shield-mask': `url("${new URL(shellSrc, document.baseURI).href}")`,
+    '--fc-shield-mask': resolveMaskUrl(activeShellSrc ?? genericShellSrc),
   } as CSSProperties;
   const portrait = hasPortrait ? (
     <img
       src={resolvedPortraitSrc}
       alt={card.name}
       loading={isDetail ? 'eager' : 'lazy'}
-      onError={() => setPortraitFailed(true)}
+      referrerPolicy="no-referrer"
+      onError={() => setPortraitIndex((idx) => idx + 1)}
     />
   ) : (
     <span className={`fc-card__initials ${shellConfig.nameText}`}>{getInitials(card.name)}</span>
@@ -707,13 +861,13 @@ export function FutCard({
           <div className="fc-card__provided-render">{portrait}</div>
         ) : (
           <>
-            {shellSrc !== failedShellSrc ? (
+            {activeShellSrc ? (
               <img
                 className="fc-card__shield"
-                src={shellSrc}
+                src={activeShellSrc}
                 alt=""
                 decoding="async"
-                onError={() => setFailedShellSrc(shellSrc)}
+                onError={() => setShellIndex((idx) => idx + 1)}
               />
             ) : (
               <div className="fc-card__shield-fallback" aria-hidden="true" />
@@ -756,14 +910,14 @@ export function FutCard({
                   ))}
                 </div>
                 <div className="fc-card__emblems">
-                  <Emblem src={nationUrl} label={card.nationName} abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined} />
-                  <Emblem src={leagueUrl} label={card.leagueName} league />
+                  <Emblem src={nationUrl} fallbackSrc={nationFallbackUrl} label={card.nationName} abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined} />
+                  <Emblem src={leagueUrl} fallbackSrc={leagueFallbackUrl} label={card.leagueName} league />
                   {card.cardType === 'ICON' ? (
                     <Fc27IconCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
                   ) : card.cardType === 'HERO' ? (
                     <Fc27HeroCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
                   ) : (
-                    <Emblem src={clubUrl} label={card.clubName} />
+                    <Emblem src={clubUrl} fallbackSrc={clubFallbackUrl} label={card.clubName} />
                   )}
                 </div>
               </>
