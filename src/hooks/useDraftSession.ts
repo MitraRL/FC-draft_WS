@@ -17,6 +17,7 @@ import {
   createInitialDraftState,
   getEffectiveTurnChooserSide,
   getOppositeSide,
+  normalizeDraftFormationSettings,
 } from '@shared/engine/draftEngine';
 import { FORMATIONS } from '@shared/formations';
 import {
@@ -1123,13 +1124,16 @@ export function useDraftSession(
         const playerPin = generateCloudPlayerPin(12);
         const cloudLinks = buildCloudInviteUrls(cfg.publicWebUrl, roomId, playerPin);
 
-        const mergedSettings: DraftSettings = {
-          ...DEFAULT_DRAFT_SETTINGS,
-          ...options.settings,
+        const mergedSettings: DraftSettings = normalizeDraftFormationSettings(
+          {
+            ...DEFAULT_DRAFT_SETTINGS,
+            ...options.settings,
+            formationId,
+            appMode: 'ONLINE',
+            initialControlMode: controlMode,
+          },
           formationId,
-          appMode: 'ONLINE',
-          initialControlMode: controlMode,
-        };
+        );
 
         const initialLobby: LobbyState = {
           phase: 'LOBBY',
@@ -1455,8 +1459,9 @@ export function useDraftSession(
       disconnectSocket();
       saveGuestSession(null);
 
-      const newDraft = createInitialDraftState({
-        settings: {
+      const normalizedLocalSettings = normalizeDraftFormationSettings(
+        {
+          ...DEFAULT_DRAFT_SETTINGS,
           ...options.settings,
           formationId: options.formationId,
           initialControlMode: options.controlMode,
@@ -1464,7 +1469,15 @@ export function useDraftSession(
           redName: options.redName.trim() || 'Красный',
           blueName: options.blueName.trim() || 'Синий',
         },
-        pack: options.customPack ?? undefined,
+        options.formationId,
+      );
+
+      const newDraft = createInitialDraftState({
+        settings: normalizedLocalSettings,
+        pack:
+          options.customPack && options.customPack.formationId === normalizedLocalSettings.formationId
+            ? options.customPack
+            : undefined,
         seed: Date.now() % 1000000,
       });
 
@@ -1643,7 +1656,13 @@ export function useDraftSession(
         const rt = cloudHostRef.current;
         if (rt.lobbyState.phase !== 'LOBBY' || !(formationId in FORMATIONS)) return;
         rt.lobbyState.formationId = formationId;
-        rt.lobbyState.settings = { ...rt.lobbyState.settings, formationId };
+        rt.lobbyState.settings = {
+          ...rt.lobbyState.settings,
+          formationId,
+          useIndividualFormations: false,
+          redFormationId: formationId,
+          blueFormationId: formationId,
+        };
         if (rt.customPack && rt.customPack.formationId !== formationId) {
           rt.customPack = null;
           rt.lobbyState.hasCustomPack = false;
@@ -1665,11 +1684,11 @@ export function useDraftSession(
         const rt = cloudHostRef.current;
         if (rt.lobbyState.phase !== 'LOBBY') return;
         if (payload.settings) {
-          const merged: DraftSettings = {
+          const merged = normalizeDraftFormationSettings({
             ...rt.lobbyState.settings,
             ...payload.settings,
             appMode: 'ONLINE',
-          };
+          });
           rt.lobbyState.settings = merged;
           rt.lobbyState.formationId = merged.formationId;
           rt.lobbyState.controlMode = merged.initialControlMode;
@@ -1711,8 +1730,8 @@ export function useDraftSession(
         const activePack = customPack !== undefined ? customPack : rt.customPack;
         rt.customPack = activePack ?? null;
 
-        rt.draftState = createInitialDraftState({
-          settings: {
+        const startSettings = normalizeDraftFormationSettings(
+          {
             ...rt.lobbyState.settings,
             formationId: rt.lobbyState.formationId,
             initialControlMode: rt.lobbyState.controlMode,
@@ -1720,7 +1739,16 @@ export function useDraftSession(
             redName,
             blueName,
           },
-          pack: activePack ?? undefined,
+          rt.lobbyState.formationId,
+        );
+        const validatedPack =
+          activePack && activePack.formationId === startSettings.formationId
+            ? activePack
+            : undefined;
+
+        rt.draftState = createInitialDraftState({
+          settings: startSettings,
+          pack: validatedPack,
           seed: Date.now() % 1000000,
         });
         rt.lobbyState.phase = 'DRAFTING';

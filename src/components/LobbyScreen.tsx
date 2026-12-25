@@ -65,6 +65,7 @@ interface LobbyScreenProps {
   cardDatabase: DraftCard[];
   draftPack: GeneratedDraftPack;
   historyCount: number;
+  onChangeSettings?: (nextSettings: DraftSettings) => void;
   onChangePack?: (nextPack: GeneratedDraftPack) => void;
   onOpenSettings: (tab?: 'GG' | 'BUDGETS' | 'RULES' | 'CLOUD' | 'CONSTRUCTOR') => void;
   onOpenHistory: () => void;
@@ -76,6 +77,7 @@ export function LobbyScreen({
   cardDatabase,
   draftPack,
   historyCount,
+  onChangeSettings,
   onChangePack,
   onOpenSettings,
   onOpenHistory,
@@ -107,6 +109,18 @@ export function LobbyScreen({
     setLocalFormation(studioSettings.formationId);
   }, [studioSettings.formationId]);
 
+  const applyUnifiedFormation = (nextFormation: FormationId) => {
+    setOnlineFormation(nextFormation);
+    setLocalFormation(nextFormation);
+    onChangeSettings?.({
+      ...studioSettings,
+      formationId: nextFormation,
+      useIndividualFormations: false,
+      redFormationId: nextFormation,
+      blueFormationId: nextFormation,
+    });
+  };
+
   /**
    * Гарантирует, что при смене схемы на стартовом экране или в лобби
    * драфт ВСЕГДА строится из активной базы EA FC 27 (2 555+ игроков + Кумиры/Герои/Промо-патчи),
@@ -116,12 +130,15 @@ export function LobbyScreen({
     targetFormation: FormationId,
     forceFresh = false,
     recordSession = false,
+    forceUnified = false,
   ): GeneratedDraftPack => {
     if (!forceFresh && draftPack.formationId === targetFormation) {
       return draftPack;
     }
     const secondaryFormation =
+      !forceUnified &&
       studioSettings.useIndividualFormations &&
+      studioSettings.redFormationId === targetFormation &&
       studioSettings.blueFormationId &&
       studioSettings.blueFormationId !== targetFormation
         ? studioSettings.blueFormationId
@@ -199,7 +216,18 @@ export function LobbyScreen({
   const handleCreateOnlineRoom = async (transport: 'CLOUD' | 'LAN' = 'CLOUD') => {
     const clean = hostName.trim() || 'Хост';
     writeStoredName(STORAGE_HOST_NAME, clean);
-    const compatiblePack = resolvePackForFormation(onlineFormation);
+    const keepDistinctIndividual = Boolean(
+      studioSettings.useIndividualFormations &&
+        studioSettings.redFormationId === onlineFormation &&
+        studioSettings.blueFormationId &&
+        studioSettings.blueFormationId !== onlineFormation,
+    );
+    const compatiblePack = resolvePackForFormation(
+      onlineFormation,
+      false,
+      false,
+      !keepDistinctIndividual,
+    );
     await session.createOnlineRoom({
       hostName: clean,
       formationId: onlineFormation,
@@ -207,6 +235,9 @@ export function LobbyScreen({
       settings: {
         ...studioSettings,
         formationId: onlineFormation,
+        useIndividualFormations: keepDistinctIndividual,
+        redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : onlineFormation,
+        blueFormationId: keepDistinctIndividual ? studioSettings.blueFormationId : onlineFormation,
         initialControlMode: onlineControlMode,
       },
       customPack: compatiblePack,
@@ -1007,7 +1038,8 @@ export function LobbyScreen({
                       type="button"
                       disabled={!session.isHost}
                       onClick={() => {
-                        const nextPack = resolvePackForFormation(preset.id);
+                        applyUnifiedFormation(preset.id);
+                        const nextPack = resolvePackForFormation(preset.id, true, false, true);
                         void session.setFormation(preset.id).then(() => {
                           void session.updateLobbyConfig({ customPack: nextPack });
                         });
@@ -1147,7 +1179,14 @@ export function LobbyScreen({
                   type="button"
                   disabled={!canHostStart}
                   onClick={() =>
-                    void session.startOnlineDraft(resolvePackForFormation(lobby.formationId, true, true))
+                    void session.startOnlineDraft(
+                      resolvePackForFormation(
+                        lobby.formationId,
+                        true,
+                        true,
+                        !lobby.settings.useIndividualFormations,
+                      ),
+                    )
                   }
                   className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-500 to-sky-500 px-6 py-2.5 text-sm font-bold text-white shadow-lg shadow-sky-900/30 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40"
                 >
@@ -1362,7 +1401,7 @@ export function LobbyScreen({
                   <label className="mb-1 block text-xs font-semibold text-slate-300">Схема</label>
                   <select
                     value={onlineFormation}
-                    onChange={(e) => setOnlineFormation(e.target.value as FormationId)}
+                    onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
                     className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-rose-400/60"
                   >
                     {FORMATION_LIST.map((preset) => (
@@ -1617,7 +1656,7 @@ export function LobbyScreen({
                   <label className="mb-1 block text-xs font-semibold text-slate-300">Схема</label>
                   <select
                     value={localFormation}
-                    onChange={(e) => setLocalFormation(e.target.value as FormationId)}
+                    onChange={(e) => applyUnifiedFormation(e.target.value as FormationId)}
                     className="w-full rounded-xl border border-white/15 bg-slate-950/90 px-3.5 py-2 text-sm text-white outline-none focus:border-emerald-400/60"
                   >
                     {FORMATION_LIST.map((preset) => (
@@ -1640,7 +1679,13 @@ export function LobbyScreen({
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const keepDistinctIndividual = Boolean(
+                    studioSettings.useIndividualFormations &&
+                      studioSettings.redFormationId === localFormation &&
+                      studioSettings.blueFormationId &&
+                      studioSettings.blueFormationId !== localFormation,
+                  );
                   session.startLocalDraft({
                     controlMode: 'HOST_ONLY',
                     formationId: localFormation,
@@ -1649,10 +1694,13 @@ export function LobbyScreen({
                     settings: {
                       ...studioSettings,
                       formationId: localFormation,
+                      useIndividualFormations: keepDistinctIndividual,
+                      redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : localFormation,
+                      blueFormationId: keepDistinctIndividual ? studioSettings.blueFormationId : localFormation,
                     },
-                    customPack: resolvePackForFormation(localFormation, true, true),
-                  })
-                }
+                    customPack: resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                  });
+                }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400"
               >
                 <Crown className="h-4 w-4" />
@@ -1661,7 +1709,13 @@ export function LobbyScreen({
 
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const keepDistinctIndividual = Boolean(
+                    studioSettings.useIndividualFormations &&
+                      studioSettings.redFormationId === localFormation &&
+                      studioSettings.blueFormationId &&
+                      studioSettings.blueFormationId !== localFormation,
+                  );
                   session.startLocalDraft({
                     controlMode: 'PLAYERS',
                     formationId: localFormation,
@@ -1670,10 +1724,13 @@ export function LobbyScreen({
                     settings: {
                       ...studioSettings,
                       formationId: localFormation,
+                      useIndividualFormations: keepDistinctIndividual,
+                      redFormationId: keepDistinctIndividual ? studioSettings.redFormationId : localFormation,
+                      blueFormationId: keepDistinctIndividual ? studioSettings.blueFormationId : localFormation,
                     },
-                    customPack: resolvePackForFormation(localFormation, true, true),
-                  })
-                }
+                    customPack: resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                  });
+                }}
                 className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
               >
                 <Users className="h-4 w-4" />

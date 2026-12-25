@@ -1131,6 +1131,7 @@ export function App() {
           cardDatabase={cardDatabase}
           draftPack={draftPack}
           historyCount={matchHistory.length}
+          onChangeSettings={handleChangeStudioSettings}
           onChangePack={handleChangeDraftPack}
           onOpenSettings={(tab?: unknown) => {
             setStudioInitialTab(typeof tab === 'string' ? (tab as StudioTab) : undefined);

@@ -208,9 +208,9 @@ export const FORMATIONS: Record<FormationId, FormationPreset> = {
     description: 'Три центральных защитника, насыщенная середина поля и пара нападающих (4 раунда).',
     slots: [
       { slotId: 'GK', position: 'GK', label: 'GK', x: 50, y: 89, roundIndex: 0 },
-      { slotId: 'CB_1', position: 'CB', label: 'CB', x: 25, y: 74, roundIndex: 0 },
-      { slotId: 'CB_2', position: 'CB', label: 'CB', x: 50, y: 76, roundIndex: 0 },
-      { slotId: 'CB_3', position: 'CB', label: 'CB', x: 75, y: 74, roundIndex: 1 },
+      { slotId: 'CB_1', position: 'CB', label: 'CB', x: 25, y: 71, roundIndex: 0 },
+      { slotId: 'CB_2', position: 'CB', label: 'CB', x: 50, y: 72, roundIndex: 0 },
+      { slotId: 'CB_3', position: 'CB', label: 'CB', x: 75, y: 71, roundIndex: 1 },
       { slotId: 'CDM_1', position: 'CDM', label: 'CDM', x: 37, y: 55, roundIndex: 1 },
       { slotId: 'CDM_2', position: 'CDM', label: 'CDM', x: 63, y: 55, roundIndex: 1 },
       { slotId: 'LM', position: 'LM', label: 'LM', x: 14, y: 43, roundIndex: 2 },

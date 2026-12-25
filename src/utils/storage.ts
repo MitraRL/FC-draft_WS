@@ -1008,10 +1008,22 @@ export function mergeDraftSettings(
     partial.formationId && partial.formationId in FORMATIONS
       ? partial.formationId
       : base.formationId;
+  const redFormationId: FormationId =
+    partial.redFormationId && partial.redFormationId in FORMATIONS
+      ? partial.redFormationId
+      : formationId;
+  const blueFormationId: FormationId =
+    partial.blueFormationId && partial.blueFormationId in FORMATIONS
+      ? partial.blueFormationId
+      : formationId;
+  const useIndividualFormations = Boolean(partial.useIndividualFormations);
   return {
     ...base,
     ...partial,
     ggTierGrading: normalizeGgTierGrading(partial.ggTierGrading ?? base.ggTierGrading),
-    formationId,
+    formationId: useIndividualFormations ? redFormationId : formationId,
+    useIndividualFormations,
+    redFormationId: useIndividualFormations ? redFormationId : formationId,
+    blueFormationId: useIndividualFormations ? blueFormationId : formationId,
   };
 }

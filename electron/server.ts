@@ -15,6 +15,7 @@ import {
   canOpenPandora,
   createInitialDraftState,
   getOppositeSide,
+  normalizeDraftFormationSettings,
 } from '../shared/engine/draftEngine';
 import { FORMATIONS } from '../shared/formations';
 import type {
@@ -654,13 +655,16 @@ export class DraftRoomServer {
       recommendedDir: this.options.recommendedCloudflaredDir,
     };
 
-    const settings = {
-      ...DEFAULT_DRAFT_SETTINGS,
-      ...request.settings,
+    const settings = normalizeDraftFormationSettings(
+      {
+        ...DEFAULT_DRAFT_SETTINGS,
+        ...request.settings,
+        formationId,
+        appMode: 'ONLINE' as const,
+        initialControlMode: controlMode,
+      },
       formationId,
-      appMode: 'ONLINE' as const,
-      initialControlMode: controlMode,
-    };
+    );
 
     this.httpServer = httpServer;
     this.io = io;
@@ -1223,6 +1227,9 @@ export class DraftRoomServer {
           this.lobbyState.settings = {
             ...this.lobbyState.settings,
             formationId: payload.formationId,
+            useIndividualFormations: false,
+            redFormationId: payload.formationId,
+            blueFormationId: payload.formationId,
           };
           if (this.customPack && this.customPack.formationId !== payload.formationId) {
             this.customPack = null;
@@ -1255,11 +1262,11 @@ export class DraftRoomServer {
           }
 
           if (payload?.settings) {
-            const merged: DraftSettings = {
+            const merged = normalizeDraftFormationSettings({
               ...this.lobbyState.settings,
               ...payload.settings,
               appMode: 'ONLINE',
-            };
+            });
             this.lobbyState.settings = merged;
             this.lobbyState.formationId = merged.formationId;
             this.lobbyState.controlMode = merged.initialControlMode;
@@ -1309,8 +1316,8 @@ export class DraftRoomServer {
             payload?.customPack !== undefined ? payload.customPack : this.customPack;
           this.registerPackImages(activePack);
 
-          this.draftState = createInitialDraftState({
-            settings: {
+          const startSettings = normalizeDraftFormationSettings(
+            {
               ...this.lobbyState.settings,
               formationId: this.lobbyState.formationId,
               initialControlMode: this.lobbyState.controlMode,
@@ -1318,7 +1325,16 @@ export class DraftRoomServer {
               redName,
               blueName,
             },
-            pack: activePack ?? undefined,
+            this.lobbyState.formationId,
+          );
+          const validatedPack =
+            activePack && activePack.formationId === startSettings.formationId
+              ? activePack
+              : undefined;
+
+          this.draftState = createInitialDraftState({
+            settings: startSettings,
+            pack: validatedPack,
             seed: payload?.seed ?? Date.now() % 1000000,
           });
           this.lobbyState.phase = 'DRAFTING';

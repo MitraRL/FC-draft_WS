@@ -1,7 +1,7 @@
 import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
 import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
-import { resolveFormation } from '../formations';
+import { FORMATIONS, resolveFormation } from '../formations';
 import type {
   ActionActor,
   ActiveTimeoutDebuff,
@@ -15,6 +15,7 @@ import type {
   DraftSettings,
   DraftState,
   DraftStateSnapshot,
+  FormationId,
   FormationPreset,
   FormationSlot,
   GeneratedDraftPack,
@@ -85,19 +86,102 @@ export function resolvePlayerStartingBudget(settings: DraftSettings, side: Playe
   return Math.max(11, Math.round(base + bonus));
 }
 
+/**
+ * Нормализует поля тактической схемы в настройках, защищая от залипания старого
+ * `useIndividualFormations: true` со старыми `redFormationId/blueFormationId`
+ * при явном выборе общей схемы в лобби или на стартовом экране.
+ */
+export function normalizeDraftFormationSettings(
+  settings: DraftSettings,
+  explicitFormationId?: FormationId,
+): DraftSettings {
+  const safeMain: FormationId =
+    explicitFormationId && explicitFormationId in FORMATIONS
+      ? explicitFormationId
+      : settings.formationId in FORMATIONS
+        ? settings.formationId
+        : DEFAULT_DRAFT_SETTINGS.formationId;
+
+  const safeRed: FormationId =
+    settings.redFormationId && settings.redFormationId in FORMATIONS
+      ? settings.redFormationId
+      : safeMain;
+  const safeBlue: FormationId =
+    settings.blueFormationId && settings.blueFormationId in FORMATIONS
+      ? settings.blueFormationId
+      : safeMain;
+
+  if (explicitFormationId) {
+    // Сохраняем раздельные схемы только если пользователь реально задал разные схемы для Красного и Синего
+    // и не менял основную схему на другую
+    const keepDistinctIndividual = Boolean(
+      settings.useIndividualFormations &&
+        safeRed === safeMain &&
+        safeBlue !== safeMain,
+    );
+    if (keepDistinctIndividual) {
+      return {
+        ...settings,
+        formationId: safeMain,
+        useIndividualFormations: true,
+        redFormationId: safeRed,
+        blueFormationId: safeBlue,
+      };
+    }
+    return {
+      ...settings,
+      formationId: safeMain,
+      useIndividualFormations: false,
+      redFormationId: safeMain,
+      blueFormationId: safeMain,
+    };
+  }
+
+  // Защита: если в старых настройках сохранилось useIndividualFormations: true с двумя одинаковыми
+  // устаревшими схемами (например 4-2-1-3 / 4-2-1-3), а formationId изменили на другую схему —
+  // применяем выбранный formationId для обеих сторон.
+  if (settings.useIndividualFormations) {
+    if (safeRed === safeBlue) {
+      return {
+        ...settings,
+        formationId: safeMain,
+        useIndividualFormations: false,
+        redFormationId: safeMain,
+        blueFormationId: safeMain,
+      };
+    }
+    return {
+      ...settings,
+      formationId: safeRed,
+      useIndividualFormations: true,
+      redFormationId: safeRed,
+      blueFormationId: safeBlue,
+    };
+  }
+
+  return {
+    ...settings,
+    formationId: safeMain,
+    useIndividualFormations: false,
+    redFormationId: safeMain,
+    blueFormationId: safeMain,
+  };
+}
+
 /** Определяет тактическую схему для указанной стороны */
 export function resolvePlayerFormation(
   settings: DraftSettings,
   side: PlayerSide,
 ): FormationPreset {
-  if (settings.useIndividualFormations) {
+  const normalized = normalizeDraftFormationSettings(settings);
+  if (normalized.useIndividualFormations) {
     const id =
       side === 'RED'
-        ? (settings.redFormationId ?? settings.formationId)
-        : (settings.blueFormationId ?? settings.formationId);
+        ? (normalized.redFormationId ?? normalized.formationId)
+        : (normalized.blueFormationId ?? normalized.formationId);
     return resolveFormation(id);
   }
-  return resolveFormation(settings.formationId);
+  return resolveFormation(normalized.formationId);
 }
 
 /** Детерминированный шаг ГПСЧ (Mulberry32) для чистоты редюсера */
@@ -298,11 +382,11 @@ export interface CreateDraftOptions {
 
 /** Создаёт начальное авторитарное состояние новой партии драфта */
 export function createInitialDraftState(options: CreateDraftOptions = {}): DraftState {
-  const settings: DraftSettings = {
+  const settings: DraftSettings = normalizeDraftFormationSettings({
     ...DEFAULT_DRAFT_SETTINGS,
     ...options.settings,
     ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
-  };
+  });
 
   const redFormation = resolvePlayerFormation(settings, 'RED');
   const blueFormation = resolvePlayerFormation(settings, 'BLUE');
@@ -312,23 +396,30 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     : resolveFormation(settings.formationId);
 
   const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
+  // Используем переданный пак только если он реально собран под активную схему (иначе перегенерируем под неё)
+  const packMatchesFormation = Boolean(
+    options.pack &&
+      options.pack.formationId === formation.id &&
+      options.pack.rounds.length === formation.rounds.length,
+  );
   const pack =
-    options.pack ??
-    generateDraftPack(
-      formation,
-      {
-        ...options.filters,
-        ggTierGrading: settings.ggTierGrading,
-        tierCriteria: options.filters?.tierCriteria ?? settings.tierCriteria,
-        excludeUntradeableCards: settings.excludeUntradeableCards,
-        secondaryFormationId:
-          settings.useIndividualFormations && blueFormation.id !== redFormation.id
-            ? blueFormation.id
-            : undefined,
-        seed,
-      },
-      options.sourceCards,
-    );
+    packMatchesFormation && options.pack
+      ? options.pack
+      : generateDraftPack(
+          formation,
+          {
+            ...options.filters,
+            ggTierGrading: settings.ggTierGrading,
+            tierCriteria: options.filters?.tierCriteria ?? settings.tierCriteria,
+            excludeUntradeableCards: settings.excludeUntradeableCards,
+            secondaryFormationId:
+              settings.useIndividualFormations && blueFormation.id !== redFormation.id
+                ? blueFormation.id
+                : undefined,
+            seed,
+          },
+          options.sourceCards,
+        );
 
   const roundPickCounts = pack.rounds.map((r) => r.slotIds.length);
   const redSlotsByRound = partitionSlotsByRoundCounts(redFormation, roundPickCounts);
