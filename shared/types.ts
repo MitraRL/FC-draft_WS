@@ -414,6 +414,12 @@ export interface DraftCard {
   /** Реальный рейтинг FUT.GG из локальной карты GG (по точному EA ID). */
   ggRating?: number;
   ggBestPosition?: Position;
+  /** Попозиционные GG-рейтинги из SSR FUT.GG (максимум по ролям каждой позиции игрока) */
+  ggrByPosition?: Partial<Record<Position, number>>;
+  /** Эффективный позиционный GG-рейтинг карты для текущего раунда / слота */
+  effectiveGgr?: number;
+  /** Позиция, по которой вычислен effectiveGgr в текущем раунде */
+  effectiveGgrPosition?: Position;
   /** Рабочая нога (если присутствует в источнике) */
   foot?: 'Right' | 'Left';
   /** Звёзды финтов (1–5) */

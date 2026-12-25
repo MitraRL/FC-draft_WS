@@ -54,8 +54,8 @@ describe('Гарант 2 ЛЗ + 2 ПЗ + 1 случайная в раздаче 
       expect(fullbackRound.cards).toHaveLength(30);
       expect(new Set(fullbackRound.cards.map((c) => c.basePlayerId)).size).toBe(30);
 
-      // Проверяем монотонность GG по всем 30 картам раунда
-      const ggs = fullbackRound.cards.map((c) => c.ggRating ?? -1);
+      // Проверяем монотонность позиционного GG по всем 30 картам раунда
+      const ggs = fullbackRound.cards.map((c) => c.effectiveGgr ?? c.ggRating ?? -1);
       expect(ggs).toEqual([...ggs].sort((a, b) => b - a));
 
       for (const tier of TIER_COSTS) {

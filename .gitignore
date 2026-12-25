@@ -26,6 +26,8 @@ cloudflared.exe
 # Крупные локальные дампы метаданных (не нужны для веб-сборки и тестов)
 /futgg_fc27_dump.json
 /futgg_ggr_map.json
+/futgg_positional_ggr.json
+/positional_ggr_audit.txt
 
 # Логи и системный мусор
 __pycache__/

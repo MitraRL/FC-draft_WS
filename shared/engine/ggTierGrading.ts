@@ -1,4 +1,5 @@
 import { isMarketEligibleCard } from '../marketEligibility';
+import { getCardEffectiveGgr, stampCardEffectiveGgr } from './positionalGgr';
 import { TIER_COSTS, type DraftCard, type Position, type TierCost } from '../types';
 
 export interface GgTierGrading {
@@ -40,23 +41,41 @@ export function normalizeGgTierGrading(input?: Partial<GgTierGrading>, edited = 
     shares[index]! += step;
     remaining -= step;
   }
-  return { mode: input?.mode === 'PERCENTILES' ? 'PERCENTILES' : 'THRESHOLDS',
-    thresholds: values.map(value => value / 10), percentiles: shares };
+  return {
+    mode: input?.mode === 'PERCENTILES' ? 'PERCENTILES' : 'THRESHOLDS',
+    thresholds: values.map(value => value / 10),
+    percentiles: shares,
+  };
 }
 
-export function ggBuckets(cards: readonly DraftCard[], input?: GgTierGrading, goalkeeper = false) {
+/**
+ * Разбивает пул карт на 6 корзин (15/12/10/5/3/1 PTS) строго по эффективному позиционному GGR
+ * для указанных `allowedPositions` (или по максимальному GGR, если позиции не ограничены).
+ */
+export function ggBuckets(
+  cards: readonly DraftCard[],
+  input?: GgTierGrading,
+  goalkeeper = false,
+  allowedPositions?: readonly Position[],
+) {
   const grading = normalizeGgTierGrading(input);
-  const sorted = cards.filter(card => Number.isFinite(card.ggRating) && card.ggRating! > 0)
-    .sort((a, b) => b.ggRating! - a.ggRating! || b.ovr - a.ovr || a.id.localeCompare(b.id));
+  const scored = cards
+    .map((card) => ({ card, score: getCardEffectiveGgr(card, allowedPositions) }))
+    .filter((entry): entry is { card: DraftCard; score: number } =>
+      typeof entry.score === 'number' && Number.isFinite(entry.score) && entry.score > 0,
+    )
+    .sort((a, b) => b.score - a.score || b.card.ovr - a.card.ovr || a.card.id.localeCompare(b.card.id));
+
   const buckets = TIER_COSTS.map(() => [] as DraftCard[]);
-  const count = new Set(sorted.map(card => card.basePlayerId)).size;
+  const count = new Set(scored.map((entry) => entry.card.basePlayerId)).size;
   const seen = new Set<string>();
   let tier = 0;
   let share = grading.percentiles[0]!;
   const defaultShares = grading.percentiles.every((p, i) => p === BALANCED_GRADING.percentiles[i]);
-  for (const card of sorted) {
+
+  for (const { card, score } of scored) {
     if (grading.mode === 'THRESHOLDS') {
-      while (tier < 5 && card.ggRating! < grading.thresholds[tier]!) tier++;
+      while (tier < 5 && score < grading.thresholds[tier]!) tier++;
     } else if (tier < 5) {
       const percent = tier === 0 && goalkeeper && defaultShares ? 20 : share;
       const minimum = tier === 0 && count >= 120 ? 25 : 5;
@@ -72,26 +91,47 @@ export function ggBuckets(cards: readonly DraftCard[], input?: GgTierGrading, go
   return buckets;
 }
 
-export function previewGgTierDistribution(cards: readonly DraftCard[], grading?: GgTierGrading,
-  positionFilter?: Position | readonly Position[]) {
+export function previewGgTierDistribution(
+  cards: readonly DraftCard[],
+  grading?: GgTierGrading,
+  positionFilter?: Position | readonly Position[],
+) {
   const positions = typeof positionFilter === 'string' ? [positionFilter] : positionFilter;
-  const eligible = cards.filter(card => isMarketEligibleCard(card) &&
-    (!positions || card.positions.some(p => positions.includes(p))));
-  return ggBuckets(eligible, grading, positions?.length === 1 && positions[0] === 'GK').map((bucket, i) => {
+  const eligible = cards.filter(card =>
+    isMarketEligibleCard(card) && (!positions || card.positions.some(p => positions.includes(p))),
+  );
+  return ggBuckets(eligible, grading, positions?.length === 1 && positions[0] === 'GK', positions).map((bucket, i) => {
     const unique = new Map<string, DraftCard>();
-    for (const card of bucket) if (!unique.has(card.basePlayerId)) unique.set(card.basePlayerId, card);
+    for (const card of bucket) {
+      if (!unique.has(card.basePlayerId)) {
+        unique.set(card.basePlayerId, positions ? stampCardEffectiveGgr(card, positions) : card);
+      }
+    }
+    const lastCard = bucket.at(-1);
+    const firstCard = bucket[0];
     return {
-      tier: TIER_COSTS[i]!, uniquePlayers: unique.size, totalCards: bucket.length,
-      minGG: bucket.at(-1)?.ggRating ?? null, maxGG: bucket[0]?.ggRating ?? null,
-      examples: [...unique.values()].slice(0, 3), lowPool: unique.size < 10, criticalPool: unique.size < 5,
+      tier: TIER_COSTS[i]!,
+      uniquePlayers: unique.size,
+      totalCards: bucket.length,
+      minGG: lastCard ? (getCardEffectiveGgr(lastCard, positions) ?? null) : null,
+      maxGG: firstCard ? (getCardEffectiveGgr(firstCard, positions) ?? null) : null,
+      examples: [...unique.values()].slice(0, 3),
+      lowPool: unique.size < 10,
+      criticalPool: unique.size < 5,
     };
   });
 }
 
-export function ggTierLookup(cards: readonly DraftCard[], grading?: GgTierGrading): Map<string, TierCost> {
+export function ggTierLookup(
+  cards: readonly DraftCard[],
+  grading?: GgTierGrading,
+  allowedPositions?: readonly Position[],
+): Map<string, TierCost> {
   const result = new Map<string, TierCost>();
-  ggBuckets(cards, grading).forEach((bucket, i) => {
-    for (const card of bucket) result.set(card.id, TIER_COSTS[i]!);
-  });
+  ggBuckets(cards, grading, allowedPositions?.length === 1 && allowedPositions[0] === 'GK', allowedPositions).forEach(
+    (bucket, i) => {
+      for (const card of bucket) result.set(card.id, TIER_COSTS[i]!);
+    },
+  );
   return result;
 }

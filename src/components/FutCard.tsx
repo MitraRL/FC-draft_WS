@@ -642,7 +642,9 @@ export function FutCard({
   const owner = pickedBySide ?? (visualState === 'picked-red' ? 'RED' : visualState === 'picked-blue' ? 'BLUE' : undefined);
   const isLocked = isBoard && visualState === 'locked';
   const hasHighlight = Boolean(highlightLinks?.length);
-  const gg = showGgRating && Number.isFinite(card.ggRating) ? card.ggRating?.toFixed(1) : undefined;
+  const displayedGgValue = card.effectiveGgr ?? card.ggRating;
+  const displayedGgPosition = card.effectiveGgrPosition ?? card.ggBestPosition;
+  const gg = showGgRating && Number.isFinite(displayedGgValue) ? displayedGgValue?.toFixed(1) : undefined;
   const hasPrice = card.coinPrice > 0;
   const fullPrice = hasPrice ? priceFormatter.format(card.coinPrice) : '';
   const price = isDetail || card.coinPrice < 1000 ? fullPrice : compactPriceFormatter.format(card.coinPrice);
@@ -798,8 +800,15 @@ export function FutCard({
       {!isMini && (gg || hasPrice) && (
         <div className="fc-card__market">
           {gg && (
-            <span className="fc-card__gg" title={`GG-рейтинг ${gg}`}>
-              {card.ggBestPosition ? getPositionLabel(card.ggBestPosition) : 'GG'} {gg}
+            <span
+              className="fc-card__gg"
+              title={
+                displayedGgPosition
+                  ? `${getPositionLabel(displayedGgPosition)} · GG-рейтинг ${displayedGgValue?.toFixed(2)}`
+                  : `GG-рейтинг ${displayedGgValue?.toFixed(2)}`
+              }
+            >
+              {displayedGgPosition ? getPositionLabel(displayedGgPosition) : 'GG'} {gg}
             </span>
           )}
           {hasPrice && (

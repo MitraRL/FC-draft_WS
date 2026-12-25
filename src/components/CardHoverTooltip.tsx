@@ -102,13 +102,36 @@ export function CardHoverTooltip({
               )}
             </div>
             <p className="break-words text-sm font-bold leading-tight text-white">{card.name}</p>
-            {showGgRating && Number.isFinite(card.ggRating) && (
-              <div className="rounded-lg bg-amber-400/10 px-2 py-1 text-xs text-amber-100">
-                <strong>GG-рейтинг {card.ggRating?.toFixed(1)}</strong>
-                {card.ggBestPosition && <div>Лучшая позиция: {getPositionLabel(card.ggBestPosition)}</div>}
-                {!pitchChemistry && <div>В раунде: {card.tierCost} {card.tierCost === 1 ? 'PT' : 'PTS'}</div>}
-              </div>
-            )}
+            {showGgRating && Number.isFinite(card.effectiveGgr ?? card.ggRating) && (() => {
+              const displayedGg = (card.effectiveGgr ?? card.ggRating)!;
+              const displayedPos = card.effectiveGgrPosition ?? card.ggBestPosition;
+              const showGlobalMax =
+                Boolean(card.ggBestPosition) &&
+                Number.isFinite(card.ggRating) &&
+                Boolean(displayedPos) &&
+                card.ggBestPosition !== displayedPos &&
+                Math.abs((card.ggRating ?? displayedGg) - displayedGg) >= 0.05;
+              return (
+                <div className="rounded-lg bg-amber-400/10 px-2 py-1 text-xs text-amber-100">
+                  <strong>
+                    {displayedPos
+                      ? `${getPositionLabel(displayedPos)} · GG ${displayedGg.toFixed(2)}`
+                      : `GG-рейтинг ${displayedGg.toFixed(2)}`}
+                  </strong>
+                  {showGlobalMax && card.ggBestPosition && (
+                    <div>
+                      Макс. GG: {card.ggRating?.toFixed(2)} ({getPositionLabel(card.ggBestPosition)})
+                    </div>
+                  )}
+                  {!showGlobalMax && card.ggBestPosition && (
+                    <div>Лучшая позиция: {getPositionLabel(card.ggBestPosition)}</div>
+                  )}
+                  {!pitchChemistry && (
+                    <div>В раунде: {card.tierCost} {card.tierCost === 1 ? 'PT' : 'PTS'}</div>
+                  )}
+                </div>
+              );
+            })()}
             <p className="text-[11px] text-slate-300">{typeLabel}{showDistinctRarity && ` · ${rarityLabel}`}</p>
           </div>
 

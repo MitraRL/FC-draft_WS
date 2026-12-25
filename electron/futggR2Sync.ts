@@ -5,6 +5,11 @@ import { normalizePosition } from '../shared/tierEngine';
 import { isMarketEligibleCard } from '../shared/marketEligibility';
 import type { DraftCard, FutggR2Status } from '../shared/types';
 import { decodeColumns } from './ggRatingsImport';
+import {
+  applyPositionalGgrCache,
+  getDefaultPositionalGgrCachePaths,
+  loadPositionalGgrCache,
+} from './positionalGgrCache';
 
 const root = 'https://r2.fut.gg/27/';
 const keys = ['player-gg-ratings', 'fc-core-data', 'player-prices-index', 'player-prices-pc-dyn'] as const;
@@ -65,7 +70,22 @@ export function mergeR2Data(cards: readonly DraftCard[], ratings: ReturnType<typ
     const next = { ...card };
     if (rating) {
       next.ggRating = rating.ggRating;
-      next.ggBestPosition = normalizePosition(rating.ggBestPosition) ?? card.ggBestPosition;
+      const bestPos = normalizePosition(rating.ggBestPosition) ?? card.ggBestPosition;
+      next.ggBestPosition = bestPos;
+      // Сохраняем уже собранную карту попозиционных GGR и точечно обновляем лучшую позицию,
+      // не затирая остальные позиции глобальным максимумом.
+      if (
+        card.ggrByPosition &&
+        bestPos &&
+        typeof rating.ggRating === 'number' &&
+        Array.isArray(card.positions) &&
+        card.positions.includes(bestPos)
+      ) {
+        next.ggrByPosition = {
+          ...card.ggrByPosition,
+          [bestPos]: Math.round(rating.ggRating * 100) / 100,
+        };
+      }
       updatedGgCount++;
     }
     // Нулевая цена прошлого снимка не препятствует возвращению карты на рынок.
@@ -108,6 +128,11 @@ export async function syncFutggR2Data(file: string, fetchImpl: typeof fetch = fe
   if (!Array.isArray(snapshot.cards)) throw new Error('Не найдена локальная база FC 27.');
   const result = mergeR2Data(snapshot.cards, ratings, prices);
   if (!result.updatedGgCount || !result.updatedPriceCount) throw new Error('Нет совпадений GG или цен ПК с базой.');
+  const positionalCache = loadPositionalGgrCache(getDefaultPositionalGgrCachePaths(file));
+  const cardsWithPositional =
+    positionalCache.size > 0
+      ? applyPositionalGgrCache(result.cards, positionalCache)
+      : result.cards;
   const status: FutggR2Status = {
     source: 'r2.fut.gg', lastR2SyncAt: new Date().toISOString(), manifestHashes: manifest.manifestHashes,
     updatedGgCount: result.updatedGgCount, updatedPriceCount: result.updatedPriceCount,
@@ -117,7 +142,7 @@ export async function syncFutggR2Data(file: string, fetchImpl: typeof fetch = fe
   const temporary = path.join(tempRoot, randomUUID() + '.json');
   try {
     fs.writeFileSync(temporary, JSON.stringify({ ...snapshot, ...status, updatedAt: status.lastR2SyncAt,
-      cards: result.cards }), { flag: 'wx', flush: true });
+      cards: cardsWithPositional }), { flag: 'wx', flush: true });
     fs.renameSync(temporary, target);
   } finally {
     fs.rmSync(temporary, { force: true });

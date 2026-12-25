@@ -92,7 +92,7 @@ export function GgGradingTab({ cards, grading, disabled, onChange }: Props) {
             </div>
             <div className="flex flex-wrap gap-1">
               {row.examples.map(card => <span key={card.id} className="rounded-md bg-slate-800 px-2 py-1">
-                {card.name} <strong className="text-amber-200">{card.ggRating?.toFixed(1)}</strong>
+                {card.name} <strong className="text-amber-200">{(card.effectiveGgr ?? card.ggRating)?.toFixed(1)}</strong>
               </span>)}
             </div>
           </div>

@@ -43,7 +43,7 @@ import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
 import { CardHoverTooltip } from './CardHoverTooltip';
 import { EventTape } from './EventTape';
-import { FutCard, type FutCardVisualState } from './FutCard';
+import { FutCard, getPositionLabel, type FutCardVisualState } from './FutCard';
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
 import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
@@ -1519,8 +1519,12 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               </p>
               <p className="mt-1 font-semibold text-amber-300 draft-tabular">
                 Тир: {pinnedSpectatorCard.tierCost} PTS
-                {pinnedSpectatorCard.ggRating
-                  ? ` · GG ${pinnedSpectatorCard.ggRating.toFixed(1)}`
+                {Number.isFinite(pinnedSpectatorCard.effectiveGgr ?? pinnedSpectatorCard.ggRating)
+                  ? ` · ${
+                      pinnedSpectatorCard.effectiveGgrPosition
+                        ? `${getPositionLabel(pinnedSpectatorCard.effectiveGgrPosition)} `
+                        : ''
+                    }GG ${(pinnedSpectatorCard.effectiveGgr ?? pinnedSpectatorCard.ggRating)!.toFixed(2)}`
                   : ''}
                 {pinnedSpectatorCard.coinPrice > 0
                   ? ` · ${pinnedSpectatorCard.coinPrice.toLocaleString('ru-RU')} монет`

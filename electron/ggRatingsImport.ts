@@ -88,10 +88,23 @@ export function mergeGgRatings(cards: readonly DraftCard[], ratings: ReadonlyMap
     const isTradeable = isSbc || isObjective ? false : card.isTradeable;
     if (card.isTradeable !== false && isTradeable === false) newlyExcluded += 1;
     const bestPosition = row.ggBestPosition ? normalizePosition(row.ggBestPosition) : undefined;
+    const nextBestPos = bestPosition ?? card.ggBestPosition;
+    const nextGgrByPosition =
+      card.ggrByPosition &&
+      nextBestPos &&
+      typeof row.ggRating === 'number' &&
+      Array.isArray(card.positions) &&
+      card.positions.includes(nextBestPos)
+        ? {
+            ...card.ggrByPosition,
+            [nextBestPos]: Math.round(row.ggRating * 100) / 100,
+          }
+        : card.ggrByPosition;
     return {
       ...card,
       ggRating: row.ggRating,
-      ggBestPosition: bestPosition ?? card.ggBestPosition,
+      ggBestPosition: nextBestPos,
+      ...(nextGgrByPosition ? { ggrByPosition: nextGgrByPosition } : {}),
       isSbc,
       isObjective,
       isTradeable,

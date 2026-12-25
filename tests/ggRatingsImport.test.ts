@@ -73,6 +73,7 @@ it('сохраняет монотонность GG во всех раундах 
   const db = JSON.parse(await readFile('public/data/fc27_cards_db.json', 'utf8')) as { cards: DraftCard[] };
   const cards = db.cards.map((card, index) => ({
     ...card,
+    ggrByPosition: undefined,
     ggRating: card.isTradeable !== false && card.coinPrice > 0 && index % 17 !== 0
       ? 65 + (index % 300) / 10
       : undefined,

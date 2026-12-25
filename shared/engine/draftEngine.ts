@@ -1,4 +1,5 @@
 import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
+import { getCardEffectiveGgr, stampCardEffectiveGgr } from './positionalGgr';
 import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
 import { FORMATIONS, resolveFormation } from '../formations';
@@ -1083,8 +1084,13 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
       return true;
     });
 
-    // Предпочитаем реальную 1 PT карту из резервного пула, затем самую дешёвую из пула с приведением к 1 PT
-    poolCandidates.sort((a, b) => a.tierCost - b.tierCost || a.ovr - b.ovr);
+    // Сортируем кандидатов по позиционному GGR текущего раунда (выбирая действительно дешёвую 1 PT карту для этих позиций)
+    const fallbackPositions = turn.requiredPosition ? [turn.requiredPosition] : round.positions;
+    poolCandidates.sort((a, b) => {
+      const aGgr = getCardEffectiveGgr(a, fallbackPositions) ?? Number.POSITIVE_INFINITY;
+      const bGgr = getCardEffectiveGgr(b, fallbackPositions) ?? Number.POSITIVE_INFINITY;
+      return aGgr - bGgr || a.tierCost - b.tierCost || a.ovr - b.ovr;
+    });
     const replacementSource = poolCandidates[0];
     const replaceableIndex = round.cards.findIndex(
       (c) => !round.bannedCardIds.includes(c.id) && !round.pickedCardIds[c.id],
@@ -1093,11 +1099,14 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
     if (replacementSource && replaceableIndex !== -1) {
       const clonedRounds = state.rounds.map(cloneRoundState);
       const targetRound = clonedRounds[state.currentRoundIndex]!;
-      const injectedCard: DraftCard = {
-        ...replacementSource,
-        id: `${replacementSource.id}-timeout1pt-${round.roundNumber}`,
-        tierCost: 1,
-      };
+      const injectedCard: DraftCard = stampCardEffectiveGgr(
+        {
+          ...replacementSource,
+          id: `${replacementSource.id}-timeout1pt-${round.roundNumber}`,
+          tierCost: 1,
+        },
+        fallbackPositions,
+      );
       targetRound.cards[replaceableIndex] = injectedCard;
       targetRound.cards = sortRoundCardsByTierGoalkeepersFirst(targetRound.cards);
       updatedRounds = clonedRounds;

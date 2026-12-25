@@ -233,6 +233,11 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
     compact.ggRating = migrated.ggRating;
   }
   if (migrated.ggBestPosition) compact.ggBestPosition = migrated.ggBestPosition;
+  // Передаём только скалярный эффективный позиционный GGR раунда; словарь ggrByPosition НЕ включаем в снапшот (< 50 КБ)
+  if (typeof migrated.effectiveGgr === 'number' && Number.isFinite(migrated.effectiveGgr)) {
+    compact.effectiveGgr = migrated.effectiveGgr;
+  }
+  if (migrated.effectiveGgrPosition) compact.effectiveGgrPosition = migrated.effectiveGgrPosition;
   if (migrated.foot) compact.foot = migrated.foot;
   if (migrated.skillMoves) compact.skillMoves = migrated.skillMoves;
   if (migrated.weakFoot) compact.weakFoot = migrated.weakFoot;

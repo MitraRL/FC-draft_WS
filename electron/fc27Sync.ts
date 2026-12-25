@@ -22,6 +22,11 @@ import { isForbiddenLegacyCard } from '../shared/validateCardsDb';
 import { getOfficialLeagueBadgeUrl, migrateLeagueBadge } from '../shared/leagueBadges';
 import { completeSpecialCardDetails } from '../shared/specialCardDetails';
 import {
+  applyPositionalGgrCache,
+  getDefaultPositionalGgrCachePaths,
+  loadPositionalGgrCache,
+} from './positionalGgrCache';
+import {
   HARD_MIN_OVR,
   type CardFaceStats,
   type CardsDatabaseStats,
@@ -451,9 +456,14 @@ export function saveLocalFc27Database(
 } {
   const { cards: clean75, droppedBelow75 } = enforceHardMinOvr75(input.cards);
   const allowedCards = clean75.filter((c) => !isForbiddenLegacyCard(c));
-  const cleanCards = allowedCards.map((c) =>
+  const sanitizedCards = allowedCards.map((c) =>
     sanitizeLoadedCard(completeSpecialCardDetails(c)).card,
   );
+  const positionalCache = loadPositionalGgrCache(getDefaultPositionalGgrCachePaths(savePath));
+  const cleanCards =
+    positionalCache.size > 0
+      ? applyPositionalGgrCache(sanitizedCards, positionalCache)
+      : sanitizedCards;
   const tierThresholds = normalizeTierThresholds(input.tierThresholds);
   const ovrThresholds = normalizeOvrTierThresholds(input.ovrThresholds);
   const minGoldOvr = Math.max(
