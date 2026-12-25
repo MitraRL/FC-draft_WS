@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Info, Link2, Lock, Shield, Sparkles } from 'lucide-react';
+import { Coins, Info, Link2, Lock, Shield, Sparkles } from 'lucide-react';
 import type { CardImpactPreview, DraftCard, PlayerSide } from '@shared/types';
 import { CARD_TYPE_LABELS_RU, FutCard, getCardPlayStylesPlus, getCardStats, getPositionLabel } from './FutCard';
 
@@ -90,9 +90,17 @@ export function CardHoverTooltip({
 
         <div className="min-w-0 flex-1 space-y-3">
           <div className="space-y-1">
-            <span className="inline-flex rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
-              {card.tierCost} {card.tierCost === 1 ? 'PT' : 'PTS'}
-            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex rounded-md border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                {card.tierCost} {card.tierCost === 1 ? 'PT' : 'PTS'}
+              </span>
+              {card.coinPrice > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-bold text-amber-100 tabular-nums">
+                  <Coins className="h-3 w-3 text-amber-300" />
+                  {card.coinPrice.toLocaleString('ru-RU')}
+                </span>
+              )}
+            </div>
             <p className="break-words text-sm font-bold leading-tight text-white">{card.name}</p>
             {showGgRating && Number.isFinite(card.ggRating) && (
               <div className="rounded-lg bg-amber-400/10 px-2 py-1 text-xs text-amber-100">

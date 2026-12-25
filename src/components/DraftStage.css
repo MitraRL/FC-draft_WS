@@ -1,5 +1,7 @@
 /* ============================================================================
  * EA FC 27 Fantasy Draft — Broadcast 3-Column Layout (100dvh, zero scroll)
+ * Rebalanced proportions: large center cards, full-width OBS webcams,
+ * full-height Bans + Pandora vertical card row, dense big-shield pitch.
  * ============================================================================ */
 
 .draft-broadcast-root {
@@ -24,16 +26,16 @@
 .draft-broadcast-shell {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  gap: 8px;
+  gap: 5px;
   height: 100%;
   min-height: 0;
-  padding: 8px 10px;
+  padding: 5px 6px;
 }
 
 @media (min-width: 1440px) {
   .draft-broadcast-shell {
-    gap: 10px;
-    padding: 10px 14px;
+    gap: 6px;
+    padding: 6px 8px;
   }
 }
 
@@ -41,23 +43,25 @@
 .draft-broadcast-grid {
   --board-tier-count: 6;
   --board-card-gap: clamp(5px, 0.55vw, 10px);
-  --board-badge-w: clamp(34px, 2.6vw, 46px);
-  --board-row-h: calc((100dvh - 134px) / var(--board-tier-count));
+  --board-badge-w: clamp(32px, 2.15vw, 40px);
+  /* 38-40px top bar + 12px outer pad + 6px shell gap + 8px board pad + ~16px row gaps = ~82px */
+  --board-row-h: calc((100dvh - 82px) / var(--board-tier-count));
+  /* Pure FC shield ratio (462 / 344 = 1.343) fills ~93-95% of each row height */
   --board-card-w: clamp(
-    52px,
+    64px,
     min(
-      calc((var(--board-row-h) - 6px) / 1.56),
-      calc((100vw - 560px) / 5.75)
+      calc((var(--board-row-h) - 6px) / 1.35),
+      calc((100vw - 500px) / 5.9)
     ),
-    108px
+    120px
   );
   --board-col-w: calc(
-    var(--board-card-w) * 5 + var(--board-badge-w) + var(--board-card-gap) * 5 + 24px
+    var(--board-card-w) * 5 + var(--board-badge-w) + var(--board-card-gap) * 5 + 14px
   );
 
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
+  gap: 6px;
   min-height: 0;
   height: 100%;
 }
@@ -65,24 +69,25 @@
 @media (min-width: 1024px) {
   .draft-broadcast-grid {
     grid-template-columns: minmax(0, 1fr) var(--board-col-w) minmax(0, 1fr);
-    gap: clamp(8px, 0.8vw, 14px);
+    gap: clamp(6px, 0.55vw, 10px);
     align-items: stretch;
   }
 }
 
 /* ==================== CENTER PICK SHOWCASE ==================== */
 .draft-board-panel {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   height: 100%;
+  padding: 4px 6px;
   overflow: visible;
 }
 
 .draft-board-rows {
   display: grid;
   grid-template-rows: repeat(var(--board-tier-count, 6), minmax(0, 1fr));
-  gap: clamp(4px, 0.45dvh, 7px);
+  gap: 3px;
   min-height: 0;
   height: 100%;
   overflow: visible;
@@ -94,13 +99,22 @@
   align-items: center;
   gap: var(--board-card-gap);
   min-height: 0;
+  padding: 2px 3px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.28);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
   overflow: visible;
   position: relative;
-  transition: opacity 180ms ease, filter 180ms ease;
+  transition: opacity 180ms ease, filter 180ms ease, background-color 180ms ease;
+}
+
+.draft-board-row:last-child {
+  border-bottom-color: transparent;
 }
 
 .draft-board-row:hover {
-  z-index: 20;
+  z-index: 25;
+  background: rgba(15, 23, 42, 0.48);
 }
 
 .draft-board-cards {
@@ -121,27 +135,40 @@
   }
 }
 
+/* Убираем постоянную текстовую подпись под каждой картой в центре (перенесена в hover-тултип) */
+.draft-board-cards .fc-card[data-card-size="board"] .fc-card__market,
+.draft-ban-shelf .fc-card[data-card-size="board"] .fc-card__market,
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__market {
+  display: none;
+}
+
+.draft-board-cards .fc-card[data-card-size="board"] .fc-card__face,
+.draft-ban-shelf .fc-card[data-card-size="board"] .fc-card__face {
+  margin-bottom: 0;
+}
+
 .draft-board-cards .fc-card[data-card-size="board"]:hover {
   z-index: 35;
 }
 
 .draft-board-cards .fc-card[data-card-size="board"][aria-disabled="false"]:hover {
-  transform: translateY(-2px) scale(1.075);
+  transform: translateY(-2px) scale(1.07);
 }
 
 /* ==================== SIDE PLAYER COLUMNS ==================== */
 .draft-player-col {
   display: flex;
   flex-direction: column;
-  gap: clamp(5px, 0.6dvh, 8px);
+  gap: clamp(4px, 0.5dvh, 6px);
   min-width: 0;
   min-height: 0;
   height: 100%;
-  padding: clamp(6px, 0.7dvh, 10px);
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  padding: clamp(5px, 0.55dvh, 7px);
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.085);
   background: rgba(12, 18, 34, 0.72);
   backdrop-filter: blur(18px);
+  container-type: inline-size;
   transition: border-color 220ms ease, box-shadow 220ms ease, background-color 220ms ease;
 }
 
@@ -150,11 +177,11 @@
 }
 
 .draft-player-col--red.draft-player-col--active {
-  border-color: rgba(251, 113, 133, 0.78);
-  background: linear-gradient(180deg, rgba(244, 63, 94, 0.12) 0%, rgba(12, 18, 34, 0.82) 48%);
+  border-color: rgba(251, 113, 133, 0.8);
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.12) 0%, rgba(12, 18, 34, 0.84) 46%);
   box-shadow:
-    0 0 0 1px rgba(251, 113, 133, 0.35),
-    0 0 28px -4px rgba(244, 63, 94, 0.34);
+    0 0 0 1px rgba(251, 113, 133, 0.32),
+    0 0 26px -4px rgba(244, 63, 94, 0.34);
 }
 
 .draft-player-col--blue {
@@ -162,44 +189,135 @@
 }
 
 .draft-player-col--blue.draft-player-col--active {
-  border-color: rgba(56, 189, 248, 0.78);
-  background: linear-gradient(180deg, rgba(56, 189, 248, 0.12) 0%, rgba(12, 18, 34, 0.82) 48%);
+  border-color: rgba(56, 189, 248, 0.8);
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.12) 0%, rgba(12, 18, 34, 0.84) 46%);
   box-shadow:
-    0 0 0 1px rgba(56, 189, 248, 0.35),
-    0 0 28px -4px rgba(56, 189, 248, 0.34);
+    0 0 0 1px rgba(56, 189, 248, 0.32),
+    0 0 26px -4px rgba(56, 189, 248, 0.34);
 }
 
-/* ==================== OBS 16:9 WEBCAM SLOT ==================== */
-.draft-webcam-wrap {
+/* ==================== UNIFIED BROADCAST WEBCAM + STATUS BLOCK ==================== */
+.draft-webcam-block {
   flex-shrink: 0;
-  display: flex;
-  justify-content: center;
   width: 100%;
-  height: clamp(94px, 18.5dvh, 212px);
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(6, 10, 20, 0.88);
 }
 
+/* Полная ширина боковой колонки (~26-28dvh, пропорция ~16:9 без пустых боковых провалов) */
 .draft-webcam-frame {
   position: relative;
-  height: 100%;
-  max-width: 100%;
-  aspect-ratio: 16 / 9;
-  border-radius: 12px;
+  width: 100%;
+  height: min(56.25cqw, 27.6dvh);
+  min-height: 158px;
+  max-height: 312px;
   overflow: hidden;
   background:
-    radial-gradient(circle at 50% 40%, rgba(255, 255, 255, 0.03), transparent 70%),
+    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.03), transparent 70%),
     #050811;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.75);
+  box-shadow: inset 0 0 26px rgba(0, 0, 0, 0.8);
+}
+
+.draft-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px;
+  background: rgba(8, 12, 22, 0.86);
+}
+
+/* ==================== BANS + PANDORA FULL VERTICAL CARD ROW (~13.5-14.5dvh) ==================== */
+.draft-ban-shelf {
+  --ban-shelf-h: clamp(98px, 14dvh, 152px);
+  --ban-card-h: calc(var(--ban-shelf-h) - 8px);
+  --ban-card-w: min(calc(var(--ban-card-h) / 1.343), calc((100cqw - 44px) / 4));
+
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  height: var(--ban-shelf-h);
+  padding: 4px 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(8, 12, 22, 0.65);
+  overflow: visible;
+}
+
+.draft-ban-shelf__label {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  line-height: 1;
+  user-select: none;
+}
+
+.draft-ban-shelf__grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center;
+  justify-items: center;
+  gap: clamp(4px, 0.5vw, 8px);
+  height: 100%;
+  min-width: 0;
+  overflow: visible;
+}
+
+.draft-ban-slot {
+  width: var(--ban-card-w);
+  height: var(--ban-card-h);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.draft-ban-slot .fc-card[data-card-size="board"] {
+  width: var(--ban-card-w);
+  max-width: 100%;
+}
+
+.draft-ban-slot:hover {
+  z-index: 30;
+}
+
+.draft-pandora-card {
+  width: var(--ban-card-w);
+  height: var(--ban-card-h);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 4px;
+  border-radius: 12px;
+  text-align: center;
+  transition: transform 150ms ease, filter 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.draft-pandora-card--ready:hover {
+  transform: translateY(-2px) scale(1.04);
+  filter: brightness(1.08);
 }
 
 /* ==================== BROADCAST TACTICAL PITCH ==================== */
 .draft-pitch-canvas {
   position: relative;
   flex: 1 1 0%;
-  min-height: 280px;
+  min-height: 260px;
   width: 100%;
   overflow: hidden;
-  border-radius: 14px;
+  border-radius: 12px;
   border: 1px solid rgba(52, 211, 153, 0.18);
   background:
     radial-gradient(ellipse 85% 65% at 50% 48%, rgba(16, 68, 48, 0.42), transparent 72%),
@@ -212,7 +330,7 @@
     ),
     linear-gradient(180deg, #091d16 0%, #081713 55%, #06120f 100%);
   box-shadow:
-    inset 0 0 42px rgba(4, 9, 16, 0.72),
+    inset 0 0 38px rgba(4, 9, 16, 0.72),
     inset 0 1px 0 rgba(110, 231, 183, 0.1);
   container-type: size;
 }
@@ -223,34 +341,42 @@
   }
 }
 
+/* Крупные читаемые карты и щиты на поле, плотно заполняющие линии */
 .draft-pitch-canvas .fc-card[data-card-size="pitch"] {
-  width: clamp(46px, min(16.2cqw, 11.4cqh), 92px);
+  width: clamp(52px, min(19.6cqw, 15.6cqh), 120px);
   max-width: none;
 }
 
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face {
+  margin-bottom: 0;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry) {
+  margin-bottom: 8cqw;
+}
+
 .draft-pitch-canvas .fc-pitch-slot-filled {
-  transition: transform 160ms ease, z-index 0ms;
+  transition: transform 150ms ease, z-index 0ms;
 }
 
 .draft-pitch-canvas .fc-pitch-slot-filled:hover {
-  z-index: 30;
+  z-index: 35;
   transform: translate(-50%, -50%) scale(1.16);
 }
 
 .draft-pitch-bench-card .fc-card[data-card-size="pitch"] {
-  width: clamp(40px, min(12.5cqw, 9.2cqh), 64px);
+  width: clamp(44px, min(14.5cqw, 12cqh), 74px);
 }
 
 .draft-empty-shield {
   position: relative;
-  width: clamp(42px, min(14.5cqw, 10.2cqh), 72px);
+  width: clamp(48px, min(17.8cqw, 15.2cqh), 104px);
   aspect-ratio: 344 / 432;
   display: grid;
   place-items: center;
-  transition: transform 160ms ease, filter 160ms ease;
+  transition: transform 150ms ease, filter 150ms ease;
 }
 
-/* Стандартный размер щита для DraftSummary (где нет container-type: size) */
 .draft-empty-shield--standard {
   width: 64px;
 }

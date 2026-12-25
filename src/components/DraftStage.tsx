@@ -9,6 +9,7 @@ import {
   Crown,
   Dices,
   Eye,
+  Lock,
   Pause,
   Play,
   Redo2,
@@ -93,11 +94,10 @@ export interface DraftStageProps {
 
 /**
  * Единый вещательный экран сборки составов EA FC 27 Fantasy Draft (broadcast 3-column layout):
- * - Верхняя компактная broadcast-панель (раунд + горизонтальная шкала ходов + управление + Вебки/OBS);
- * - Левая колонка (Красный): опц. 16:9 OBS-вебка + статус/таймер/баланс/химия + полка Баны/Пандора + мини-поле;
- * - Центральная витрина пика: динамические строки тиров (15..1 PTS) с вертикальными бейджами и плавным hover;
- * - Правая колонка (Синий): симметричная панель второго игрока.
- * На десктопе строго 100dvh без вертикального скролла в обоих состояниях режима «Вебки / OBS».
+ * - Компактная 1-строчная верхняя панель (раунд + статус хода/дебаффа + шкала ходов + управление + Вебки/OBS);
+ * - Левая и правая колонки игроков: опц. полноширинная 16:9 OBS-вебка + плотная полоса статуса,
+ *   крупная полка «Баны (3 вертикальные карты) + вертикальная карта Пандоры» (~14dvh) и плотное мини-поле;
+ * - Центральная витрина пика: 6 крупных строк карт на всю высоту экрана без дублирующей подшапки и нижних подписей.
  */
 export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStageProps) {
   const draft = session.draft!;
@@ -321,18 +321,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleMute, session]);
 
-  const { redBannedCards, blueBannedCards, redBanCapacity, blueBanCapacity } = useMemo(() => {
+  const { redBannedCards, blueBannedCards } = useMemo(() => {
     const cardById = new Map(currentRound.cards.map((c) => [c.id, c]));
     const banSteps = currentRound.turnTape.filter((step) => step.type === 'BAN');
     const red: DraftCard[] = [];
     const blue: DraftCard[] = [];
-    let redCap = 0;
-    let blueCap = 0;
-
-    for (const step of banSteps) {
-      if (step.side === 'BLUE') blueCap += 1;
-      else redCap += 1;
-    }
 
     currentRound.bannedCardIds.forEach((cardId, idx) => {
       const card = cardById.get(cardId);
@@ -348,8 +341,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     return {
       redBannedCards: red,
       blueBannedCards: blue,
-      redBanCapacity: Math.max(redCap, red.length, 2),
-      blueBanCapacity: Math.max(blueCap, blue.length, 2),
     };
   }, [currentRound.bannedCardIds, currentRound.cards, currentRound.turnTape]);
 
@@ -566,19 +557,46 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     return currentRound.cards.find((c) => c.id === draft.pendingSlotSelection?.cardId) ?? null;
   }, [currentRound.cards, draft.pendingSlotSelection]);
 
-  const turnBanner = useMemo(() => {
+  /** Краткий статус хода / дебаффа для единой верхней панели (без подшапки над доской) */
+  const topTurnStatus = useMemo(() => {
     if (draft.status === 'FINISHED' || !turn) {
       return {
         text: 'ДРАФТ ЗАВЕРШЁН',
-        accent: 'border-emerald-400/45 bg-emerald-500/15 text-emerald-100',
+        accent: 'border-emerald-400/50 bg-emerald-500/18 text-emerald-100',
+        title: 'Оба состава собраны',
       };
     }
 
-    const isOppPick =
-      turn.type === 'PICK' &&
-      draft.timeoutDebuff?.type === 'opponent_picks' &&
-      draft.timeoutDebuff.victimSide === turn.side;
-    const isRedTurn = (isOppPick ? draft.timeoutDebuff!.chooserSide : turn.side) === 'RED';
+    if (draft.timeoutDebuff) {
+      if (draft.timeoutDebuff.type === 'only_cost_1') {
+        const cap = draft.timeoutDebuff.effectiveMaxCost ?? 1;
+        const msg = `⏰ Время вышло! Только за ${cap} ${cap === 1 ? 'балл' : 'балла'}`;
+        return {
+          text: msg,
+          accent: 'border-amber-400/65 bg-amber-500/22 text-amber-100',
+          title: msg,
+        };
+      }
+      const victimSide = draft.timeoutDebuff.victimSide;
+      const victimColor = victimSide === 'RED' ? 'Красного' : 'Синего';
+      const victimMax = getMaxAllowedPickCost(draft, victimSide);
+      const isCurrentUserChooser =
+        !session.isWatchSpectator &&
+        session.canActNow &&
+        (session.appMode === 'LOCAL' ||
+          draft.controlMode === 'HOST_ONLY' ||
+          session.identity?.side === draft.timeoutDebuff.chooserSide);
+      const text = isCurrentUserChooser
+        ? `⏰ Выбери за ${victimColor} · макс ${victimMax}`
+        : `⏰ За ${victimColor} пикает соперник · макс ${victimMax}`;
+      return {
+        text,
+        accent: 'border-rose-400/65 bg-rose-500/24 text-rose-100',
+        title: text,
+      };
+    }
+
+    const isRedTurn = turn.side === 'RED';
     const isMyOwnTurn =
       session.appMode === 'ONLINE' &&
       !session.isWatchSpectator &&
@@ -588,11 +606,9 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     const actionText =
       turn.type === 'BAN'
         ? 'БАН'
-        : isOppPick
-          ? `ПИК ЗА ${turn.side === 'RED' ? 'КРАСНОГО' : 'СИНЕГО'}`
-          : turn.requiredPosition === 'GK'
-            ? 'ПИК ВРАТАРЯ (GK)'
-            : 'ПИК';
+        : turn.requiredPosition === 'GK'
+          ? 'ПИК ВРТ'
+          : 'ПИК';
 
     const prefix = isMyOwnTurn
       ? 'ТВОЙ ХОД'
@@ -603,22 +619,20 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     const accent = draft.isPaused
       ? 'border-amber-400/50 bg-amber-500/18 text-amber-100'
       : isRedTurn
-        ? 'border-rose-400/60 bg-rose-500/18 text-rose-100'
-        : 'border-sky-400/60 bg-sky-500/18 text-sky-100';
+        ? 'border-rose-400/60 bg-rose-500/20 text-rose-100'
+        : 'border-sky-400/60 bg-sky-500/20 text-sky-100';
 
+    const label = `${draft.isPaused ? 'ПАУЗА · ' : ''}${prefix}: ${actionText}`;
     return {
-      text: `${draft.isPaused ? 'ПАУЗА · ' : ''}${prefix}: ${actionText}`,
+      text: label,
       accent,
+      title: label,
     };
   }, [
-    draft.controlMode,
-    draft.isPaused,
-    draft.players.BLUE.name,
-    draft.players.RED.name,
-    draft.status,
-    draft.timeoutDebuff,
+    draft,
     effectiveChooserSide,
     session.appMode,
+    session.canActNow,
     session.identity?.side,
     session.isWatchSpectator,
     turn,
@@ -636,12 +650,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const opponentConnected = Boolean(session.opponentParticipant?.connected);
 
-  /** Рендерит компактную полку «Баны + Пандора» внутри боковой колонки игрока */
+  /** Крупная полка «Баны (3 вертикальные карты) + вертикальная карточка Пандоры» (~14dvh) */
   const renderBansAndPandoraShelf = (side: PlayerSide) => {
     const isRed = side === 'RED';
     const player = draft.players[side];
     const bannedCards = isRed ? redBannedCards : blueBannedCards;
-    const banSlotsCount = isRed ? redBanCapacity : blueBanCapacity;
     const check = canOpenPandora(draft, side);
     const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
     const hasEnoughReserve = player.budget - draft.settings.pandoraCost >= remainingEmpty;
@@ -652,104 +665,149 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       turn?.side === side &&
       turn?.type === 'PICK';
 
-    let statusLine: string;
+    const isPandoraBlockedByReserve = !player.pandoraUsed && !hasEnoughReserve;
+    const isPandoraBlockedByTimer =
+      !player.pandoraUsed &&
+      hasEnoughReserve &&
+      ((player.timeRemainingMs <= 0 && draft.settings.pandoraCost > 1) ||
+        (draft.timeoutDebuff?.type === 'opponent_picks' && draft.timeoutDebuff.victimSide === side));
+
+    let pandoraSubLabel: string;
     if (player.pandoraUsed && player.pandoraCard) {
       const shortName = player.pandoraCard.name.split(' ').slice(-1)[0] ?? player.pandoraCard.name;
-      statusLine = `Открыт: ${shortName}`;
-    } else if (draft.timeoutDebuff?.type === 'opponent_picks' && draft.timeoutDebuff.victimSide === side) {
-      statusLine = 'Блок (штраф)';
-    } else if (!hasEnoughReserve) {
-      statusLine = 'Резерв PTS';
-    } else if (player.timeRemainingMs <= 0 && draft.settings.pandoraCost > 1) {
-      statusLine = 'Блок (00:00)';
-    } else if (check.allowed) {
-      statusLine = 'Доступен';
+      pandoraSubLabel = shortName;
+    } else if (isPandoraBlockedByReserve) {
+      pandoraSubLabel = 'Резерв';
+    } else if (isPandoraBlockedByTimer) {
+      pandoraSubLabel = 'Блок';
+    } else if (canClickPandora) {
+      pandoraSubLabel = 'Открыть!';
     } else {
-      statusLine = 'В свой пик';
+      pandoraSubLabel = 'В пик';
     }
 
     return (
-      <div className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-slate-950/65 px-2 py-1.5">
-        {/* Левая часть: слоты банов раунда */}
-        <div className="flex min-w-0 items-center gap-1.5">
-          <div className="flex items-center gap-1">
-            {Array.from({ length: banSlotsCount }).map((_, idx) => {
-              const card = bannedCards[idx];
-              if (card) {
-                return (
-                  <div
-                    key={card.id}
-                    className="relative"
-                    onMouseEnter={(e) => {
-                      setHoveredPitchPayload(null);
-                      setHoveredCard(card);
-                      setHoverAnchor({ x: e.clientX, y: e.clientY });
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredCard((prev) => (prev?.id === card.id ? null : prev));
-                    }}
-                  >
-                    <FutCard card={card} size="mini" />
-                  </div>
-                );
-              }
-              return (
-                <div
-                  key={`empty-ban-${side}-${idx}`}
-                  title={`Пустой слот бана (${isRed ? draft.players.RED.name : draft.players.BLUE.name})`}
-                  className={`flex h-[42px] w-[32px] items-center justify-center rounded-md border border-dashed ${
-                    isRed
-                      ? 'border-rose-400/22 bg-rose-500/[0.04] text-rose-400/35'
-                      : 'border-sky-400/22 bg-sky-500/[0.04] text-sky-400/35'
-                  }`}
-                >
-                  <Ban className="h-3 w-3" />
-                </div>
-              );
-            })}
-          </div>
-          <span className="hidden text-[9px] font-bold uppercase tracking-wider text-slate-500 xl:inline">
-            Баны
-          </span>
-        </div>
-
-        {/* Правая часть: компактная кнопка Пандоры */}
-        <button
-          type="button"
-          disabled={!canClickPandora}
-          onClick={() => void session.dispatchDraftAction({ type: 'OPEN_PANDORA' })}
-          title={
-            player.pandoraUsed && player.pandoraCard
-              ? `Ящик Пандоры открыт: ${player.pandoraCard.name} (${player.pandoraCard.ovr} OVR)`
-              : check.message ?? `Открыть Ящик Пандоры за ${draft.settings.pandoraCost} PTS`
-          }
-          className={`group flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-left transition ${
-            player.pandoraUsed
-              ? 'border-amber-400/30 bg-amber-500/10 text-amber-200/85'
-              : canClickPandora
-                ? 'cursor-pointer border-amber-300/80 bg-gradient-to-r from-amber-500/30 to-amber-400/15 text-amber-100 shadow-[0_0_16px_rgba(251,191,36,0.3)] hover:brightness-110'
-                : 'cursor-default border-white/10 bg-white/[0.03] text-slate-400'
+      <div className="draft-ban-shelf">
+        {/* Узкая вертикальная подпись БАНЫ слева (не ворует высоту у карт) */}
+        <span
+          className={`draft-ban-shelf__label ${
+            isRed ? 'text-rose-300/75' : 'text-sky-300/75'
           }`}
         >
-          <div
-            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border ${
-              canClickPandora
-                ? 'border-amber-300/70 bg-amber-400/25 text-amber-200'
-                : 'border-amber-500/25 bg-amber-500/10 text-amber-300/70'
+          БАНЫ
+        </span>
+
+        {/* 4 крупных вертикальных слота: 3 слота банов + 1 вертикальная карточка Пандоры */}
+        <div className="draft-ban-shelf__grid">
+          {[0, 1, 2].map((idx) => {
+            const card = bannedCards[idx];
+            if (card) {
+              return (
+                <div
+                  key={card.id}
+                  className="draft-ban-slot"
+                  onMouseEnter={(e) => {
+                    setHoveredPitchPayload(null);
+                    setHoveredCard(card);
+                    setHoverAnchor({ x: e.clientX, y: e.clientY });
+                  }}
+                  onMouseLeave={() => {
+                    setHoveredCard((prev) => (prev?.id === card.id ? null : prev));
+                  }}
+                >
+                  <FutCard
+                    card={card}
+                    size="board"
+                    showGgRating={false}
+                    visualState="banned"
+                    disabledReason={`Забанил ${player.name}: ${card.name}`}
+                  />
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={`empty-ban-${side}-${idx}`}
+                title={`Слот бана ${idx + 1} (${player.name})`}
+                className={`draft-ban-slot rounded-xl border border-dashed ${
+                  isRed
+                    ? 'border-rose-400/22 bg-rose-500/[0.035] text-rose-400/30'
+                    : 'border-sky-400/22 bg-sky-500/[0.035] text-sky-400/30'
+                }`}
+              >
+                <div className="flex flex-col items-center justify-center gap-1">
+                  <Ban className="h-5 w-5 opacity-70" />
+                  <span className="text-[8px] font-extrabold uppercase tracking-widest opacity-60">
+                    БАН {idx + 1}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+
+          {/* 4-й слот: полноценная вертикальная карточка Пандоры */}
+          <button
+            type="button"
+            disabled={!canClickPandora}
+            onClick={() => void session.dispatchDraftAction({ type: 'OPEN_PANDORA' })}
+            title={
+              player.pandoraUsed && player.pandoraCard
+                ? `Ящик Пандоры открыт: ${player.pandoraCard.name} (${player.pandoraCard.ovr} OVR)`
+                : check.message ?? `Открыть Ящик Пандоры за ${draft.settings.pandoraCost} PTS`
+            }
+            className={`draft-pandora-card border ${
+              player.pandoraUsed
+                ? 'cursor-default border-amber-400/35 bg-gradient-to-b from-amber-500/18 to-slate-950/85 text-amber-200/90'
+                : canClickPandora
+                  ? 'draft-pandora-card--ready cursor-pointer border-amber-300/85 bg-gradient-to-b from-amber-500/35 via-amber-500/20 to-slate-950/90 text-amber-100 shadow-[0_0_20px_rgba(251,191,36,0.35)]'
+                  : isPandoraBlockedByReserve || isPandoraBlockedByTimer
+                    ? 'cursor-not-allowed border-white/10 bg-slate-950/75 text-slate-500 opacity-65'
+                    : 'cursor-default border-amber-500/28 bg-gradient-to-b from-amber-500/12 to-slate-950/85 text-slate-300'
             }`}
           >
-            <Dices className="h-3.5 w-3.5" />
-          </div>
-          <div className="min-w-0 leading-tight">
-            <div className="flex items-center gap-1 text-[10px] font-black uppercase tracking-wide text-amber-200">
-              <span>Пандора</span>
-              <span className="rounded bg-amber-400/20 px-1 text-[9px] draft-tabular">
-                {draft.settings.pandoraCost}
+            <span
+              className={`rounded-md px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider draft-tabular ${
+                canClickPandora
+                  ? 'bg-amber-300 text-slate-950'
+                  : player.pandoraUsed
+                    ? 'bg-amber-400/20 text-amber-200'
+                    : 'bg-white/[0.08] text-amber-200/80'
+              }`}
+            >
+              {draft.settings.pandoraCost} PTS
+            </span>
+
+            <div className="flex flex-col items-center justify-center gap-0.5">
+              {isPandoraBlockedByReserve || isPandoraBlockedByTimer ? (
+                <Lock className="h-6 w-6 text-slate-500 xl:h-7 xl:w-7" />
+              ) : (
+                <Dices
+                  className={`h-6 w-6 xl:h-8 xl:w-8 ${
+                    canClickPandora ? 'text-amber-200 drop-shadow-[0_0_10px_rgba(251,191,36,0.7)]' : 'text-amber-300/75'
+                  }`}
+                />
+              )}
+              <span className="text-[9px] font-black uppercase tracking-wider text-amber-200/95 xl:text-[10px]">
+                Пандора
               </span>
             </div>
-            <p className="truncate text-[9px] font-semibold text-slate-300">{statusLine}</p>
-          </div>
-        </button>
+
+            <span
+              className={`w-full truncate rounded px-1 py-0.5 text-[9px] font-extrabold leading-tight ${
+                canClickPandora
+                  ? 'bg-amber-400/25 text-amber-100'
+                  : player.pandoraUsed
+                    ? 'bg-emerald-500/15 text-emerald-200'
+                    : isPandoraBlockedByReserve || isPandoraBlockedByTimer
+                      ? 'bg-rose-500/15 text-rose-300/90'
+                      : 'bg-white/[0.05] text-slate-400'
+              }`}
+            >
+              {pandoraSubLabel}
+            </span>
+          </button>
+        </div>
       </div>
     );
   };
@@ -788,65 +846,139 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       chemTotal >= 28 ? 'text-emerald-300' : chemTotal >= 18 ? 'text-sky-300' : 'text-amber-300';
     const chemDelta = previewSide === side ? (hoverPreview?.chemistryDelta ?? null) : null;
 
+    const statusStrip = (
+      <div className={`draft-status-strip ${obsWebcams ? 'border-t border-white/10' : ''}`}>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              isRed
+                ? 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.85)]'
+                : 'bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.85)]'
+            }`}
+          />
+          <h3 className="truncate text-xs font-black tracking-tight text-white xl:text-sm">
+            {player.name}
+          </h3>
+          {isMySide && (
+            <span className="rounded border border-white/15 bg-white/10 px-1 text-[9px] font-bold text-slate-200">
+              Вы
+            </span>
+          )}
+          {isChooserActive && (
+            <span
+              className={`shrink-0 rounded px-1.5 py-[1px] text-[9px] font-black uppercase tracking-wide ${
+                isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
+              }`}
+            >
+              {isOpponentPickChooser ? 'За врага' : 'Ход'}
+            </span>
+          )}
+          {isOpponentPickVictim && (
+            <span className="shrink-0 rounded bg-amber-500/25 px-1.5 py-[1px] text-[9px] font-black uppercase text-amber-200">
+              Штраф
+            </span>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5 draft-tabular">
+          <div
+            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-xs font-black transition ${
+              draft.isPaused
+                ? 'border-amber-400/55 bg-amber-500/15 text-amber-100'
+                : timeExpired
+                  ? 'border-rose-500/75 bg-rose-600/30 text-rose-100'
+                  : lowTime
+                    ? 'animate-pulse border-rose-400/80 bg-rose-500/28 text-rose-100'
+                    : 'border-white/12 bg-white/[0.05] text-white'
+            }`}
+            title={timeExpired ? 'Время вышло' : 'Оставшееся время'}
+          >
+            <Clock className="h-3 w-3 shrink-0 opacity-80" />
+            <span>{formatClock(player.timeRemainingMs)}</span>
+          </div>
+
+          <div
+            className="inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-500/14 px-1.5 py-0.5 text-xs font-black text-amber-200"
+            title={`Баланс: ${player.budget} PTS · Макс. допустимая цена на пик: ${effectiveMaxCap} PTS`}
+          >
+            <Coins className="h-3 w-3 shrink-0 text-amber-300" />
+            <span>{player.budget}</span>
+            {showMaxCapHint && (
+              <span className="rounded bg-amber-950/85 px-1 text-[9px] font-extrabold text-amber-300">
+                ≤{effectiveMaxCap}
+              </span>
+            )}
+          </div>
+
+          <div className="inline-flex items-center gap-0.5 rounded-md border border-white/12 bg-white/[0.04] px-1.5 py-0.5 text-[11px] font-extrabold">
+            <span className={chemColor}>{chemTotal}</span>
+            <span className="text-[9px] text-slate-500">/33</span>
+            {chemDelta !== null && chemDelta !== 0 && (
+              <span
+                className={`ml-0.5 rounded px-1 text-[9px] font-black ${
+                  chemDelta > 0
+                    ? 'bg-emerald-500/25 text-emerald-300'
+                    : 'bg-rose-500/25 text-rose-300'
+                }`}
+              >
+                {chemDelta > 0 ? `+${chemDelta}` : chemDelta}
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+
     return (
       <aside
         className={`draft-player-col ${isRed ? 'draft-player-col--red' : 'draft-player-col--blue'} ${
           isChooserActive ? 'draft-player-col--active' : ''
         }`}
       >
-        {/* 1. Опциональная 16:9 рамка под вебку (OBS) — полностью отсутствует, когда режим выключен */}
-        {obsWebcams && (
-          <div className="draft-webcam-wrap">
-            <div
-              className={`draft-webcam-frame ${
-                isChooserActive
-                  ? isRed
-                    ? 'border-rose-400/75 shadow-[0_0_20px_rgba(244,63,94,0.3)]'
-                    : 'border-sky-400/75 shadow-[0_0_20px_rgba(56,189,248,0.3)]'
-                  : ''
-              }`}
-            >
+        {/* 1. Единый broadcast-блок: полноширинная вебка OBS (если вкл) + плотная полоса статуса (32px) */}
+        <div
+          className={`draft-webcam-block ${
+            obsWebcams && isChooserActive
+              ? isRed
+                ? 'border-rose-400/75 shadow-[0_0_20px_rgba(244,63,94,0.28)]'
+                : 'border-sky-400/75 shadow-[0_0_20px_rgba(56,189,248,0.28)]'
+              : ''
+          }`}
+        >
+          {obsWebcams && (
+            <div className="draft-webcam-frame">
               {/* Уголки-ориентиры для наложения камеры в OBS */}
               <span
-                className={`pointer-events-none absolute left-2 top-2 h-2.5 w-2.5 border-l-2 border-t-2 ${
-                  isRed ? 'border-rose-400/55' : 'border-sky-400/55'
+                className={`pointer-events-none absolute left-2.5 top-2.5 h-3 w-3 border-l-2 border-t-2 ${
+                  isRed ? 'border-rose-400/60' : 'border-sky-400/60'
                 }`}
               />
               <span
-                className={`pointer-events-none absolute right-2 top-2 h-2.5 w-2.5 border-r-2 border-t-2 ${
-                  isRed ? 'border-rose-400/55' : 'border-sky-400/55'
+                className={`pointer-events-none absolute right-2.5 top-2.5 h-3 w-3 border-r-2 border-t-2 ${
+                  isRed ? 'border-rose-400/60' : 'border-sky-400/60'
                 }`}
               />
               <span
-                className={`pointer-events-none absolute bottom-2 left-2 h-2.5 w-2.5 border-b-2 border-l-2 ${
-                  isRed ? 'border-rose-400/55' : 'border-sky-400/55'
+                className={`pointer-events-none absolute bottom-2.5 left-2.5 h-3 w-3 border-b-2 border-l-2 ${
+                  isRed ? 'border-rose-400/60' : 'border-sky-400/60'
                 }`}
               />
               <span
-                className={`pointer-events-none absolute bottom-2 right-2 h-2.5 w-2.5 border-b-2 border-r-2 ${
-                  isRed ? 'border-rose-400/55' : 'border-sky-400/55'
+                className={`pointer-events-none absolute bottom-2.5 right-2.5 h-3 w-3 border-b-2 border-r-2 ${
+                  isRed ? 'border-rose-400/60' : 'border-sky-400/60'
                 }`}
               />
 
               <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
-                <Video className="h-5 w-5 opacity-45" />
-                <span className="mt-1 text-[9px] font-bold uppercase tracking-widest opacity-55">
+                <Video className="h-6 w-6 opacity-40" />
+                <span className="mt-1 text-[10px] font-bold uppercase tracking-widest opacity-50">
                   OBS CAM · 16:9
                 </span>
               </div>
 
-              {/* Бейдж имени в углу рамки вебки */}
-              <div className="absolute bottom-1.5 left-2 inline-flex items-center gap-1.5 rounded-md border border-white/10 bg-[#080c16]/85 px-2 py-0.5 text-[10px] font-extrabold text-white backdrop-blur-md">
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    isRed ? 'bg-rose-400' : 'bg-sky-400'
-                  }`}
-                />
-                <span className="max-w-[140px] truncate">{player.name}</span>
-              </div>
               {isChooserActive && (
                 <div
-                  className={`absolute right-2 top-1.5 rounded-md px-1.5 py-0.5 text-[8px] font-black uppercase tracking-wider ${
+                  className={`absolute right-2.5 top-2 rounded-md px-2 py-0.5 text-[9px] font-black uppercase tracking-wider ${
                     isRed ? 'bg-rose-500/85 text-white' : 'bg-sky-400/90 text-slate-950'
                   }`}
                 >
@@ -854,98 +986,15 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                 </div>
               )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* 2. Полоса статуса игрока: имя, таймер, баланс PTS, макс. цена и химия */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-xl border border-white/[0.08] bg-slate-950/75 px-2.5 py-1.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                isRed
-                  ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.85)]'
-                  : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.85)]'
-              }`}
-            />
-            <h3 className="truncate text-xs font-black tracking-tight text-white xl:text-sm">
-              {player.name}
-            </h3>
-            {isMySide && (
-              <span className="rounded border border-white/15 bg-white/10 px-1 py-[1px] text-[9px] font-bold text-slate-200">
-                Вы
-              </span>
-            )}
-            {isChooserActive && (
-              <span
-                className={`rounded px-1.5 py-[1px] text-[9px] font-black uppercase tracking-wide ${
-                  isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
-                }`}
-              >
-                {isOpponentPickChooser ? 'Выбор за врага' : 'Ход'}
-              </span>
-            )}
-            {isOpponentPickVictim && (
-              <span className="rounded bg-amber-500/25 px-1.5 py-[1px] text-[9px] font-black uppercase text-amber-200">
-                Штраф
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5 draft-tabular">
-            {/* Таймер */}
-            <div
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-black transition xl:text-sm ${
-                draft.isPaused
-                  ? 'border-amber-400/55 bg-amber-500/15 text-amber-100'
-                  : timeExpired
-                    ? 'border-rose-500/75 bg-rose-600/30 text-rose-100'
-                    : lowTime
-                      ? 'animate-pulse border-rose-400/80 bg-rose-500/28 text-rose-100 shadow-[0_0_10px_rgba(244,63,94,0.45)]'
-                      : 'border-white/12 bg-white/[0.05] text-white'
-              }`}
-              title={timeExpired ? 'Время вышло' : 'Оставшееся время'}
-            >
-              <Clock className="h-3 w-3 shrink-0 opacity-80" />
-              <span>{formatClock(player.timeRemainingMs)}</span>
-            </div>
-
-            {/* Баланс PTS + подсказка макс. цены по резерву */}
-            <div
-              className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/14 px-2 py-0.5 text-xs font-black text-amber-200 xl:text-sm"
-              title={`Баланс: ${player.budget} PTS · Макс. допустимая цена на пик: ${effectiveMaxCap} PTS`}
-            >
-              <Coins className="h-3 w-3 shrink-0 text-amber-300" />
-              <span>{player.budget}</span>
-              {showMaxCapHint && (
-                <span className="rounded bg-amber-950/80 px-1 text-[9px] font-extrabold text-amber-300">
-                  макс:{effectiveMaxCap}
-                </span>
-              )}
-            </div>
-
-            {/* Химия XX/33 */}
-            <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/12 bg-white/[0.04] px-1.5 py-0.5 text-[11px] font-extrabold">
-              <span className={chemColor}>{chemTotal}</span>
-              <span className="text-[10px] text-slate-500">/33</span>
-              {chemDelta !== null && chemDelta !== 0 && (
-                <span
-                  className={`ml-0.5 rounded px-1 text-[9px] font-black ${
-                    chemDelta > 0
-                      ? 'bg-emerald-500/25 text-emerald-300'
-                      : 'bg-rose-500/25 text-rose-300'
-                  }`}
-                >
-                  {chemDelta > 0 ? `+${chemDelta}` : chemDelta}
-                </span>
-              )}
-            </div>
-          </div>
+          {statusStrip}
         </div>
 
-        {/* 3. Полка Баны + Пандора */}
+        {/* 2. Крупная полка «Баны (3 вертикальные карты) + вертикальная карточка Пандоры» */}
         {renderBansAndPandoraShelf(side)}
 
-        {/* 4. Современное мини-поле состава на всю оставшуюся высоту колонки */}
+        {/* 3. Мини-поле состава на всю оставшуюся высоту колонки */}
         <TacticalPitch
           layout="broadcast"
           side={side}
@@ -966,111 +1015,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     );
   };
 
-  /** Компактный заголовок центральной витрины (фиксированной высоты — при дебаффе/финише сетка не прыгает) */
-  const renderCenterBoardHeader = () => {
-    if (draft.status === 'FINISHED') {
-      return (
-        <div className="flex h-9 shrink-0 items-center justify-between gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-3 text-xs">
-          <span className="inline-flex items-center gap-1.5 truncate font-extrabold text-emerald-100">
-            <Trophy className="h-4 w-4 shrink-0 text-amber-300" />
-            <span className="truncate">
-              Составы собраны · {draft.players.RED.optimalSquad.totalChemistry}/33 vs{' '}
-              {draft.players.BLUE.optimalSquad.totalChemistry}/33
-            </span>
-          </span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {onOpenSummary && (
-              <button
-                type="button"
-                onClick={onOpenSummary}
-                className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-black text-slate-950 transition hover:bg-amber-300"
-              >
-                Итоги и H2H
-              </button>
-            )}
-            {session.isHost && (
-              <button
-                type="button"
-                onClick={() => void session.returnToLobby()}
-                className="rounded-lg bg-emerald-400 px-2.5 py-1 text-[11px] font-black text-slate-950 transition hover:bg-emerald-300"
-              >
-                Новая партия
-              </button>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    if (draft.status === 'IN_PROGRESS' && draft.timeoutDebuff) {
-      const isOppPick = draft.timeoutDebuff.type === 'opponent_picks';
-      let debuffText: string;
-      if (!isOppPick) {
-        const cap = draft.timeoutDebuff.effectiveMaxCost ?? 1;
-        debuffText = `⏰ Время вышло! Доступны только игроки за ${cap} ${cap === 1 ? 'балл' : 'балла'}`;
-      } else {
-        const victimSide = draft.timeoutDebuff.victimSide;
-        const victimColor = victimSide === 'RED' ? 'Красного' : 'Синего';
-        const victimName = draft.players[victimSide].name;
-        const victimMax = getMaxAllowedPickCost(draft, victimSide);
-        const isCurrentUserChooser =
-          !session.isWatchSpectator &&
-          session.canActNow &&
-          (session.appMode === 'LOCAL' ||
-            draft.controlMode === 'HOST_ONLY' ||
-            session.identity?.side === draft.timeoutDebuff.chooserSide);
-
-        debuffText = isCurrentUserChooser
-          ? `⏰ Время соперника вышло! Выбери для ${victimColor} (${victimName}) · макс. ${victimMax} PTS`
-          : `⏰ Время вышло! За ${victimColor} (${victimName}) выбирает соперник · макс. ${victimMax} PTS`;
-      }
-
-      return (
-        <div
-          role="status"
-          className={`flex h-9 shrink-0 items-center justify-center rounded-xl border px-3 text-center text-[11px] font-extrabold leading-tight ${
-            isOppPick
-              ? 'border-rose-400/55 bg-rose-500/20 text-rose-100'
-              : 'border-amber-400/55 bg-amber-500/20 text-amber-100'
-          }`}
-        >
-          <span className="truncate">{debuffText}</span>
-        </div>
-      );
-    }
-
-    return (
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-slate-950/65 px-3">
-        <div
-          className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-0.5 text-[11px] font-black uppercase tracking-wider ${turnBanner.accent}`}
-        >
-          <span className="truncate">{turnBanner.text}</span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-2 text-[11px] font-bold text-slate-300 draft-tabular">
-          {activePickBudgetCap !== null &&
-          !draft.isPaused &&
-          activePickRemainingAfter > 0 &&
-          activePickBudgetCap < 15 ? (
-            <span
-              title={`После текущего хода останется ещё ${activePickRemainingAfter} пик(а/ов) минимум по 1 PT`}
-              className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-extrabold text-amber-200"
-            >
-              Резерв · макс. {activePickBudgetCap} PTS
-            </span>
-          ) : (
-            <span className="text-slate-400">
-              Позиции:{' '}
-              <strong className="text-sky-300">
-                {formatRoundPositions(currentRound.positions)}
-              </strong>
-            </span>
-          )}
-        </div>
-      </div>
-    );
-  };
-
   const tooltipCard = hoveredCard ?? hoveredPitchPayload?.card ?? null;
 
   return (
@@ -1083,18 +1027,39 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       }}
     >
       <div className="draft-broadcast-shell">
-        {/* ==================== 1. КОМПАКТНАЯ ВЕЩАТЕЛЬНАЯ ШАПКА (1 СТРОКА) ==================== */}
-        <header className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/[0.09] bg-[#0c1222]/85 px-3 py-1.5 backdrop-blur-xl lg:flex-nowrap">
-          {/* Слева: капсула раунда + горизонтальная шкала ходов */}
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/12 bg-slate-950/80 px-2.5 py-1 text-[11px] font-black uppercase tracking-wider text-slate-100 draft-tabular">
+        {/* ==================== 1. КОМПАКТНАЯ 1-СТРОЧНАЯ ВЕЩАТЕЛЬНАЯ ШАПКА (~38px) ==================== */}
+        <header className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 rounded-xl border border-white/[0.09] bg-[#0c1222]/88 px-2.5 py-1 backdrop-blur-xl lg:h-[38px] lg:flex-nowrap">
+          {/* Слева: Раунд + статус хода/дебаффа + шкала ходов */}
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-slate-100 draft-tabular">
               <span>
-                РАУНД {currentRound.roundNumber}/{draft.rounds.length}
+                Р{currentRound.roundNumber}/{draft.rounds.length}
               </span>
-              <span className="hidden text-sky-300 sm:inline">
+              <span className="hidden text-sky-300 md:inline">
                 · {formatRoundPositions(currentRound.positions)}
               </span>
             </span>
+
+            <span
+              role="status"
+              title={topTurnStatus.title}
+              className={`inline-flex max-w-[260px] shrink-0 items-center truncate rounded-lg border px-2 py-0.5 text-[11px] font-black uppercase tracking-wide ${topTurnStatus.accent}`}
+            >
+              <span className="truncate">{topTurnStatus.text}</span>
+            </span>
+
+            {activePickBudgetCap !== null &&
+              !draft.isPaused &&
+              !draft.timeoutDebuff &&
+              activePickRemainingAfter > 0 &&
+              activePickBudgetCap < 15 && (
+                <span
+                  title={`После текущего хода останется ещё ${activePickRemainingAfter} пик(а/ов) минимум по 1 PT`}
+                  className="hidden shrink-0 rounded-lg border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-200 xl:inline-flex"
+                >
+                  Резерв ≤{activePickBudgetCap}
+                </span>
+              )}
 
             <EventTape
               orientation="horizontal"
@@ -1102,20 +1067,43 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               currentStepIndex={draft.currentStepIndex}
               isDraftFinished={draft.status === 'FINISHED'}
             />
+
+            {draft.status === 'FINISHED' && (
+              <div className="flex shrink-0 items-center gap-1">
+                {onOpenSummary && (
+                  <button
+                    type="button"
+                    onClick={onOpenSummary}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2 py-0.5 text-[11px] font-black text-slate-950 transition hover:bg-amber-300"
+                  >
+                    <Trophy className="h-3 w-3" />
+                    Итоги
+                  </button>
+                )}
+                {session.isHost && (
+                  <button
+                    type="button"
+                    onClick={() => void session.returnToLobby()}
+                    className="rounded-lg bg-emerald-400 px-2 py-0.5 text-[11px] font-black text-slate-950 transition hover:bg-emerald-300"
+                  >
+                    Новый
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Справа: Вебки/OBS + компактное управление */}
-          <div className="flex flex-wrap items-center justify-end gap-1.5 lg:flex-nowrap">
-            {/* Переключатель режима Вебок / OBS (локальный, сохраняется в localStorage) */}
+          {/* Справа: Вебки/OBS + компактные контролы */}
+          <div className="flex shrink-0 items-center justify-end gap-1">
             <button
               type="button"
               onClick={handleToggleObsWebcams}
               title={
                 obsWebcams
                   ? 'Выключить 16:9 рамки под веб-камеры OBS (расширит поля)'
-                  : 'Включить режим вебок OBS (добавит 16:9 рамки вверху колонок)'
+                  : 'Включить режим вебок OBS (крупные 16:9 рамки во всю ширину колонок)'
               }
-              className={`inline-flex items-center gap-1 rounded-xl border px-2 py-1 text-[11px] font-bold transition ${
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-bold transition ${
                 obsWebcams
                   ? 'border-sky-400/60 bg-sky-500/20 text-sky-100 shadow-[0_0_12px_rgba(56,189,248,0.2)]'
                   : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.09] hover:text-white'
@@ -1125,10 +1113,9 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               <span className="hidden sm:inline">Вебки / OBS</span>
             </button>
 
-            {/* Хост: перехват управления */}
             {session.isHost && (
               <div
-                className="inline-flex items-center rounded-xl border border-white/12 bg-slate-950/80 p-0.5"
+                className="inline-flex items-center rounded-lg border border-white/12 bg-slate-950/80 p-0.5"
                 title="Переключение управления на лету без сброса партии"
               >
                 <button
@@ -1137,7 +1124,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     soundEngine.playClick();
                     void session.setControlMode('PLAYERS');
                   }}
-                  className={`rounded-lg px-2 py-0.5 text-[10px] font-bold transition ${
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold transition ${
                     draft.controlMode === 'PLAYERS'
                       ? 'bg-sky-500/30 text-white'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1151,7 +1138,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     soundEngine.playClick();
                     void session.setControlMode('HOST_ONLY');
                   }}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[10px] font-bold transition ${
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-bold transition ${
                     draft.controlMode === 'HOST_ONLY'
                       ? 'bg-amber-500/30 text-amber-100'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1163,54 +1150,52 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               </div>
             )}
 
-            {/* Наблюдатель (?watch=) или гость в режиме просмотра */}
             {session.isWatchSpectator ? (
-              <div className="inline-flex items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-2.5 py-1 text-[10px] font-extrabold text-sky-100 draft-tabular">
-                  <Eye className="h-3.5 w-3.5 text-sky-300" />
+              <div className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-extrabold text-sky-100 draft-tabular">
+                  <Eye className="h-3 w-3 text-sky-300" />
                   <span>{draft.isPaused ? 'ПАУЗА' : 'LIVE'}</span>
                   <span className="rounded bg-slate-950/75 px-1 text-sky-200">
                     👁 {session.spectatorCount}
                   </span>
                 </span>
                 <div
-                  className="inline-flex items-center rounded-xl border border-white/10 bg-slate-950/80 p-0.5 text-[10px] font-bold"
+                  className="inline-flex items-center rounded-lg border border-white/10 bg-slate-950/80 p-0.5 text-[10px] font-bold"
                   title="Состав для превью химии при наведении"
                 >
                   <button
                     type="button"
                     onClick={() => setSpectatorPreviewMode('RED')}
-                    className={`rounded-lg px-2 py-0.5 transition ${
+                    className={`rounded-md px-1.5 py-0.5 transition ${
                       previewSide === 'RED'
                         ? 'bg-rose-500/30 text-rose-100'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Красный
+                    Кр.
                   </button>
                   <button
                     type="button"
                     onClick={() => setSpectatorPreviewMode('BLUE')}
-                    className={`rounded-lg px-2 py-0.5 transition ${
+                    className={`rounded-md px-1.5 py-0.5 transition ${
                       previewSide === 'BLUE'
                         ? 'bg-sky-500/30 text-sky-100'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    Синий
+                    Син.
                   </button>
                 </div>
               </div>
             ) : (
               session.isSpectatorNow && (
-                <span className="inline-flex items-center gap-1 rounded-xl border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-[10px] font-bold text-amber-200">
-                  <Eye className="h-3.5 w-3.5" />
-                  Управление у ведущего
+                <span className="inline-flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                  <Eye className="h-3 w-3" />
+                  Ведущий
                 </span>
               )
             )}
 
-            {/* Хост: Пауза, Undo, Redo */}
             {session.isHost && (
               <>
                 <button
@@ -1220,7 +1205,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     void session.dispatchDraftAction({ type: 'TOGGLE_PAUSE' });
                   }}
                   title={draft.isPaused ? 'Продолжить (Space)' : 'Пауза (Space)'}
-                  className={`inline-flex items-center gap-1 rounded-xl border px-2 py-1 text-[11px] font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition ${
                     draft.isPaused
                       ? 'border-amber-400/60 bg-amber-500/25 text-amber-100'
                       : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/[0.09]'
@@ -1230,7 +1215,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                   <span className="hidden xl:inline">{draft.isPaused ? 'Старт' : 'Пауза'}</span>
                 </button>
 
-                <div className="inline-flex items-center rounded-xl border border-white/10 bg-white/[0.03] p-0.5">
+                <div className="inline-flex items-center rounded-lg border border-white/10 bg-white/[0.03] p-0.5">
                   <button
                     type="button"
                     disabled={!(draft.canUndo ?? draft.history.length > 0)}
@@ -1243,7 +1228,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                         ? `Откатить: ${draft.lastActionLabel} (Ctrl+Z)`
                         : 'Нет ходов для отката'
                     }
-                    className="rounded-lg p-1 text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
+                    className="rounded-md p-1 text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
                   >
                     <Undo2 className="h-3.5 w-3.5" />
                   </button>
@@ -1255,7 +1240,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                       void session.dispatchDraftAction({ type: 'REDO' });
                     }}
                     title="Повторить ход (Ctrl+Y)"
-                    className="rounded-lg p-1 text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
+                    className="rounded-md p-1 text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-30"
                   >
                     <Redo2 className="h-3.5 w-3.5" />
                   </button>
@@ -1263,12 +1248,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               </>
             )}
 
-            {/* Звук */}
             <button
               type="button"
               onClick={handleToggleMute}
               title="Звук (M)"
-              className={`inline-flex items-center justify-center rounded-xl border p-1.5 transition ${
+              className={`inline-flex items-center justify-center rounded-lg border p-1 transition ${
                 isMuted
                   ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
                   : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/[0.09]'
@@ -1277,13 +1261,12 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
             </button>
 
-            {/* Хост: Ссылка зрителям */}
             {session.isHost && session.appMode === 'ONLINE' && watchShareUrl && (
               <button
                 type="button"
                 onClick={() => void handleCopyWatchLink()}
                 title="Скопировать ссылку для наблюдателей (только просмотр)"
-                className="inline-flex items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/12 px-2 py-1 text-[11px] font-bold text-sky-100 transition hover:bg-sky-500/22 draft-tabular"
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 py-0.5 text-[11px] font-bold text-sky-100 transition hover:bg-sky-500/22 draft-tabular"
               >
                 {copiedWatchLink ? (
                   <Check className="h-3.5 w-3.5 text-emerald-300" />
@@ -1297,19 +1280,17 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               </button>
             )}
 
-            {/* Хост: Настройки */}
             {session.isHost && (
               <button
                 type="button"
                 onClick={onOpenSettings}
                 title="Настройки и конструктор"
-                className="inline-flex items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] p-1.5 text-slate-200 transition hover:bg-white/[0.09]"
+                className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] p-1 text-slate-200 transition hover:bg-white/[0.09]"
               >
                 <Settings className="h-3.5 w-3.5" />
               </button>
             )}
 
-            {/* Индикатор сети соперника */}
             {session.appMode === 'ONLINE' && !session.isWatchSpectator && (
               <span
                 title={
@@ -1317,7 +1298,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     ? `Соперник в сети (${session.opponentParticipant?.name ?? ''})`
                     : 'Соперник отключён или ещё не зашёл'
                 }
-                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/75 px-2 py-1 text-[10px] font-semibold text-slate-300"
+                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-slate-950/75 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300"
               >
                 <span
                   className={`h-2 w-2 rounded-full ${
@@ -1326,11 +1307,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                       : 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.9)]'
                   }`}
                 />
-                <span className="hidden 2xl:inline">
-                  {opponentConnected
-                    ? session.opponentParticipant?.name ?? 'В сети'
-                    : 'Офлайн'}
-                </span>
               </span>
             )}
           </div>
@@ -1344,10 +1320,8 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           {/* ЛЕВЫЙ ИГРОК (КРАСНЫЙ) */}
           {renderPlayerColumn('RED')}
 
-          {/* ЦЕНТРАЛЬНАЯ ВИТРИНА ПИКА */}
-          <section className="draft-board-panel gap-1.5 rounded-2xl border border-white/[0.09] bg-[#0c1222]/75 p-2 backdrop-blur-xl">
-            {renderCenterBoardHeader()}
-
+          {/* ЦЕНТРАЛЬНАЯ ВИТРИНА ПИКА (6 крупных строк карт на всю высоту без лишней подшапки) */}
+          <section className="draft-board-panel rounded-2xl border border-white/[0.08] bg-[#0c1222]/70 backdrop-blur-xl">
             <div className="draft-board-rows">
               {boardTiers.map((tier) => {
                 const tierCards = currentRound.cards.filter((c) => c.tierCost === tier);
@@ -1365,11 +1339,9 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                 return (
                   <div
                     key={tier}
-                    className={`draft-board-row rounded-xl border border-white/[0.05] bg-slate-950/45 px-1.5 py-0.5 ${
-                      tierBlocked ? 'opacity-45' : ''
-                    }`}
+                    className={`draft-board-row ${tierBlocked ? 'opacity-45' : ''}`}
                   >
-                    {/* Вертикальный бейдж цены тира слева */}
+                    {/* Узкий вертикальный бейдж цены тира слева */}
                     <div
                       title={
                         tierBlocked
@@ -1378,17 +1350,17 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                             : `Резерв на пики · Макс. цена сейчас: ${activePickBudgetCap} PTS`
                           : `Тир ${tier} ${tier === 1 ? 'PT' : 'PTS'}`
                       }
-                      className={`flex h-[84%] flex-col items-center justify-center rounded-xl border px-1 text-center transition draft-tabular ${
+                      className={`flex h-[88%] flex-col items-center justify-center rounded-lg border px-0.5 text-center transition draft-tabular ${
                         TIER_STYLES[tier]
                       } ${tierBlocked ? 'grayscale' : ''}`}
                     >
                       <span className="text-sm font-black leading-none xl:text-base">{tier}</span>
-                      <span className="mt-0.5 text-[8px] font-extrabold uppercase tracking-wider opacity-80">
+                      <span className="mt-0.5 text-[7px] font-extrabold uppercase tracking-wider opacity-80 xl:text-[8px]">
                         {tier === 1 ? 'PT' : 'PTS'}
                       </span>
                     </div>
 
-                    {/* 5 карт ряда (вратари первыми слева) */}
+                    {/* 5 крупных карт ряда (вратари первыми слева, подпись цены/GG — в hover-тултипе) */}
                     <div className="draft-board-cards">
                       {tierCards.map((card) => {
                         const evalRes = evaluateBoardCard(card);
@@ -1397,7 +1369,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                             key={card.id}
                             card={card}
                             size="board"
-                            showGgRating={draft.settings.showGgRating}
+                            showGgRating={false}
                             visualState={evalRes.visualState}
                             pickedBySide={currentRound.pickedCardIds[card.id]}
                             disabledReason={evalRes.reason ?? undefined}
@@ -1426,7 +1398,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         </main>
       </div>
 
-      {/* Плавающий тост ошибок / мягких подсказок (не сдвигает высоту сетки) */}
+      {/* Плавающий тост ошибок / мягких подсказок */}
       {(session.errorMessage || softHint) && (
         <div className="fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-400/45 bg-slate-950/95 px-4 py-2 text-xs font-semibold text-amber-100 shadow-2xl backdrop-blur-xl">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
@@ -1445,7 +1417,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         </div>
       )}
 
-      {/* Плавающий статус выбора слота соперником (не сдвигает высоту сетки) */}
+      {/* Плавающий статус выбора слота соперником */}
       {!draft.isPaused && draft.pendingSlotSelection && !session.canActNow && (
         <div className="pointer-events-none fixed bottom-4 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-sky-400/40 bg-slate-950/95 px-4 py-2 text-center text-xs font-semibold text-sky-100 shadow-2xl backdrop-blur-xl">
           {draft.players[draft.pendingSlotSelection.side].name} выбирает позицию на поле для{' '}
@@ -1453,7 +1425,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         </div>
       )}
 
-      {/* Всплывающее крупное превью карточки со всеми 6 статами */}
+      {/* Всплывающее крупное превью карточки со всеми 6 статами, GG и ценой */}
       {tooltipCard && !pandoraModalEvent && (draft.isPaused || !draft.pendingSlotSelection) && (
         <CardHoverTooltip
           card={tooltipCard}

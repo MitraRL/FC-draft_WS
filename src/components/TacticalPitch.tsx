@@ -91,9 +91,9 @@ function EmptyPositionShield({
         />
       </svg>
       <div className={`relative z-10 flex flex-col items-center justify-center leading-none ${textColor}`}>
-        <span className="text-[10px] font-black tracking-wide sm:text-[11px]">{label}</span>
+        <span className="text-[11px] font-black tracking-wide sm:text-xs xl:text-sm">{label}</span>
         {isRoundSlot && (
-          <span className="mt-0.5 text-[7px] font-bold uppercase tracking-wider opacity-80">
+          <span className="mt-0.5 text-[7px] font-extrabold uppercase tracking-wider opacity-85 sm:text-[8px]">
             Раунд
           </span>
         )}
@@ -262,7 +262,7 @@ export function TacticalPitch({
           </div>
         )}
 
-        {/* 11 позиционных слотов */}
+        {/* 11 позиционных слотов (плотное вертикальное распределение линий без пустой зелени) */}
         {pitchAssignments.map(({ slot, card }) => {
           const isRoundSlot = currentRoundSlotIds.includes(slot.slotId);
           const matchesHoveredPos = Boolean(
@@ -277,12 +277,15 @@ export function TacticalPitch({
           const inPosVal =
             chemEntry?.inPosition ?? (card ? card.positions.includes(slot.position) : true);
 
+          // Уплотняем вертикальные разрывы (15..89% -> 13..87%), сохраняя чистый зазор между CB и GK
+          const broadcastY = 13 + ((slot.y - 15) / (89 - 15)) * 74;
+
           return (
             <div
               key={slot.slotId}
               style={{
                 left: `${slot.x}%`,
-                top: `${slot.y}%`,
+                top: `${broadcastY}%`,
               }}
               className={`absolute -translate-x-1/2 -translate-y-1/2 ${
                 card ? 'fc-pitch-slot-filled z-10' : 'z-[5]'
