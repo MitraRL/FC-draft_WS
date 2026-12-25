@@ -1074,6 +1074,39 @@ export function LobbyScreen({
                   </p>
                 </button>
               </div>
+
+              <div className="mt-4 border-t border-white/10 pt-3">
+                <p className="text-xs font-bold text-amber-200">Дебафф при истечении таймера (00:00)</p>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  {(
+                    [
+                      { id: 'only_cost_1' as const, label: 'Только игроки за 1 балл' },
+                      { id: 'opponent_picks' as const, label: 'Игрока пикает соперник' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (lobby.settings.timeoutDebuffMode ?? 'only_cost_1') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={!session.isHost}
+                        onClick={() =>
+                          void session.updateLobbyConfig({
+                            settings: { timeoutDebuffMode: opt.id },
+                          })
+                        }
+                        className={`rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
+                          active
+                            ? 'border-amber-400/65 bg-amber-500/20 text-amber-100'
+                            : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:cursor-default disabled:opacity-75'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
           </section>
 

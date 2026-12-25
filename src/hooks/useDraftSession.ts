@@ -15,6 +15,7 @@ import {
   DEFAULT_DRAFT_SETTINGS,
   applyDraftAction,
   createInitialDraftState,
+  getEffectiveTurnChooserSide,
   getOppositeSide,
 } from '@shared/engine/draftEngine';
 import { FORMATIONS } from '@shared/formations';
@@ -994,6 +995,7 @@ export function useDraftSession(
         }
         const prevSide = current.currentTurn?.side;
         const prevRem = prevSide ? current.players[prevSide].timeRemainingMs : 0;
+        const prevDebuff = current.timeoutDebuff ?? null;
         const res = applyDraftAction(
           current,
           { type: 'TICK_TIMER', deltaMs: 0 },
@@ -1004,8 +1006,9 @@ export function useDraftSession(
           runtime.draftState = res.state;
           setDraft(res.state);
           const nextRem = prevSide ? res.state.players[prevSide].timeRemainingMs : 0;
-          // При наступлении 00:00 сразу шлём снапшот, иначе тикает локально + 10с heartbeat
-          if (prevRem > 0 && nextRem === 0) {
+          const debuffTriggered = !prevDebuff && Boolean(res.state.timeoutDebuff);
+          // При наступлении 00:00 или срабатывании дебаффа сразу шлём снапшот, иначе тикает локально + 10с heartbeat
+          if (debuffTriggered || (prevRem > 0 && nextRem === 0)) {
             commitCloudHostUpdate(true, true);
           }
         }
@@ -1926,7 +1929,7 @@ export function useDraftSession(
     if (draft.controlMode === 'HOST_ONLY') {
       return isHost;
     }
-    return identity?.side === draft.currentTurn.side;
+    return identity?.side === getEffectiveTurnChooserSide(draft);
   }, [appMode, draft, identity?.side, isHost, isWatchSpectator]);
 
   return {

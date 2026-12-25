@@ -74,6 +74,7 @@ import {
   type RoundStarterRule,
   type TierCost,
   type TierPriceThresholds,
+  type TimeoutDebuffMode,
 } from '@shared/types';
 import { soundEngine } from '../engine/soundEngine';
 import {
@@ -1599,7 +1600,7 @@ export function SettingsStudio({
               <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
                 <NumericSliderField
                   label="Шахматный таймер на игрока"
-                  hint="По умолчанию 10 минут. На 00:00 открыты только карты 1 PT."
+                  hint="По умолчанию 10 минут. При 00:00 срабатывает выбранный ниже дебафф."
                   value={timerMinutes}
                   min={1}
                   max={30}
@@ -1608,6 +1609,46 @@ export function SettingsStudio({
                   disabled={readOnly}
                   onChange={(mins) => updateSettings({ initialTimerSeconds: mins * 60 })}
                 />
+
+                <div className="space-y-1.5 rounded-xl border border-amber-400/25 bg-amber-500/[0.06] p-3">
+                  <label className="block text-xs font-bold text-amber-200">
+                    Дебафф при истечении таймера (00:00)
+                  </label>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {(
+                      [
+                        {
+                          id: 'only_cost_1' as TimeoutDebuffMode,
+                          title: 'Только игроки за 1 балл',
+                          desc: 'На 00:00 открыты только карты за 1 PT (с защитой от софтлока).',
+                        },
+                        {
+                          id: 'opponent_picks' as TimeoutDebuffMode,
+                          title: 'Игрока пикает соперник',
+                          desc: 'Право клика переходит сопернику (с соблюдением бюджета и резерва жертвы).',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (settings.timeoutDebuffMode ?? 'only_cost_1') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={readOnly}
+                          onClick={() => updateSettings({ timeoutDebuffMode: opt.id })}
+                          className={`rounded-xl border p-2.5 text-left transition ${
+                            active
+                              ? 'border-amber-400/70 bg-amber-500/20 text-white'
+                              : 'border-white/10 bg-slate-950/60 text-slate-300 hover:bg-white/10 disabled:opacity-60'
+                          }`}
+                        >
+                          <p className="text-xs font-bold">{opt.title}</p>
+                          <p className="mt-0.5 text-[10px] leading-snug text-slate-400">{opt.desc}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
                 <NumericSliderField
                   label="Цена Ящика Пандоры"

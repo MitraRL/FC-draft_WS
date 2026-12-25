@@ -20,8 +20,11 @@ import { previewCardImpact } from '@shared/engine/chemistryEngine';
 import {
   canOpenPandora,
   getCardPickability,
+  getEffectiveTurnChooserSide,
+  getMaxAllowedPickCost,
   getPlayerAllCards,
   getRemainingEmptySlotsCount,
+  getRemainingPicksAfterCurrent,
 } from '@shared/engine/draftEngine';
 import type {
   ChemLinkType,
@@ -361,6 +364,8 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const emptyLinksMap = useMemo(() => new Map<string, ChemLinkType[]>(), []);
 
+  const effectiveChooserSide = useMemo(() => getEffectiveTurnChooserSide(draft), [draft]);
+
   const isWaitingOpponentTurn = Boolean(
     session.appMode === 'ONLINE' &&
       !session.isWatchSpectator &&
@@ -368,8 +373,30 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       draft.status === 'IN_PROGRESS' &&
       !draft.isPaused &&
       turn &&
-      session.identity?.side !== turn.side,
+      session.identity?.side !== effectiveChooserSide,
   );
+
+  const activePickBudgetCap = useMemo(() => {
+    if (draft.status !== 'IN_PROGRESS' || !turn || turn.type !== 'PICK') return null;
+    return getMaxAllowedPickCost(draft, turn.side);
+  }, [draft, turn]);
+
+  const activePickRemainingAfter = useMemo(() => {
+    if (draft.status !== 'IN_PROGRESS' || !turn || turn.type !== 'PICK') return 0;
+    return getRemainingPicksAfterCurrent(draft, turn.side);
+  }, [draft, turn]);
+
+  const activeOnlyCostOneCap = useMemo(() => {
+    if (draft.status !== 'IN_PROGRESS' || !turn || turn.type !== 'PICK') return null;
+    if (draft.timeoutDebuff?.type === 'only_cost_1' && draft.timeoutDebuff.victimSide === turn.side) {
+      return draft.timeoutDebuff.effectiveMaxCost ?? 1;
+    }
+    const mode = draft.settings.timeoutDebuffMode ?? 'only_cost_1';
+    if (!draft.timeoutDebuff && draft.players[turn.side].timeRemainingMs <= 0 && mode === 'only_cost_1') {
+      return 1;
+    }
+    return null;
+  }, [draft, turn]);
 
   const evaluateBoardCard = useCallback(
     (card: DraftCard): { visualState: FutCardVisualState; reason: string | null } => {
@@ -388,6 +415,23 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       }
       if (draft.isPaused) {
         return { visualState: 'waiting', reason: 'Партия на паузе' };
+      }
+      if (turn.type === 'PICK' && activeOnlyCostOneCap !== null && card.tierCost > activeOnlyCostOneCap) {
+        return {
+          visualState: 'locked',
+          reason: `⏰ Время вышло! Доступны только игроки за ${activeOnlyCostOneCap} балл${activeOnlyCostOneCap === 1 ? '' : 'а'}`,
+        };
+      }
+      if (turn.type === 'PICK' && activePickBudgetCap !== null && card.tierCost > activePickBudgetCap) {
+        const isOppPick = draft.timeoutDebuff?.type === 'opponent_picks';
+        return {
+          visualState: 'locked',
+          reason: isOppPick
+            ? `Лимит бюджета и резерва жертвы · Макс. цена: ${activePickBudgetCap} PTS`
+            : activePickRemainingAfter > 0
+              ? `Резерв на пики · Макс. цена сейчас: ${activePickBudgetCap} PTS`
+              : `Недостаточно бюджета (макс. цена сейчас: ${activePickBudgetCap} PTS)`,
+        };
       }
       if (!session.canActNow) {
         return {
@@ -412,11 +456,15 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       };
     },
     [
+      activeOnlyCostOneCap,
+      activePickBudgetCap,
+      activePickRemainingAfter,
       currentRound.bannedCardIds,
       currentRound.pickedCardIds,
       draft,
       session.canActNow,
       session.isSpectatorNow,
+      session.isWatchSpectator,
       turn,
     ],
   );
@@ -459,18 +507,25 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       };
     }
 
-    const isRedTurn = turn.side === 'RED';
+    const isOppPick =
+      turn.type === 'PICK' &&
+      draft.timeoutDebuff?.type === 'opponent_picks' &&
+      draft.timeoutDebuff.victimSide === turn.side;
+    const isRedTurn = (isOppPick ? draft.timeoutDebuff!.chooserSide : turn.side) === 'RED';
     const isMyOwnTurn =
       session.appMode === 'ONLINE' &&
+      !session.isWatchSpectator &&
       draft.controlMode === 'PLAYERS' &&
-      session.identity?.side === turn.side;
+      session.identity?.side === effectiveChooserSide;
 
     const actionText =
       turn.type === 'BAN'
         ? 'БАН'
-        : turn.requiredPosition === 'GK'
-          ? 'ПИК ВРАТАРЯ (GK)'
-          : 'ПИК';
+        : isOppPick
+          ? `ПИК ЗА ${turn.side === 'RED' ? 'КРАСНОГО' : 'СИНЕГО'}`
+          : turn.requiredPosition === 'GK'
+            ? 'ПИК ВРАТАРЯ (GK)'
+            : 'ПИК';
 
     const prefix = isMyOwnTurn
       ? 'ТВОЙ ХОД'
@@ -567,9 +622,28 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const renderTierWing = (tier: TierCost, align: 'left' | 'right') => {
     const tierCards = currentRound.cards.filter((c) => c.tierCost === tier);
+    const tierEffectiveCap =
+      activeOnlyCostOneCap !== null && activePickBudgetCap !== null
+        ? Math.min(activeOnlyCostOneCap, activePickBudgetCap)
+        : (activeOnlyCostOneCap ?? activePickBudgetCap);
+    const tierBlockedByReserve =
+      draft.status === 'IN_PROGRESS' &&
+      !draft.isPaused &&
+      turn?.type === 'PICK' &&
+      tierEffectiveCap !== null &&
+      tier > tierEffectiveCap;
     const tierPill = (
       <div
-        className={`flex w-11 shrink-0 flex-col items-center justify-center rounded-xl border px-1 text-center ${TIER_STYLES[tier]}`}
+        title={
+          tierBlockedByReserve
+            ? activeOnlyCostOneCap !== null && tier > activeOnlyCostOneCap
+              ? `⏰ Время вышло! Доступны только игроки за ${activeOnlyCostOneCap} балл`
+              : `Резерв на пики · Макс. цена сейчас: ${activePickBudgetCap} PTS`
+            : undefined
+        }
+        className={`flex w-11 shrink-0 flex-col items-center justify-center rounded-xl border px-1 text-center transition ${
+          TIER_STYLES[tier]
+        } ${tierBlockedByReserve ? 'opacity-40 grayscale' : ''}`}
       >
         <span className="text-sm font-black leading-none">{tier}</span>
         <span className="mt-0.5 text-[8px] font-extrabold uppercase opacity-80">
@@ -676,6 +750,17 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                     {formatRoundPositions(currentRound.positions)}
                   </span>
                 </span>
+                {activePickBudgetCap !== null &&
+                  !draft.isPaused &&
+                  activePickRemainingAfter > 0 &&
+                  activePickBudgetCap < 15 && (
+                    <span
+                      title={`После текущего хода останется ещё ${activePickRemainingAfter} пик(а/ов) минимум по 1 PT`}
+                      className="rounded-xl border border-amber-400/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-bold text-amber-200"
+                    >
+                      Резерв на пики · макс. {activePickBudgetCap} PTS
+                    </span>
+                  )}
               </div>
 
               <div className="flex flex-wrap items-center justify-center gap-1.5 lg:whitespace-nowrap">
@@ -903,6 +988,45 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             </div>
           </div>
         </header>
+
+        {draft.status === 'IN_PROGRESS' && draft.timeoutDebuff && (
+          <div
+            role="status"
+            className={`flex flex-wrap items-center justify-center gap-2 rounded-xl border px-4 py-2 text-center text-xs font-bold backdrop-blur-xl ${
+              draft.timeoutDebuff.type === 'opponent_picks'
+                ? 'border-rose-400/50 bg-rose-500/20 text-rose-100'
+                : 'border-amber-400/50 bg-amber-500/20 text-amber-100'
+            }`}
+          >
+            {draft.timeoutDebuff.type === 'only_cost_1' ? (
+              <span>
+                ⏰ Время вышло! Доступны только игроки за {draft.timeoutDebuff.effectiveMaxCost ?? 1}{' '}
+                {(draft.timeoutDebuff.effectiveMaxCost ?? 1) === 1 ? 'балл' : 'балла'}
+              </span>
+            ) : (() => {
+              const victimSide = draft.timeoutDebuff.victimSide;
+              const victimColor = victimSide === 'RED' ? 'Красного' : 'Синего';
+              const victimName = draft.players[victimSide].name;
+              const victimMax = getMaxAllowedPickCost(draft, victimSide);
+              const isCurrentUserChooser =
+                !session.isWatchSpectator &&
+                session.canActNow &&
+                (session.appMode === 'LOCAL' ||
+                  draft.controlMode === 'HOST_ONLY' ||
+                  session.identity?.side === draft.timeoutDebuff.chooserSide);
+
+              return isCurrentUserChooser ? (
+                <span>
+                  ⏰ Время соперника вышло! Выбери игрока для {victimColor} ({victimName}) · макс. цена: {victimMax} PTS
+                </span>
+              ) : (
+                <span>
+                  ⏰ Время вышло! Игрока для {victimColor} ({victimName}) выбирает соперник · макс. цена: {victimMax} PTS
+                </span>
+              );
+            })()}
+          </div>
+        )}
 
         {(session.errorMessage || softHint) && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-500/15 px-4 py-2 text-xs font-semibold text-amber-100 backdrop-blur-xl">

@@ -675,6 +675,18 @@ export interface PendingSlotSelection {
   isOutOfPosition: boolean;
 }
 
+/** Режим дебаффа при истечении таймера хода (00:00) */
+export type TimeoutDebuffMode = 'only_cost_1' | 'opponent_picks';
+
+/** Активный дебафф текущего хода после истечения таймера */
+export interface ActiveTimeoutDebuff {
+  type: TimeoutDebuffMode;
+  victimSide: PlayerSide;
+  chooserSide: PlayerSide;
+  /** Для only_cost_1: потолок цены (обычно 1; при физическом отсутствии 1 PT карт — минимально доступная цена) */
+  effectiveMaxCost?: number;
+}
+
 /** Настройки партии драфта */
 export interface FutggR2Status {
   lastR2SyncAt: string;
@@ -719,6 +731,8 @@ export interface DraftSettings {
   lockPandoraOnTimeout?: boolean;
   /** Стартовое время шахматного таймера в секундах (по умолчанию 600 = 10:00) */
   initialTimerSeconds: number;
+  /** Режим дебаффа при истечении таймера хода (00:00) */
+  timeoutDebuffMode?: TimeoutDebuffMode;
   /** Автоматический подбор оптимального тренера при расчёте химии */
   useOptimalManager: boolean;
   /** Кто делает первый ход в 1-м раунде */
@@ -788,6 +802,8 @@ export interface DraftStateSnapshot {
   usedPandoraCardIds: string[];
   rngState: number;
   actionLog: DraftLogEntry[];
+  /** Активный дебафф при истечении таймера на текущем ходе (сохраняется в Undo/Redo) */
+  timeoutDebuff?: ActiveTimeoutDebuff | null;
 }
 
 /** Авторитарное состояние всей партии драфта */

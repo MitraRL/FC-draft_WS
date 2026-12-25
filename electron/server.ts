@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { Server as SocketIOServer, type Socket } from 'socket.io';
+import { sortRoundCardsByTierGoalkeepersFirst } from '../shared/cardOrder';
 import {
   DEFAULT_DRAFT_SETTINGS,
   applyDraftAction,
@@ -155,7 +156,10 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
     ...draft,
     rounds: draft.rounds.map((round, idx) => ({
       ...round,
-      cards: idx === activeRoundIndex ? round.cards.map(compactCardForNetwork) : [],
+      cards:
+        idx === activeRoundIndex
+          ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(compactCardForNetwork))
+          : [],
     })),
     players: {
       RED: { ...compactPlayerForNetwork(draft.players.RED), timeRemainingMs: pausedRemainingMs.RED },
@@ -799,6 +803,7 @@ export class DraftRoomServer {
       }
       const prevSide = this.draftState.currentTurn?.side;
       const prevRemaining = prevSide ? this.draftState.players[prevSide].timeRemainingMs : 0;
+      const prevDebuff = this.draftState.timeoutDebuff ?? null;
       const result = applyDraftAction(
         this.draftState,
         { type: 'TICK_TIMER', deltaMs: 0 },
@@ -810,6 +815,12 @@ export class DraftRoomServer {
         const { id, players, currentTurn } = result.state;
         const nowRemaining = currentTurn ? players[currentTurn.side].timeRemainingMs : 0;
         const justExpired = prevRemaining > 0 && nowRemaining === 0;
+        const debuffTriggered = !prevDebuff && Boolean(result.state.timeoutDebuff);
+        // При срабатывании дебаффа немедленно рассылаем полный компактный снапшот
+        if (debuffTriggered) {
+          this.broadcastSnapshot();
+          return;
+        }
         // Шлём синхронизацию часов только раз в 10 сек (heartbeat) или в момент 00:00 — без 1-секундного спама
         if (currentTurn && (tickCount % 10 === 0 || justExpired)) {
           this.io?.volatile.emit('draft:clock', {

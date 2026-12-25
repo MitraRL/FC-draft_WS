@@ -1,8 +1,10 @@
 import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
+import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
 import { resolveFormation } from '../formations';
 import type {
   ActionActor,
+  ActiveTimeoutDebuff,
   DraftAction,
   DraftActionResult,
   DraftCard,
@@ -19,6 +21,7 @@ import type {
   PlayerDraftState,
   PlayerSide,
   RoundDefinition,
+  TimeoutDebuffMode,
   TurnStep,
 } from '../types';
 import { findOptimalSquadChemistry } from './chemistryEngine';
@@ -44,6 +47,7 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
   pandoraGoodChance: 0.45,
   lockPandoraOnTimeout: true,
   initialTimerSeconds: 600,
+  timeoutDebuffMode: 'only_cost_1',
   useOptimalManager: true,
   firstTurnSide: 'RED',
   roundStarterRule: 'ALTERNATE',
@@ -55,6 +59,9 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
 
 /** Бонус очков за победу в предыдущей стадии */
 export const STAGE_WIN_BONUS_PTS = 7;
+
+/** Минимальная стоимость одного платного пика в очках бюджета (1 PT) */
+export const MIN_PICK_COST = 1;
 
 /** Противоположная сторона игрока */
 export function getOppositeSide(side: PlayerSide): PlayerSide {
@@ -361,7 +368,7 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
       },
       positions: [...roundPack.positions],
       requireGkFirstPick: roundPack.requireGkFirstPick,
-      cards: [...roundPack.cards],
+      cards: sortRoundCardsByTierGoalkeepersFirst(roundPack.cards),
       bannedCardIds: [],
       pickedCardIds: {},
       turnTape,
@@ -397,6 +404,7 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     usedPandoraCardIds: [],
     rngState,
     actionLog: [],
+    timeoutDebuff: null,
     history: [],
     future: [],
   };
@@ -434,9 +442,24 @@ function cloneRoundState(round: DraftRoundState): DraftRoundState {
 
 function createSnapshot(state: DraftState, actionLabel?: string): DraftStateSnapshot {
   const { status, rounds, currentRoundIndex, currentStepIndex, currentTurn, players,
-    usedPandoraCardIds, rngState, actionLog } = state;
+    usedPandoraCardIds, rngState, actionLog, timeoutDebuff } = state;
   return structuredClone({ status, rounds, currentRoundIndex, currentStepIndex, currentTurn,
-    players, usedPandoraCardIds, rngState, actionLog, actionLabel });
+    players, usedPandoraCardIds, rngState, actionLog, timeoutDebuff: timeoutDebuff ?? null, actionLabel });
+}
+
+/** Возвращает сторону, имеющую право клика на текущем ходе (с учётом дебаффа opponent_picks) */
+export function getEffectiveTurnChooserSide(
+  state: Pick<DraftState, 'currentTurn' | 'timeoutDebuff'>,
+): PlayerSide | null {
+  if (!state.currentTurn) return null;
+  if (
+    state.currentTurn.type === 'PICK' &&
+    state.timeoutDebuff?.type === 'opponent_picks' &&
+    state.timeoutDebuff.victimSide === state.currentTurn.side
+  ) {
+    return state.timeoutDebuff.chooserSide;
+  }
+  return state.currentTurn.side;
 }
 
 function fail(state: DraftState, error: DraftErrorCode, message: string): DraftActionResult {
@@ -475,11 +498,22 @@ export function canActorPerformTurnAction(
     return { allowed: true };
   }
 
-  if (actor.actorSide !== state.currentTurn.side) {
+  const expectedChooserSide = getEffectiveTurnChooserSide(state);
+  if (actor.actorSide !== expectedChooserSide) {
+    if (
+      state.timeoutDebuff?.type === 'opponent_picks' &&
+      actor.actorSide === state.timeoutDebuff.victimSide
+    ) {
+      return {
+        allowed: false,
+        reason: 'WRONG_TURN_SIDE',
+        message: 'Ваше время вышло: на этот ход игрока для вас выбирает соперник.',
+      };
+    }
     return {
       allowed: false,
       reason: 'WRONG_TURN_SIDE',
-      message: `Сейчас ход стороны ${state.currentTurn.side === 'RED' ? 'Красного' : 'Синего'}.`,
+      message: `Сейчас ход стороны ${expectedChooserSide === 'RED' ? 'Красного' : 'Синего'}.`,
     };
   }
 
@@ -509,6 +543,36 @@ function getEmptySlotsForCurrentRound(state: DraftState, side: PlayerSide): Form
     }
   }
   return empty;
+}
+
+/** Сколько платных пиков останется у игрока ПОСЛЕ текущего хода (0 на финальном пике) */
+export function getRemainingPicksAfterCurrent(
+  state: Pick<DraftState, 'players'>,
+  side: PlayerSide,
+): number {
+  const player = state.players[side];
+  const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
+  return Math.max(0, remainingEmpty - 1);
+}
+
+/**
+ * Максимально допустимая стоимость карты на текущий ход с учётом обязательного резерва:
+ * до финального пика баланс после покупки обязан оставаться >= remainingPicksAfterCurrent * 1 (>= 1),
+ * и только на последнем пике (remainingPicksAfterCurrent === 0) разрешено потратить остаток в 0.
+ */
+export function getMaxAllowedPickCost(
+  state: Pick<DraftState, 'players'>,
+  side: PlayerSide,
+  minFuturePickCost = MIN_PICK_COST,
+): number {
+  const player = state.players[side];
+  const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
+  if (remainingEmpty <= 0) {
+    return 0;
+  }
+  const remainingPicksAfterCurrent = Math.max(0, remainingEmpty - 1);
+  const reserveNeeded = remainingPicksAfterCurrent * Math.max(1, minFuturePickCost);
+  return Math.max(0, player.budget - reserveNeeded);
 }
 
 /** Возвращает доступность конкретной карты для пика в текущий ход */
@@ -595,21 +659,32 @@ export function getCardPickability(
     };
   }
 
-  if (player.timeRemainingMs <= 0 && card.tierCost > 1) {
+  const timeoutMode: TimeoutDebuffMode = state.settings.timeoutDebuffMode ?? 'only_cost_1';
+  const activeDebuff = state.timeoutDebuff;
+  const isOnlyCostOneActive =
+    activeDebuff?.type === 'only_cost_1' && activeDebuff.victimSide === side
+      ? true
+      : !activeDebuff && player.timeRemainingMs <= 0 && timeoutMode === 'only_cost_1';
+  const onlyCostOneLimit = activeDebuff?.type === 'only_cost_1' ? (activeDebuff.effectiveMaxCost ?? 1) : 1;
+
+  if (isOnlyCostOneActive && card.tierCost > onlyCostOneLimit) {
     return {
       allowed: false,
       reason: 'TIMER_EXPIRED_ONLY_1PT',
-      message: 'Время вышло (00:00): доступны только карточки тира 1 PT.',
+      message: `Время вышло (00:00): доступны только карточки стоимостью до ${onlyCostOneLimit} PT.`,
     };
   }
 
-  const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
-  const budgetCap = Math.max(0, player.budget - (remainingEmpty - 1));
-  if (card.tierCost > budgetCap) {
+  const maxAllowedCost = getMaxAllowedPickCost(state, side);
+  if (card.tierCost > maxAllowedCost) {
+    const remainingAfter = getRemainingPicksAfterCurrent(state, side);
     return {
       allowed: false,
       reason: 'OUT_OF_BUDGET',
-      message: `Недостаточно бюджета с учётом резерва на оставшиеся слоты (макс. цена: ${budgetCap} PTS).`,
+      message:
+        remainingAfter > 0
+          ? `Резерв на пики (впереди ещё ${remainingAfter}) · Макс. цена сейчас: ${maxAllowedCost} PTS.`
+          : `Недостаточно бюджета (макс. цена сейчас: ${maxAllowedCost} PTS).`,
     };
   }
 
@@ -705,6 +780,13 @@ export function canOpenPandora(
   }
 
   const lockOnTimeout = state.settings.lockPandoraOnTimeout ?? true;
+  if (state.timeoutDebuff?.type === 'opponent_picks') {
+    return {
+      allowed: false,
+      reason: 'TIMER_EXPIRED_ONLY_1PT',
+      message: 'Время вышло: при активном дебаффе Ящик Пандоры недоступен.',
+    };
+  }
   if (lockOnTimeout && player.timeRemainingMs <= 0 && state.settings.pandoraCost > 1) {
     return {
       allowed: false,
@@ -714,7 +796,7 @@ export function canOpenPandora(
   }
 
   const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
-  if (player.budget - state.settings.pandoraCost < remainingEmpty) {
+  if (player.budget - state.settings.pandoraCost < remainingEmpty * MIN_PICK_COST) {
     return {
       allowed: false,
       reason: 'PANDORA_BUDGET_LOCKED',
@@ -804,6 +886,158 @@ function appendLog(
   ];
 }
 
+/** Проверяет, подходит ли карта как доступный пик для жертвы (игнорируя ограничение only_cost_1, чтобы найти замену) */
+function isStructurallyPickableForVictim(
+  state: DraftState,
+  round: DraftRoundState,
+  card: DraftCard,
+  victimSide: PlayerSide,
+  maxAllowedBudget: number,
+): boolean {
+  if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) return false;
+  if (round.bannedCardIds.includes(card.id) || Boolean(round.pickedCardIds[card.id])) return false;
+  const player = state.players[victimSide];
+  if (hasDuplicateBasePlayer(player, card.basePlayerId)) return false;
+  if (state.currentTurn?.requiredPosition && !card.positions.includes(state.currentTurn.requiredPosition)) {
+    return false;
+  }
+  const isPureGkCard = card.positions.length > 0 && card.positions.every((pos) => pos === 'GK');
+  const playerHasMainGk = Object.values(player.slots).some((c) =>
+    Boolean(c && c.positions.every((pos) => pos === 'GK')),
+  );
+  if (isPureGkCard && playerHasMainGk) return false;
+  const emptyRoundSlots = getEmptySlotsForCurrentRound(state, victimSide);
+  const roleCompatible = isPureGkCard
+    ? emptyRoundSlots.filter((slot) => slot.position === 'GK')
+    : emptyRoundSlots.filter((slot) => slot.position !== 'GK');
+  if (roleCompatible.length === 0) return false;
+  return card.tierCost <= maxAllowedBudget;
+}
+
+/**
+ * Активирует дебафф при достижении таймером 00:00 на этапе пика.
+ * - Идемпотентна: если дебафф для текущего хода уже активен, повторно не триггерится.
+ * - Для `only_cost_1` гарантирует защиту от софтлока: если на доске нет доступной карты за 1 PT,
+ *   подставляет валидную 1 PT карту из резервного пула (с сохранением сортировки ВРТ первыми)
+ *   или разблокирует минимально доступную карту по `getMaxAllowedPickCost`.
+ * - На фазе бана дебафф не активируется (таймер просто останавливается на 00:00).
+ */
+function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
+  if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
+    return state.timeoutDebuff ? { ...state, timeoutDebuff: null } : state;
+  }
+  const turn = state.currentTurn;
+  if (turn.type !== 'PICK') {
+    return state.timeoutDebuff ? { ...state, timeoutDebuff: null } : state;
+  }
+
+  const victimSide = turn.side;
+  const victimPlayer = state.players[victimSide];
+  if (victimPlayer.timeRemainingMs > 0) {
+    return state.timeoutDebuff ? { ...state, timeoutDebuff: null } : state;
+  }
+
+  // Уже активирован для этой стороны на текущем ходе — не триггерим повторно
+  if (state.timeoutDebuff && state.timeoutDebuff.victimSide === victimSide) {
+    return state;
+  }
+
+  const mode: TimeoutDebuffMode = state.settings.timeoutDebuffMode ?? 'only_cost_1';
+  const round = state.rounds[state.currentRoundIndex]!;
+  const maxAllowedBudget = getMaxAllowedPickCost(state, victimSide);
+
+  if (mode === 'opponent_picks') {
+    const chooserSide = getOppositeSide(victimSide);
+    const debuff: ActiveTimeoutDebuff = {
+      type: 'opponent_picks',
+      victimSide,
+      chooserSide,
+    };
+    const nextLog = appendLog(
+      state.actionLog,
+      round.roundNumber,
+      'TICK_TIMER',
+      `⏰ Время ${victimPlayer.name} вышло! Игрока для ${victimPlayer.name} выбирает ${state.players[chooserSide].name}`,
+      victimSide,
+    );
+    return {
+      ...state,
+      timeoutDebuff: debuff,
+      actionLog: nextLog,
+    };
+  }
+
+  // Режим only_cost_1: проверяем наличие хотя бы одной доступной карты за 1 PT
+  let updatedRounds = state.rounds;
+  let effectiveMaxCost = 1;
+
+  const pickableCards = round.cards.filter((card) =>
+    isStructurallyPickableForVictim(state, round, card, victimSide, maxAllowedBudget),
+  );
+  const hasOnePtCard = pickableCards.some((card) => card.tierCost <= 1);
+
+  if (!hasOnePtCard) {
+    const usedOnBoardBaseIds = new Set(round.cards.map((c) => c.basePlayerId));
+    const poolCandidates = [...state.pandoraPool.weak, ...state.pandoraPool.good].filter((card) => {
+      if (usedOnBoardBaseIds.has(card.basePlayerId)) return false;
+      if (hasDuplicateBasePlayer(victimPlayer, card.basePlayerId)) return false;
+      if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) return false;
+      if (turn.requiredPosition && !card.positions.includes(turn.requiredPosition)) return false;
+      if (!turn.requiredPosition && !card.positions.some((p) => round.positions.includes(p))) return false;
+      const isPureGk = card.positions.length > 0 && card.positions.every((p) => p === 'GK');
+      const hasGk = Object.values(victimPlayer.slots).some((c) =>
+        Boolean(c && c.positions.every((p) => p === 'GK')),
+      );
+      if (isPureGk && hasGk) return false;
+      return true;
+    });
+
+    // Предпочитаем реальную 1 PT карту из резервного пула, затем самую дешёвую из пула с приведением к 1 PT
+    poolCandidates.sort((a, b) => a.tierCost - b.tierCost || a.ovr - b.ovr);
+    const replacementSource = poolCandidates[0];
+    const replaceableIndex = round.cards.findIndex(
+      (c) => !round.bannedCardIds.includes(c.id) && !round.pickedCardIds[c.id],
+    );
+
+    if (replacementSource && replaceableIndex !== -1) {
+      const clonedRounds = state.rounds.map(cloneRoundState);
+      const targetRound = clonedRounds[state.currentRoundIndex]!;
+      const injectedCard: DraftCard = {
+        ...replacementSource,
+        id: `${replacementSource.id}-timeout1pt-${round.roundNumber}`,
+        tierCost: 1,
+      };
+      targetRound.cards[replaceableIndex] = injectedCard;
+      targetRound.cards = sortRoundCardsByTierGoalkeepersFirst(targetRound.cards);
+      updatedRounds = clonedRounds;
+      effectiveMaxCost = 1;
+    } else if (pickableCards.length > 0) {
+      // В базе вообще не осталось запасных карт за 1 PT — разблокируем самую дешёвую допустимую карту
+      effectiveMaxCost = Math.min(...pickableCards.map((c) => c.tierCost));
+    }
+  }
+
+  const debuff: ActiveTimeoutDebuff = {
+    type: 'only_cost_1',
+    victimSide,
+    chooserSide: victimSide,
+    effectiveMaxCost,
+  };
+  const nextLog = appendLog(
+    state.actionLog,
+    round.roundNumber,
+    'TICK_TIMER',
+    `⏰ Время ${victimPlayer.name} вышло! Доступны только игроки за ${effectiveMaxCost} балл${effectiveMaxCost === 1 ? '' : 'а'}`,
+    victimSide,
+  );
+  return {
+    ...state,
+    rounds: updatedRounds,
+    timeoutDebuff: debuff,
+    actionLog: nextLog,
+  };
+}
+
 /** Фиксирует пик карточки в конкретный слот, обновляет бюджет, химию, историю и ход */
 function commitPickIntoSlot(
   state: DraftState,
@@ -811,7 +1045,19 @@ function commitPickIntoSlot(
   slotId: string,
 ): DraftActionResult {
   const side = state.currentTurn!.side;
-  const snapshot = createSnapshot(state, `Пик: ${card.name} (${state.players[side].name})`);
+  const activeDebuff = state.timeoutDebuff;
+  const isOpponentPick =
+    activeDebuff?.type === 'opponent_picks' && activeDebuff.victimSide === side;
+  const chooserName = isOpponentPick
+    ? state.players[activeDebuff.chooserSide].name
+    : state.players[side].name;
+
+  const snapshot = createSnapshot(
+    state,
+    isOpponentPick
+      ? `Пик соперником: ${card.name} для ${state.players[side].name}`
+      : `Пик: ${card.name} (${state.players[side].name})`,
+  );
   const updatedRounds = state.rounds.map(cloneRoundState);
   const round = updatedRounds[state.currentRoundIndex]!;
   round.pickedCardIds[card.id] = side;
@@ -831,11 +1077,13 @@ function commitPickIntoSlot(
     state.actionLog,
     round.roundNumber,
     'PICK_CARD',
-    `${updatedPlayer.name} выбрал ${card.name} (${card.tierCost} PTS) на слот ${slotLabel}`,
-    side,
+    isOpponentPick
+      ? `${chooserName} выбрал ${card.name} (${card.tierCost} PTS) для ${updatedPlayer.name} на слот ${slotLabel} (дебафф таймера)`
+      : `${updatedPlayer.name} выбрал ${card.name} (${card.tierCost} PTS) на слот ${slotLabel}`,
+    isOpponentPick ? activeDebuff.chooserSide : side,
   );
 
-  const nextState: DraftState = {
+  const baseNextState: DraftState = {
     ...state,
     updatedAt: new Date().toISOString(),
     status: cursor.status,
@@ -844,6 +1092,7 @@ function commitPickIntoSlot(
     currentStepIndex: cursor.currentStepIndex,
     currentTurn: cursor.currentTurn,
     pendingSlotSelection: null,
+    timeoutDebuff: null,
     players: {
       ...state.players,
       [side]: updatedPlayer,
@@ -853,7 +1102,7 @@ function commitPickIntoSlot(
     future: [],
   };
 
-  return { ok: true, state: nextState };
+  return { ok: true, state: activateTimeoutDebuffIfNeeded(baseNextState) };
 }
 
 /**
@@ -875,7 +1124,7 @@ export function applyDraftAction(
   const result = reduceDraftAction(current, action, actor);
   if (!result.ok) return { ...result, state };
   const next = result.state;
-  if (action.type === 'UNDO' && next.currentTurn) {
+  if (action.type === 'UNDO' && next.currentTurn && !next.timeoutDebuff) {
     const side = next.currentTurn.side;
     next.players[side].timeRemainingMs = Math.round(next.settings.initialTimerSeconds * 1000);
   }
@@ -952,22 +1201,25 @@ function reduceDraftAction(
       const nextTimeMs = Math.max(0, activePlayer.timeRemainingMs - deltaMs);
 
       if (nextTimeMs === activePlayer.timeRemainingMs) {
-        return { ok: true, state };
+        const checked = activateTimeoutDebuffIfNeeded(state);
+        return { ok: true, state: checked };
       }
+
+      const tickedState: DraftState = {
+        ...state,
+        updatedAt: new Date().toISOString(),
+        players: {
+          ...state.players,
+          [activeSide]: {
+            ...activePlayer,
+            timeRemainingMs: nextTimeMs,
+          },
+        },
+      };
 
       return {
         ok: true,
-        state: {
-          ...state,
-          updatedAt: new Date().toISOString(),
-          players: {
-            ...state.players,
-            [activeSide]: {
-              ...activePlayer,
-              timeRemainingMs: nextTimeMs,
-            },
-          },
-        },
+        state: activateTimeoutDebuffIfNeeded(tickedState),
       };
     }
 
@@ -1081,7 +1333,7 @@ function reduceDraftAction(
 
       return {
         ok: true,
-        state: {
+        state: activateTimeoutDebuffIfNeeded({
           ...state,
           updatedAt: new Date().toISOString(),
           status: cursor.status,
@@ -1090,10 +1342,11 @@ function reduceDraftAction(
           currentStepIndex: cursor.currentStepIndex,
           currentTurn: cursor.currentTurn,
           pendingSlotSelection: null,
+          timeoutDebuff: null,
           actionLog: nextLog,
           history: [...state.history, snapshot].slice(-25),
           future: [],
-        },
+        }),
       };
     }
 

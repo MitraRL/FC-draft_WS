@@ -1,3 +1,4 @@
+import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
 import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide } from './engine/draftEngine';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
@@ -11,6 +12,7 @@ import {
   resolveKnownNationId,
 } from './tierEngine';
 import type {
+  ActiveTimeoutDebuff,
   ConnectedParticipant,
   ControlMode,
   DraftCard,
@@ -98,6 +100,7 @@ export interface PublicActiveDraftSnapshot {
   rounds: PublicRoundSnapshot[];
   players: Record<PlayerSide, PublicPlayerSnapshot>;
   pendingSlotSelection: PendingSlotSelection | null;
+  timeoutDebuff: ActiveTimeoutDebuff | null;
   remotePandoraAvailable: boolean;
   actionLog: DraftLogEntry[];
 }
@@ -267,6 +270,7 @@ function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
     pandoraGoodChance: settings.pandoraGoodChance,
     lockPandoraOnTimeout: settings.lockPandoraOnTimeout,
     initialTimerSeconds: settings.initialTimerSeconds,
+    timeoutDebuffMode: settings.timeoutDebuffMode ?? 'only_cost_1',
     useOptimalManager: settings.useOptimalManager,
     firstTurnSide: settings.firstTurnSide,
     roundStarterRule: settings.roundStarterRule,
@@ -426,7 +430,7 @@ export function buildPublicDraftSnapshot(
 
   const turnSide = draft.currentTurn?.side ?? null;
   const turnEndsAt =
-    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide
+    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide && !draft.timeoutDebuff
       ? hostNow + pausedRemainingMs[turnSide]
       : null;
 
@@ -466,7 +470,10 @@ export function buildPublicDraftSnapshot(
         : undefined,
       positions: [...round.positions],
       requireGkFirstPick: round.requireGkFirstPick,
-      cards: idx === activeRoundIndex ? round.cards.map(sanitizeCardForPublicSnapshot) : [],
+      cards:
+        idx === activeRoundIndex
+          ? sortRoundCardsByTierGoalkeepersFirst(round.cards.map(sanitizeCardForPublicSnapshot))
+          : [],
       bannedCardIds: [...round.bannedCardIds],
       pickedCardIds: { ...round.pickedCardIds },
       turnTape: round.turnTape.map((step) => ({ ...step })),
@@ -481,6 +488,7 @@ export function buildPublicDraftSnapshot(
           eligibleSlotIds: [...draft.pendingSlotSelection.eligibleSlotIds],
         }
       : null,
+    timeoutDebuff: draft.timeoutDebuff ? { ...draft.timeoutDebuff } : null,
     remotePandoraAvailable: Boolean(
       draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed,
     ),
@@ -640,6 +648,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
       BLUE: hydratePlayer(d.players.BLUE),
     },
     pendingSlotSelection: d.pendingSlotSelection,
+    timeoutDebuff: d.timeoutDebuff ?? null,
     pandoraPool: { good: [], weak: [] },
     remotePandoraAvailable: d.remotePandoraAvailable,
     usedPandoraCardIds: [],

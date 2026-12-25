@@ -25,8 +25,22 @@ it('добирает недостающих игроков при пустых �
   const pack = generateDraftPack('4-2-1-3', { ggTierGrading, seed: 42 }, cards);
   for (const round of pack.rounds) {
     expect(new Set(round.cards.map(card => card.basePlayerId)).size).toBe(30);
-    expect(round.cards.map(card => card.ggRating)).toEqual(round.cards.map(card => card.ggRating).sort((a,b) => b! - a!));
-    for (const tier of TIER_COSTS) expect(round.cards.filter(card => card.tierCost === tier)).toHaveLength(5);
+    for (let i = 0; i < TIER_COSTS.length; i += 1) {
+      const tierCards = round.cards.filter(card => card.tierCost === TIER_COSTS[i]);
+      expect(tierCards).toHaveLength(5);
+      // Внутри каждого тира вратари идут первыми (отсортированы по GG), затем полевые (отсортированы по GG)
+      const gks = tierCards.filter(card => card.positions.includes('GK'));
+      const outfield = tierCards.filter(card => !card.positions.includes('GK'));
+      expect(tierCards.slice(0, gks.length)).toEqual(gks);
+      expect(gks.map(c => c.ggRating)).toEqual([...gks.map(c => c.ggRating)].sort((a, b) => b! - a!));
+      expect(outfield.map(c => c.ggRating)).toEqual([...outfield.map(c => c.ggRating)].sort((a, b) => b! - a!));
+      if (i < TIER_COSTS.length - 1) {
+        const nextTierCards = round.cards.filter(card => card.tierCost === TIER_COSTS[i + 1]);
+        expect(Math.min(...tierCards.map(c => c.ggRating!))).toBeGreaterThanOrEqual(
+          Math.max(...nextTierCards.map(c => c.ggRating!)),
+        );
+      }
+    }
   }
   expect(pack.pandoraPool.good.every(card => card.ggRating! >= 97)).toBe(true);
 });
