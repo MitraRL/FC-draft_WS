@@ -1,4 +1,11 @@
 import { BALANCED_GRADING, normalizeGgTierGrading } from './ggTierGrading';
+import {
+  DEFAULT_LEAGUE_FILTER,
+  formatLeaguePoolLabel,
+  isLeagueFilterActive,
+  matchesLeagueFilter,
+  normalizeLeagueFilter,
+} from './leagueFilter';
 import { getCardEffectiveGgr, stampCardEffectiveGgr } from './positionalGgr';
 import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
@@ -45,6 +52,8 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
   tierCriteria: 'GG_RATING',
   ggTierGrading: BALANCED_GRADING,
   excludeUntradeableCards: true,
+  leagueFilter: DEFAULT_LEAGUE_FILTER,
+  poolLabel: 'Все лиги',
   formationId: '4-2-1-3',
   formationSelectionMode: 'fixed',
   formationVetoPoolSize: getDefaultVetoPoolSize(),
@@ -133,10 +142,18 @@ export function normalizeDraftFormationSettings(
       ? settings.formationVetoFirstBan
       : 'RANDOM';
 
+  const normalizedLeagueFilter = normalizeLeagueFilter(settings.leagueFilter);
+  const resolvedPoolLabel =
+    settings.poolLabel && settings.poolLabel.trim().length > 0
+      ? settings.poolLabel.trim()
+      : formatLeaguePoolLabel(normalizedLeagueFilter);
+
   const vetoNormalized = {
     formationSelectionMode: safeSelectionMode,
     formationVetoPoolSize: safeVetoPoolSize,
     formationVetoFirstBan: safeVetoFirstBan,
+    leagueFilter: normalizedLeagueFilter,
+    poolLabel: resolvedPoolLabel,
   };
 
   if (safeSelectionMode === 'veto') {
@@ -489,10 +506,25 @@ function initializeDraftRoundsForFormation(params: {
   const { formation, redFormation, blueFormation, settings, pack: inputPack, filters, sourceCards } = params;
   let rngState = params.rngState >>> 0;
 
+  const activeLeagueFilter = filters?.leagueFilter ?? settings.leagueFilter;
+  const packMatchesLeagueFilter = (candidatePack: GeneratedDraftPack): boolean => {
+    if (!isLeagueFilterActive(activeLeagueFilter)) return true;
+    const selectedSet = new Set<number>(activeLeagueFilter!.selectedLeagueIds);
+    for (const round of candidatePack.rounds) {
+      for (const card of round.cards) {
+        if (!matchesLeagueFilter(card, activeLeagueFilter, selectedSet)) return false;
+      }
+    }
+    for (const card of [...candidatePack.pandoraPool.good, ...candidatePack.pandoraPool.weak]) {
+      if (!matchesLeagueFilter(card, activeLeagueFilter, selectedSet)) return false;
+    }
+    return true;
+  };
   const packMatchesFormation = Boolean(
     inputPack &&
       inputPack.formationId === formation.id &&
-      inputPack.rounds.length === formation.rounds.length,
+      inputPack.rounds.length === formation.rounds.length &&
+      packMatchesLeagueFilter(inputPack),
   );
   const pack =
     packMatchesFormation && inputPack
@@ -504,6 +536,7 @@ function initializeDraftRoundsForFormation(params: {
             ggTierGrading: settings.ggTierGrading,
             tierCriteria: filters?.tierCriteria ?? settings.tierCriteria,
             excludeUntradeableCards: settings.excludeUntradeableCards,
+            leagueFilter: activeLeagueFilter,
             specialCardsSharePercent:
               filters?.specialCardsSharePercent ?? settings.specialCardsSharePercent,
             secondaryFormationId:
@@ -575,10 +608,16 @@ function initializeDraftRoundsForFormation(params: {
 
 /** Создаёт начальное авторитарное состояние новой партии драфта */
 export function createInitialDraftState(options: CreateDraftOptions = {}): DraftState {
+  const normalizedLeagueFilter = normalizeLeagueFilter(
+    options.settings?.leagueFilter ?? options.filters?.leagueFilter,
+    options.sourceCards,
+  );
   const settings: DraftSettings = normalizeDraftFormationSettings({
     ...DEFAULT_DRAFT_SETTINGS,
     ...options.settings,
     ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
+    leagueFilter: normalizedLeagueFilter,
+    poolLabel: options.settings?.poolLabel ?? formatLeaguePoolLabel(normalizedLeagueFilter),
   });
 
   const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
@@ -1153,6 +1192,7 @@ export function canOpenPandora(
   const hasEligibleCard = state.remotePandoraAvailable ?? [...state.pandoraPool.good, ...state.pandoraPool.weak].some(
     (card) =>
       isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
+      matchesLeagueFilter(card, state.settings.leagueFilter) &&
       !state.usedPandoraCardIds.includes(card.id) &&
       !hasDuplicateBasePlayer(player, card.basePlayerId) &&
       !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),
@@ -1325,6 +1365,7 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
       if (usedOnBoardBaseIds.has(card.basePlayerId)) return false;
       if (hasDuplicateBasePlayer(victimPlayer, card.basePlayerId)) return false;
       if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) return false;
+      if (!matchesLeagueFilter(card, state.settings.leagueFilter)) return false;
       if (turn.requiredPosition && !card.positions.includes(turn.requiredPosition)) return false;
       if (!turn.requiredPosition && !card.positions.some((p) => round.positions.includes(p))) return false;
       const isPureGk = card.positions.length > 0 && card.positions.every((p) => p === 'GK');
@@ -2062,6 +2103,7 @@ function reduceDraftAction(
         pool.filter(
           (card) =>
             isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
+            matchesLeagueFilter(card, state.settings.leagueFilter) &&
             !state.usedPandoraCardIds.includes(card.id) &&
             !hasDuplicateBasePlayer(player, card.basePlayerId) &&
             !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),

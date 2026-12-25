@@ -23,7 +23,11 @@ import {
   X,
 } from 'lucide-react';
 import { generateDraftPack } from '@shared/data/mockCards';
-import { isMarketEligibleCard } from '@shared/marketEligibility';
+import {
+  evaluateLeaguePool,
+  formatLeaguePoolLabel,
+  normalizeLeagueFilter,
+} from '@shared/engine/leagueFilter';
 import { readRecentDraftSessions, rememberDraftSession } from '../utils/recentDraftSessions';
 import { resolvePlayerStartingBudget } from '@shared/engine/draftEngine';
 import {
@@ -39,10 +43,12 @@ import {
   type FormationId,
   type FormationSelectionMode,
   type GeneratedDraftPack,
+  type LeagueFilterConfig,
   type PlayerSide,
   type VetoFirstBanRule,
 } from '@shared/types';
 import type { DraftSessionController } from '../hooks/useDraftSession';
+import { LeagueFilterPanel } from './LeagueFilterPanel';
 
 const STORAGE_HOST_NAME = 'fc27_draft_host_name';
 const STORAGE_GUEST_NAME = 'fc27_draft_guest_name';
@@ -123,6 +129,42 @@ export function LobbyScreen({
     FORMATION_LIST.length,
   );
   const studioVetoFirstBan: VetoFirstBanRule = studioSettings.formationVetoFirstBan ?? 'RANDOM';
+  const studioLeagueFilter = useMemo(
+    () => normalizeLeagueFilter(studioSettings.leagueFilter, cardDatabase),
+    [cardDatabase, studioSettings.leagueFilter],
+  );
+  const studioPoolLabel =
+    studioSettings.poolLabel || formatLeaguePoolLabel(studioLeagueFilter);
+
+  const onlineStartPoolEval = useMemo(
+    () =>
+      evaluateLeaguePool(cardDatabase, studioLeagueFilter, {
+        formationOrVeto: studioFormationMode === 'veto' ? 'veto' : onlineFormation,
+        excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+      }),
+    [
+      cardDatabase,
+      onlineFormation,
+      studioFormationMode,
+      studioLeagueFilter,
+      studioSettings.excludeUntradeableCards,
+    ],
+  );
+
+  const localStartPoolEval = useMemo(
+    () =>
+      evaluateLeaguePool(cardDatabase, studioLeagueFilter, {
+        formationOrVeto: studioFormationMode === 'veto' ? 'veto' : localFormation,
+        excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+      }),
+    [
+      cardDatabase,
+      localFormation,
+      studioFormationMode,
+      studioLeagueFilter,
+      studioSettings.excludeUntradeableCards,
+    ],
+  );
 
   const applyFormationModePatch = (patch: {
     formationSelectionMode?: FormationSelectionMode;
@@ -165,8 +207,10 @@ export function LobbyScreen({
     forceFresh = false,
     recordSession = false,
     forceUnified = false,
+    leagueFilterOverride?: LeagueFilterConfig,
   ): GeneratedDraftPack => {
-    if (!forceFresh && draftPack.formationId === targetFormation) {
+    const effectiveLeagueFilter = leagueFilterOverride ?? studioLeagueFilter;
+    if (!forceFresh && draftPack.formationId === targetFormation && !leagueFilterOverride) {
       return draftPack;
     }
     const secondaryFormation =
@@ -186,6 +230,7 @@ export function LobbyScreen({
         ggTierGrading: studioSettings.ggTierGrading,
         tierCriteria: studioSettings.tierCriteria,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+        leagueFilter: effectiveLeagueFilter,
         specialCardsSharePercent: studioSettings.specialCardsSharePercent,
         secondaryFormationId: secondaryFormation,
         recentSessionCardIds: readRecentDraftSessions(),
@@ -197,6 +242,47 @@ export function LobbyScreen({
     setGenerationNumber((current) => current + 1);
     if (recordSession) rememberDraftSession(freshPack);
     return freshPack;
+  };
+
+  const handleLeagueFilterChange = (
+    nextFilter: LeagueFilterConfig,
+    nextPoolLabel: string,
+    syncOnlineLobby = false,
+  ) => {
+    onChangeSettings?.({
+      ...studioSettings,
+      leagueFilter: nextFilter,
+      poolLabel: nextPoolLabel,
+    });
+
+    const activeFormation = syncOnlineLobby && session.lobby ? session.lobby.formationId : localFormation;
+    const isVeto =
+      syncOnlineLobby && session.lobby
+        ? session.lobby.settings.formationSelectionMode === 'veto'
+        : studioFormationMode === 'veto';
+    const nextEval = evaluateLeaguePool(cardDatabase, nextFilter, {
+      formationOrVeto: isVeto ? 'veto' : activeFormation,
+      excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+    });
+
+    let nextPack: GeneratedDraftPack | null = null;
+    if (!isVeto && nextEval.status !== 'insufficient') {
+      try {
+        nextPack = resolvePackForFormation(activeFormation, true, false, false, nextFilter);
+      } catch {
+        nextPack = null;
+      }
+    }
+
+    if (syncOnlineLobby && session.isHost) {
+      void session.updateLobbyConfig({
+        settings: {
+          leagueFilter: nextFilter,
+          poolLabel: nextPoolLabel,
+        },
+        ...(nextPack ? { customPack: nextPack } : { customPack: null }),
+      });
+    }
   };
 
   // Состояние интерфейса в Лобби
@@ -262,9 +348,10 @@ export function LobbyScreen({
       ? null
       : resolvePackForFormation(
           onlineFormation,
-          false,
+          true,
           false,
           !keepDistinctIndividual,
+          studioLeagueFilter,
         );
     await session.createOnlineRoom({
       hostName: clean,
@@ -272,6 +359,8 @@ export function LobbyScreen({
       controlMode: onlineControlMode,
       settings: {
         ...studioSettings,
+        leagueFilter: studioLeagueFilter,
+        poolLabel: studioPoolLabel,
         formationSelectionMode: studioFormationMode,
         formationVetoPoolSize: studioVetoPoolSize,
         formationVetoFirstBan: studioVetoFirstBan,
@@ -337,6 +426,12 @@ export function LobbyScreen({
                       ? `Бан схем (${normalizeVetoPoolSize(lobby.settings.formationVetoPoolSize, FORMATION_LIST.length)})`
                       : lobby.formationId}
                   </strong>{' '}
+                  {lobby.settings.poolLabel && (
+                    <>
+                      • Пул:{' '}
+                      <strong className="text-sky-200">{lobby.settings.poolLabel}</strong>{' '}
+                    </>
+                  )}
                   • Зрителей:{' '}
                   <strong className="text-violet-300">👁 {session.spectatorCount}</strong>
                 </>
@@ -457,11 +552,18 @@ export function LobbyScreen({
                     Как только хост запустит драфт, доска и составы появятся автоматически.
                   </p>
                 </div>
-                <span className="rounded-xl border border-sky-400/30 bg-sky-500/15 px-3.5 py-1.5 text-xs font-bold text-sky-200">
-                  {lobby.settings.formationSelectionMode === 'veto'
-                    ? `Бан схем (${normalizeVetoPoolSize(lobby.settings.formationVetoPoolSize, FORMATION_LIST.length)} шт.)`
-                    : `Схема: ${lobby.formationId}`}
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-xl border border-sky-400/30 bg-sky-500/15 px-3.5 py-1.5 text-xs font-bold text-sky-200">
+                    {lobby.settings.formationSelectionMode === 'veto'
+                      ? `Бан схем (${normalizeVetoPoolSize(lobby.settings.formationVetoPoolSize, FORMATION_LIST.length)} шт.)`
+                      : `Схема: ${lobby.formationId}`}
+                  </span>
+                  {lobby.settings.poolLabel && (
+                    <span className="rounded-xl border border-amber-400/30 bg-amber-500/12 px-3 py-1.5 text-xs font-bold text-amber-100">
+                      Пул: {lobby.settings.poolLabel}
+                    </span>
+                  )}
+                </div>
               </div>
 
               <div className="grid gap-4 md:grid-cols-2">
@@ -550,10 +652,22 @@ export function LobbyScreen({
     const bothReady =
       Boolean(hostParticipant?.ready) &&
       Boolean(guestParticipant?.connected && guestParticipant?.ready);
+    const activeOnlineLeagueFilter = normalizeLeagueFilter(
+      lobby.settings.leagueFilter ?? studioLeagueFilter,
+      cardDatabase,
+    );
+    const onlineLobbyPoolEval = session.isHost
+      ? evaluateLeaguePool(cardDatabase, activeOnlineLeagueFilter, {
+          formationOrVeto:
+            lobby.settings.formationSelectionMode === 'veto' ? 'veto' : lobby.formationId,
+          excludeUntradeableCards:
+            lobby.settings.excludeUntradeableCards ?? studioSettings.excludeUntradeableCards,
+        })
+      : null;
+    const onlinePoolInsufficient = onlineLobbyPoolEval?.status === 'insufficient';
     const canHostStart =
-      lobby.controlMode === 'HOST_ONLY'
-        ? Boolean(hostParticipant?.ready)
-        : bothReady;
+      !onlinePoolInsufficient &&
+      (lobby.controlMode === 'HOST_ONLY' ? Boolean(hostParticipant?.ready) : bothReady);
 
     const renderPlayerSlot = (side: PlayerSide, participant: typeof redParticipant) => {
       const isRed = side === 'RED';
@@ -1261,13 +1375,21 @@ export function LobbyScreen({
                   {session.isHost && (
                     <button
                       type="button"
+                      disabled={onlinePoolInsufficient}
+                      title={onlineLobbyPoolEval?.summaryMessage ?? undefined}
                       onClick={() => {
-                        const pack = resolvePackForFormation(lobby.formationId, true);
+                        const pack = resolvePackForFormation(
+                          lobby.formationId,
+                          true,
+                          false,
+                          false,
+                          activeOnlineLeagueFilter,
+                        );
                         void session.updateLobbyConfig({ customPack: pack });
                       }}
-                      className="mt-3 rounded-xl border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
+                      className="mt-3 rounded-xl border border-sky-400/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-45"
                     >
-                      Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
+                      Перемешать новый пул карт · №{generationNumber} · {onlineLobbyPoolEval?.totalCards ?? 0} карт
                     </button>
                   )}
                 </>
@@ -1347,10 +1469,32 @@ export function LobbyScreen({
             </div>
           </section>
 
+          {/* Фильтр пула по лигам и Кумирам */}
+          <LeagueFilterPanel
+            cards={cardDatabase}
+            value={activeOnlineLeagueFilter}
+            poolLabelOverride={lobby.settings.poolLabel}
+            formationOrVeto={
+              lobby.settings.formationSelectionMode === 'veto' ? 'veto' : lobby.formationId
+            }
+            excludeUntradeableCards={
+              lobby.settings.excludeUntradeableCards ?? studioSettings.excludeUntradeableCards
+            }
+            readOnly={!session.isHost}
+            onChange={(nextFilter, nextLabel) =>
+              handleLeagueFilterChange(nextFilter, nextLabel, true)
+            }
+          />
+
           {/* Нижняя панель Готов / Начать драфт */}
           <footer className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/10 bg-white/[0.05] px-6 py-4 backdrop-blur-xl">
             <div className="text-xs text-slate-300">
-              {bothReady ? (
+              {onlinePoolInsufficient && onlineLobbyPoolEval?.summaryMessage ? (
+                <span className="inline-flex items-center gap-1.5 font-semibold text-rose-300">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {onlineLobbyPoolEval.summaryMessage}
+                </span>
+              ) : bothReady ? (
                 <span className="font-semibold text-emerald-300">
                   Оба игрока готовы! Хост может начинать драфт.
                 </span>
@@ -1383,6 +1527,7 @@ export function LobbyScreen({
                 <button
                   type="button"
                   disabled={!canHostStart}
+                  title={onlinePoolInsufficient ? (onlineLobbyPoolEval?.summaryMessage ?? undefined) : undefined}
                   onClick={() => {
                     const isVeto = lobby.settings.formationSelectionMode === 'veto';
                     void session.startOnlineDraft(
@@ -1393,6 +1538,7 @@ export function LobbyScreen({
                             true,
                             true,
                             !lobby.settings.useIndividualFormations,
+                            activeOnlineLeagueFilter,
                           ),
                       cardDatabase,
                     );
@@ -1574,6 +1720,18 @@ export function LobbyScreen({
           </div>
         )}
 
+        {/* Фильтр пула по лигам и Кумирам (применяется к онлайну и локальному режиму) */}
+        <LeagueFilterPanel
+          cards={cardDatabase}
+          value={studioLeagueFilter}
+          formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
+          excludeUntradeableCards={studioSettings.excludeUntradeableCards}
+          compact
+          onChange={(nextFilter, nextLabel) =>
+            handleLeagueFilterChange(nextFilter, nextLabel, false)
+          }
+        />
+
         {/* Три карточки старта */}
         <div className="grid gap-5 lg:grid-cols-3">
           {/* Карточка 1: Онлайн 1v1 (Хост) */}
@@ -1753,7 +1911,16 @@ export function LobbyScreen({
 
               <button
                 type="button"
-                disabled={session.isBusy || !session.isElectron}
+                disabled={
+                  session.isBusy ||
+                  !session.isElectron ||
+                  (session.isCloudConfigured && onlineStartPoolEval.status === 'insufficient')
+                }
+                title={
+                  onlineStartPoolEval.status === 'insufficient'
+                    ? (onlineStartPoolEval.summaryMessage ?? undefined)
+                    : undefined
+                }
                 onClick={() => {
                   if (!session.isCloudConfigured) {
                     onOpenSettings('CLOUD');
@@ -1785,9 +1952,14 @@ export function LobbyScreen({
                   </summary>
                   <button
                     type="button"
-                    disabled={session.isBusy}
+                    disabled={session.isBusy || onlineStartPoolEval.status === 'insufficient'}
+                    title={
+                      onlineStartPoolEval.status === 'insufficient'
+                        ? (onlineStartPoolEval.summaryMessage ?? undefined)
+                        : undefined
+                    }
                     onClick={() => void handleCreateOnlineRoom('LAN')}
-                    className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10"
+                    className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-45"
                   >
                     <Wifi className="h-3.5 w-3.5" />
                     Создать локальную LAN-комнату
@@ -2036,14 +2208,26 @@ export function LobbyScreen({
               {studioFormationMode === 'fixed' && (
                 <button
                   type="button"
-                  onClick={() => resolvePackForFormation(localFormation, true)}
-                  className="w-full rounded-xl border border-sky-400/40 bg-sky-500/10 px-4 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20"
+                  disabled={localStartPoolEval.status === 'insufficient'}
+                  title={
+                    localStartPoolEval.status === 'insufficient'
+                      ? (localStartPoolEval.summaryMessage ?? undefined)
+                      : undefined
+                  }
+                  onClick={() => resolvePackForFormation(localFormation, true, false, false, studioLeagueFilter)}
+                  className="w-full rounded-xl border border-sky-400/40 bg-sky-500/10 px-4 py-2 text-xs font-bold text-sky-100 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-45"
                 >
-                  Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card)).length} карт
+                  Перемешать новый пул карт · №{generationNumber} · {localStartPoolEval.totalCards} карт
                 </button>
               )}
               <button
                 type="button"
+                disabled={localStartPoolEval.status === 'insufficient'}
+                title={
+                  localStartPoolEval.status === 'insufficient'
+                    ? (localStartPoolEval.summaryMessage ?? undefined)
+                    : undefined
+                }
                 onClick={() => {
                   const isVeto = studioFormationMode === 'veto';
                   const keepDistinctIndividual = Boolean(
@@ -2060,6 +2244,8 @@ export function LobbyScreen({
                     blueName: localBlueName,
                     settings: {
                       ...studioSettings,
+                      leagueFilter: studioLeagueFilter,
+                      poolLabel: studioPoolLabel,
                       formationSelectionMode: studioFormationMode,
                       formationVetoPoolSize: studioVetoPoolSize,
                       formationVetoFirstBan: studioVetoFirstBan,
@@ -2070,11 +2256,11 @@ export function LobbyScreen({
                     },
                     customPack: isVeto
                       ? null
-                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual, studioLeagueFilter),
                     sourceCards: cardDatabase,
                   });
                 }}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400"
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-slate-950 shadow-lg shadow-emerald-950/40 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Crown className="h-4 w-4" />
                 Режим ведущего (как в видео)
@@ -2082,6 +2268,12 @@ export function LobbyScreen({
 
               <button
                 type="button"
+                disabled={localStartPoolEval.status === 'insufficient'}
+                title={
+                  localStartPoolEval.status === 'insufficient'
+                    ? (localStartPoolEval.summaryMessage ?? undefined)
+                    : undefined
+                }
                 onClick={() => {
                   const isVeto = studioFormationMode === 'veto';
                   const keepDistinctIndividual = Boolean(
@@ -2098,6 +2290,8 @@ export function LobbyScreen({
                     blueName: localBlueName,
                     settings: {
                       ...studioSettings,
+                      leagueFilter: studioLeagueFilter,
+                      poolLabel: studioPoolLabel,
                       formationSelectionMode: studioFormationMode,
                       formationVetoPoolSize: studioVetoPoolSize,
                       formationVetoFirstBan: studioVetoFirstBan,
@@ -2108,11 +2302,11 @@ export function LobbyScreen({
                     },
                     customPack: isVeto
                       ? null
-                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual),
+                      : resolvePackForFormation(localFormation, true, true, !keepDistinctIndividual, studioLeagueFilter),
                     sourceCards: cardDatabase,
                   });
                 }}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/25"
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/40 bg-emerald-500/15 px-4 py-2.5 text-sm font-semibold text-emerald-100 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Users className="h-4 w-4" />
                 Вдвоём за одним ПК (Hotseat)

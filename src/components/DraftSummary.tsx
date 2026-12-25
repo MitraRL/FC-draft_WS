@@ -356,6 +356,14 @@ export function DraftSummary({
               <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-amber-200">
                 Драфт завершён
               </span>
+              {draft.settings.poolLabel && draft.settings.poolLabel !== 'Все лиги' && (
+                <span
+                  title={`Пул лиг: ${draft.settings.poolLabel}`}
+                  className="rounded-md border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-100"
+                >
+                  {draft.settings.poolLabel}
+                </span>
+              )}
               <h1 className="truncate text-sm font-extrabold text-white xl:text-base">
                 <span className="text-rose-300">{redSummary.playerName}</span>
                 <span className="mx-1.5 text-slate-500">vs</span>

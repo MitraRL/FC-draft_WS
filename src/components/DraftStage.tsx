@@ -1065,6 +1065,15 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               <span className="truncate">{topTurnStatus.text}</span>
             </span>
 
+            {draft.settings.poolLabel && draft.settings.poolLabel !== 'Все лиги' && (
+              <span
+                title={`Пул лиг: ${draft.settings.poolLabel}`}
+                className="hidden max-w-[190px] shrink-0 truncate rounded-lg border border-sky-400/35 bg-sky-500/12 px-2 py-1 text-[11px] font-bold text-sky-100 2xl:inline-flex"
+              >
+                {draft.settings.poolLabel}
+              </span>
+            )}
+
             {activePickBudgetCap !== null &&
               !draft.isPaused &&
               !draft.timeoutDebuff &&

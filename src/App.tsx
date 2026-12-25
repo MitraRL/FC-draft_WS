@@ -146,21 +146,38 @@ export function App() {
   const [futDbConfig, setFutDbConfig] = useState<FutDbConfig>(INITIAL_FUTDB_CONFIG);
   const [futDbSyncProgress, setFutDbSyncProgress] = useState<FutDbSyncProgress | null>(null);
 
-  const [draftPack, setDraftPack] = useState<GeneratedDraftPack>(() =>
-    generateDraftPack(
-      studioSettings.formationId,
-      {
-        minOvr: HARD_MIN_OVR,
-        prioritizeSpecialCards: true,
-        ggTierGrading: studioSettings.ggTierGrading,
-        tierCriteria: studioSettings.tierCriteria,
-        excludeUntradeableCards: studioSettings.excludeUntradeableCards,
-        specialCardsSharePercent: studioSettings.specialCardsSharePercent,
-        seed: Math.floor(Math.random() * 0x100000000),
-      },
-      MOCK_CARDS,
-    ),
-  );
+  const [draftPack, setDraftPack] = useState<GeneratedDraftPack>(() => {
+    try {
+      return generateDraftPack(
+        studioSettings.formationId,
+        {
+          minOvr: HARD_MIN_OVR,
+          prioritizeSpecialCards: true,
+          ggTierGrading: studioSettings.ggTierGrading,
+          tierCriteria: studioSettings.tierCriteria,
+          excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          leagueFilter: studioSettings.leagueFilter,
+          specialCardsSharePercent: studioSettings.specialCardsSharePercent,
+          seed: Math.floor(Math.random() * 0x100000000),
+        },
+        MOCK_CARDS,
+      );
+    } catch {
+      return generateDraftPack(
+        studioSettings.formationId,
+        {
+          minOvr: HARD_MIN_OVR,
+          prioritizeSpecialCards: true,
+          ggTierGrading: studioSettings.ggTierGrading,
+          tierCriteria: studioSettings.tierCriteria,
+          excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          specialCardsSharePercent: studioSettings.specialCardsSharePercent,
+          seed: Math.floor(Math.random() * 0x100000000),
+        },
+        MOCK_CARDS,
+      );
+    }
+  });
 
   const [studioOpen, setStudioOpen] = useState(false);
   const [studioInitialTab, setStudioInitialTab] = useState<StudioTab | undefined>(undefined);
@@ -227,21 +244,26 @@ export function App() {
       if (loadedOvrThresholds) {
         setOvrThresholds(normalizeOvrTierThresholds(loadedOvrThresholds));
       }
-      setDraftPack((prev) =>
-        generateDraftPack(
-          prev.formationId,
-          {
-            minOvr: HARD_MIN_OVR,
-            prioritizeSpecialCards: true,
-        ggTierGrading: initialLocal.savedSettings?.ggTierGrading,
-        tierCriteria: initialLocal.savedSettings?.tierCriteria,
-        excludeUntradeableCards: initialLocal.savedSettings?.excludeUntradeableCards,
-            specialCardsSharePercent: initialLocal.savedSettings?.specialCardsSharePercent,
-            seed: Math.floor(Math.random() * 0x100000000),
-          },
-          clean75,
-        ),
-      );
+      setDraftPack((prev) => {
+        try {
+          return generateDraftPack(
+            prev.formationId,
+            {
+              minOvr: HARD_MIN_OVR,
+              prioritizeSpecialCards: true,
+              ggTierGrading: initialLocal.savedSettings?.ggTierGrading,
+              tierCriteria: initialLocal.savedSettings?.tierCriteria,
+              excludeUntradeableCards: initialLocal.savedSettings?.excludeUntradeableCards,
+              leagueFilter: initialLocal.savedSettings?.leagueFilter,
+              specialCardsSharePercent: initialLocal.savedSettings?.specialCardsSharePercent,
+              seed: Math.floor(Math.random() * 0x100000000),
+            },
+            clean75,
+          );
+        } catch {
+          return prev;
+        }
+      });
     };
 
     const loadInitialCards = async () => {
@@ -393,9 +415,10 @@ export function App() {
         {
           minOvr: HARD_MIN_OVR,
           prioritizeSpecialCards: true,
-        ggTierGrading: studioSettings.ggTierGrading,
-        tierCriteria: studioSettings.tierCriteria,
-        excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          ggTierGrading: studioSettings.ggTierGrading,
+          tierCriteria: studioSettings.tierCriteria,
+          excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          leagueFilter: studioSettings.leagueFilter,
           secondaryFormationId: secondaryFormation,
           seed: Math.floor(Math.random() * 0x100000000),
         },
@@ -773,13 +796,14 @@ export function App() {
         const freshPack = generateDraftPack(
           studioSettings.formationId,
           {
-          minOvr: HARD_MIN_OVR,
-          prioritizeSpecialCards: true,
-          ggTierGrading: studioSettings.ggTierGrading,
-          tierCriteria: studioSettings.tierCriteria,
-          excludeUntradeableCards: studioSettings.excludeUntradeableCards,
-          seed: Math.floor(Math.random() * 0x100000000),
-        },
+            minOvr: HARD_MIN_OVR,
+            prioritizeSpecialCards: true,
+            ggTierGrading: studioSettings.ggTierGrading,
+            tierCriteria: studioSettings.tierCriteria,
+            excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+            leagueFilter: studioSettings.leagueFilter,
+            seed: Math.floor(Math.random() * 0x100000000),
+          },
           res.cards,
         );
         setDraftPack(freshPack);
@@ -815,6 +839,7 @@ export function App() {
         ggTierGrading: studioSettings.ggTierGrading,
         tierCriteria: studioSettings.tierCriteria,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+        leagueFilter: studioSettings.leagueFilter,
         specialCardsSharePercent: studioSettings.specialCardsSharePercent,
         seed: Math.floor(Math.random() * 0x100000000),
       }, result.cards);
@@ -878,6 +903,7 @@ export function App() {
         ggTierGrading: studioSettings.ggTierGrading,
         tierCriteria: studioSettings.tierCriteria,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+        leagueFilter: studioSettings.leagueFilter,
         specialCardsSharePercent: studioSettings.specialCardsSharePercent,
       }, result.cards);
       setDraftPack(pack);
@@ -943,6 +969,7 @@ export function App() {
           ggTierGrading: studioSettings.ggTierGrading,
           tierCriteria: studioSettings.tierCriteria,
           excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          leagueFilter: studioSettings.leagueFilter,
           seed: Math.floor(Math.random() * 0x100000000),
         },
         res.cards,
@@ -995,13 +1022,14 @@ export function App() {
         const freshPack = generateDraftPack(
           studioSettings.formationId,
           {
-          minOvr: HARD_MIN_OVR,
-          prioritizeSpecialCards: true,
-          ggTierGrading: studioSettings.ggTierGrading,
-          tierCriteria: studioSettings.tierCriteria,
-          excludeUntradeableCards: studioSettings.excludeUntradeableCards,
-          seed: Math.floor(Math.random() * 0x100000000),
-        },
+            minOvr: HARD_MIN_OVR,
+            prioritizeSpecialCards: true,
+            ggTierGrading: studioSettings.ggTierGrading,
+            tierCriteria: studioSettings.tierCriteria,
+            excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+            leagueFilter: studioSettings.leagueFilter,
+            seed: Math.floor(Math.random() * 0x100000000),
+          },
           res.cards,
         );
         setDraftPack(freshPack);
@@ -1028,6 +1056,7 @@ export function App() {
           ggTierGrading: studioSettings.ggTierGrading,
           tierCriteria: studioSettings.tierCriteria,
           excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+          leagueFilter: studioSettings.leagueFilter,
           seed: Math.floor(Math.random() * 0x100000000),
         },
         localRecalc.cards,

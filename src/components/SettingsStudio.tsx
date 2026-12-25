@@ -33,6 +33,8 @@ import {
 } from 'lucide-react';
 import { MOCK_CARDS, generateDraftPack } from '@shared/data/mockCards';
 import { STAGE_WIN_BONUS_PTS } from '@shared/engine/draftEngine';
+import { matchesLeagueFilter } from '@shared/engine/leagueFilter';
+import { LeagueFilterPanel } from './LeagueFilterPanel';
 import {
   FORMATION_LIST,
   getAvailableVetoPoolSizes,
@@ -579,6 +581,7 @@ export function SettingsStudio({
       .filter((card) => {
         if (card.ovr < HARD_MIN_OVR) return false;
         if (settings.excludeUntradeableCards !== false && !isMarketEligibleCard(card)) return false;
+        if (!matchesLeagueFilter(card, settings.leagueFilter)) return false;
         if (!q) return true;
         const normName = card.name
           .normalize('NFKD')
@@ -597,11 +600,17 @@ export function SettingsStudio({
       })
       .sort((a, b) => sortByGg ? (b.ggRating ?? -1) - (a.ggRating ?? -1) : 0)
       .slice(0, 60);
-  }, [cardDatabase, pickerSearch, sortByGg, settings.excludeUntradeableCards]);
+  }, [cardDatabase, pickerSearch, sortByGg, settings.excludeUntradeableCards, settings.leagueFilter]);
 
   const ggCosts = useMemo(() => settings.tierCriteria === 'PRICE' ? null :
-    ggTierLookup(cardDatabase.filter(card => isMarketEligibleCard(card, settings.excludeUntradeableCards !== false)),
-      settings.ggTierGrading), [cardDatabase, settings.ggTierGrading, settings.tierCriteria, settings.excludeUntradeableCards]);
+    ggTierLookup(
+      cardDatabase.filter(
+        (card) =>
+          isMarketEligibleCard(card, settings.excludeUntradeableCards !== false) &&
+          matchesLeagueFilter(card, settings.leagueFilter),
+      ),
+      settings.ggTierGrading,
+    ), [cardDatabase, settings.ggTierGrading, settings.tierCriteria, settings.excludeUntradeableCards, settings.leagueFilter]);
 
   if (!open) {
     return null;
@@ -804,7 +813,8 @@ export function SettingsStudio({
       patch.useIndividualFormations !== undefined ||
       patch.redFormationId !== undefined ||
       patch.blueFormationId !== undefined;
-    const packFilterChanged = patch.excludeUntradeableCards !== undefined;
+    const packFilterChanged =
+      patch.excludeUntradeableCards !== undefined || patch.leagueFilter !== undefined;
     if (formationChanged || packFilterChanged) {
       const mainFormation = next.useIndividualFormations
         ? (next.redFormationId ?? next.formationId)
@@ -814,24 +824,29 @@ export function SettingsStudio({
           ? next.blueFormationId
           : undefined;
 
-      const regenerated = generateDraftPack(
-        mainFormation,
-        {
-          minOvr: Math.max(HARD_MIN_OVR, Math.min(filterMinOvr, filterMaxOvr)),
-          maxOvr: Math.max(HARD_MIN_OVR, Math.max(filterMinOvr, filterMaxOvr)),
-          maxCoinPrice: useMaxCoinLimit ? filterMaxCoinsK * 1000 : undefined,
-          prioritizeSpecialCards,
-          specialCardsSharePercent,
-          ggTierGrading: next.ggTierGrading,
-          tierCriteria: next.tierCriteria,
-          excludeUntradeableCards: next.excludeUntradeableCards,
-          secondaryFormationId: secondaryFormation,
-          seed: Date.now() % 1000000,
-        },
-        cardDatabase,
-      );
-      onChangePack(regenerated);
-      setPackView(0);
+      try {
+        const regenerated = generateDraftPack(
+          mainFormation,
+          {
+            minOvr: Math.max(HARD_MIN_OVR, Math.min(filterMinOvr, filterMaxOvr)),
+            maxOvr: Math.max(HARD_MIN_OVR, Math.max(filterMinOvr, filterMaxOvr)),
+            maxCoinPrice: useMaxCoinLimit ? filterMaxCoinsK * 1000 : undefined,
+            prioritizeSpecialCards,
+            specialCardsSharePercent,
+            ggTierGrading: next.ggTierGrading,
+            tierCriteria: next.tierCriteria,
+            excludeUntradeableCards: next.excludeUntradeableCards,
+            leagueFilter: next.leagueFilter,
+            secondaryFormationId: secondaryFormation,
+            seed: Date.now() % 1000000,
+          },
+          cardDatabase,
+        );
+        onChangePack(regenerated);
+        setPackView(0);
+      } catch {
+        // Если выбран слишком узкий кастомный пул — предупреждение отображается в LeagueFilterPanel
+      }
     }
   };
 
@@ -884,6 +899,7 @@ export function SettingsStudio({
         ggTierGrading: settings.ggTierGrading,
         tierCriteria: settings.tierCriteria,
         excludeUntradeableCards: settings.excludeUntradeableCards,
+        leagueFilter: settings.leagueFilter,
         recentSessionCardIds: readRecentDraftSessions(),
         secondaryFormationId: secondaryFormation,
         seed: Math.floor(Math.random() * 900000) + 10000,
@@ -1462,6 +1478,22 @@ export function SettingsStudio({
           {/* ==================== ВКЛАДКА 2: СХЕМА, ПРАВИЛА И ЗВУК ==================== */}
           {activeTab === 'RULES' && (
             <div className="grid gap-4 lg:grid-cols-2">
+              <div className="lg:col-span-2">
+                <LeagueFilterPanel
+                  cards={cardDatabase}
+                  value={settings.leagueFilter}
+                  poolLabelOverride={settings.poolLabel}
+                  formationOrVeto={
+                    settings.formationSelectionMode === 'veto' ? 'veto' : settings.formationId
+                  }
+                  excludeUntradeableCards={settings.excludeUntradeableCards}
+                  readOnly={readOnly}
+                  compact
+                  onChange={(nextFilter, nextLabel) =>
+                    updateSettings({ leagueFilter: nextFilter, poolLabel: nextLabel })
+                  }
+                />
+              </div>
               <div className="space-y-4 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold text-white">Тактическая схема</h3>
@@ -3275,7 +3307,7 @@ export function SettingsStudio({
                         className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-sky-500 to-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 shadow-lg transition hover:brightness-110"
                       >
                         <RefreshCw className="h-4 w-4" />
-                        Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card, settings.excludeUntradeableCards !== false)).length} карт
+                        Перемешать новый пул карт · №{generationNumber} · {cardDatabase.filter((card) => isMarketEligibleCard(card, settings.excludeUntradeableCards !== false) && matchesLeagueFilter(card, settings.leagueFilter)).length} карт
                       </button>
                     </div>
                   </div>

@@ -620,6 +620,27 @@ export interface CardImpactPreview {
   projectedResult: OptimalSquadResult;
 }
 
+/** Режим фильтрации пула по лигам */
+export type LeagueFilterMode = 'all' | 'custom';
+
+/** Готовый пресет фильтра пула по лигам */
+export type LeagueFilterPresetId =
+  | 'all'
+  | 'top5_men_icons'
+  | 'top5_men'
+  | 'all_men_icons'
+  | 'custom';
+
+/** Компактная конфигурация фильтра пула по лигам и Кумирам */
+export interface LeagueFilterConfig {
+  mode: LeagueFilterMode;
+  presetId: LeagueFilterPresetId;
+  /** Разрешённые числовые EA leagueId (futdbLeagueId), используются когда mode === 'custom' */
+  selectedLeagueIds: number[];
+  /** Включать ли Кумиров (Icons) поверх выбранных лиг */
+  includeIcons: boolean;
+}
+
 /** Фильтры генерации пака драфта */
 export interface DraftPackFilters {
   /** GG — основной критерий; цена используется только до импорта GG-файла. */
@@ -628,6 +649,8 @@ export interface DraftPackFilters {
   /** Карты на досках последних четырёх завершённых запусков, от старого к новому. */
   recentSessionCardIds?: readonly (readonly string[])[];
   excludeUntradeableCards?: boolean;
+  /** Фильтр пула по лигам и Кумирам (пресеты и ручной мультиселект) */
+  leagueFilter?: LeagueFilterConfig;
   leagues?: string[];
   nations?: string[];
   clubs?: string[];
@@ -746,6 +769,10 @@ export interface DraftSettings {
   ggTierGrading?: import('./engine/ggTierGrading').GgTierGrading;
   tierCriteria?: 'GG_RATING' | 'PRICE';
   excludeUntradeableCards?: boolean;
+  /** Фильтр пула по лигам и Кумирам */
+  leagueFilter?: LeagueFilterConfig;
+  /** Короткая текстовая метка активного пула лиг (передаётся в publicSnapshot вместо массива ID) */
+  poolLabel?: string;
   /** Целевая доля спецкарт при создании раундов. */
   specialCardsSharePercent?: number;
   formationId: FormationId;

@@ -402,6 +402,15 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               БАН СХЕМ · ОСТАЛОСЬ {remainingCount} ИЗ {totalPool}
             </span>
 
+            {draft.settings.poolLabel && draft.settings.poolLabel !== 'Все лиги' && (
+              <span
+                title={`Активный пул лиг: ${draft.settings.poolLabel}`}
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-bold text-sky-100"
+              >
+                Пул: {draft.settings.poolLabel}
+              </span>
+            )}
+
             {isCompleted && winnerId ? (
               <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/75 bg-emerald-500/25 px-3 py-1 text-xs font-black uppercase tracking-wider text-emerald-100 shadow-[0_0_20px_-4px_rgba(16,185,129,0.55)]">
                 <Sparkles className="h-3.5 w-3.5 text-emerald-300" />

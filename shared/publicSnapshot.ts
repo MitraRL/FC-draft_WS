@@ -1,6 +1,7 @@
 import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
 import { findOptimalSquadChemistry, getCardChemistryType } from './engine/chemistryEngine';
 import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide, getPlayerAllCards } from './engine/draftEngine';
+import { formatLeaguePoolLabel, isLeagueFilterActive } from './engine/leagueFilter';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
 import { getSpecialDynamicImageUrl } from './specialCardDetails';
@@ -55,6 +56,8 @@ export interface PublicLobbySnapshot {
   hostName: string;
   guestName: string | null;
   participants: PublicLobbyParticipantSummary[];
+  /** Короткая текстовая метка активного пула лиг (без массива ID, чтобы снапшот оставался < 50 КБ) */
+  poolLabel?: string;
   settings: DraftSettings;
 }
 
@@ -105,6 +108,8 @@ export interface PublicActiveDraftSnapshot {
   isPaused: boolean;
   formationId: FormationId;
   formationVeto?: FormationVetoState | null;
+  /** Короткая текстовая метка активного пула лиг */
+  poolLabel?: string;
   currentRoundIndex: number;
   currentStepIndex: number;
   currentTurn: TurnStep | null;
@@ -316,7 +321,18 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
   return compact;
 }
 
+function resolvePublicPoolLabel(settings: DraftSettings): string | undefined {
+  if (typeof settings.poolLabel === 'string' && settings.poolLabel.trim().length > 0) {
+    return settings.poolLabel.trim();
+  }
+  if (isLeagueFilterActive(settings.leagueFilter)) {
+    return formatLeaguePoolLabel(settings.leagueFilter);
+  }
+  return undefined;
+}
+
 function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
+  const poolLabel = resolvePublicPoolLabel(settings);
   return {
     formationId: settings.formationId,
     formationSelectionMode: settings.formationSelectionMode === 'veto' ? 'veto' : 'fixed',
@@ -345,6 +361,7 @@ function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
     tierCriteria: settings.tierCriteria,
     excludeUntradeableCards: settings.excludeUntradeableCards,
     specialCardsSharePercent: settings.specialCardsSharePercent,
+    ...(poolLabel ? { poolLabel } : {}),
   };
 }
 
@@ -419,6 +436,7 @@ export function buildPublicDraftSnapshot(
 
   const fallbackSettings = draft?.settings ?? DEFAULT_DRAFT_SETTINGS;
   const lobbyInput = options.lobby;
+  const lobbyPoolLabel = resolvePublicPoolLabel(lobbyInput?.settings ?? fallbackSettings);
   const publicLobby: PublicLobbySnapshot = lobbyInput
     ? {
         controlMode: lobbyInput.controlMode,
@@ -437,6 +455,7 @@ export function buildPublicDraftSnapshot(
             ready: p.ready,
             connected: p.connected,
           })),
+        ...(lobbyPoolLabel ? { poolLabel: lobbyPoolLabel } : {}),
         settings: sanitizePublicSettings(lobbyInput.settings),
       }
     : {
@@ -461,6 +480,7 @@ export function buildPublicDraftSnapshot(
             connected: true,
           },
         ],
+        ...(lobbyPoolLabel ? { poolLabel: lobbyPoolLabel } : {}),
         settings: sanitizePublicSettings(fallbackSettings),
       };
 
@@ -547,6 +567,7 @@ export function buildPublicDraftSnapshot(
       }
     : null;
 
+  const draftPoolLabel = resolvePublicPoolLabel(draft.settings) ?? lobbyPoolLabel;
   const publicDraft: PublicActiveDraftSnapshot = {
     id: draft.id,
     createdAt: draft.createdAt,
@@ -556,6 +577,7 @@ export function buildPublicDraftSnapshot(
     isPaused: draft.isPaused,
     formationId: draft.formation.id,
     ...(serializedVeto ? { formationVeto: serializedVeto } : {}),
+    ...(draftPoolLabel ? { poolLabel: draftPoolLabel } : {}),
     currentRoundIndex: draft.currentRoundIndex,
     currentStepIndex: draft.currentStepIndex,
     currentTurn: isFormationVeto ? null : draft.currentTurn ? { ...draft.currentTurn } : null,
@@ -626,9 +648,14 @@ export function hydratePublicSnapshotToRoomSnapshot(
   localNow = Date.now(),
   clockOffsetMs = 0,
 ): RoomSnapshot {
+  const hydratedPoolLabel =
+    snapshot.draft?.poolLabel ??
+    snapshot.lobby?.poolLabel ??
+    snapshot.lobby?.settings?.poolLabel;
   const safeSettings: DraftSettings = {
     ...DEFAULT_DRAFT_SETTINGS,
     ...(snapshot.lobby?.settings ?? {}),
+    ...(hydratedPoolLabel ? { poolLabel: hydratedPoolLabel } : {}),
     appMode: 'ONLINE',
   };
   const safeFormationId: FormationId =

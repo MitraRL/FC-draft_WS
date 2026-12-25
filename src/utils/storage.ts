@@ -1,4 +1,5 @@
 import { normalizeGgTierGrading } from '@shared/engine/ggTierGrading';
+import { formatLeaguePoolLabel, normalizeLeagueFilter } from '@shared/engine/leagueFilter';
 import { FORMATIONS, normalizeVetoPoolSize } from '@shared/formations';
 import {
   DEFAULT_OVR_TIER_THRESHOLDS,
@@ -1032,10 +1033,17 @@ export function mergeDraftSettings(
     partial.formationVetoFirstBan === 'RANDOM'
       ? partial.formationVetoFirstBan
       : (base.formationVetoFirstBan ?? 'RANDOM');
+  const leagueFilter = normalizeLeagueFilter(partial.leagueFilter ?? base.leagueFilter);
+  const poolLabel =
+    partial.poolLabel ??
+    (partial.leagueFilter ? formatLeaguePoolLabel(leagueFilter) : base.poolLabel) ??
+    formatLeaguePoolLabel(leagueFilter);
   return {
     ...base,
     ...partial,
     ggTierGrading: normalizeGgTierGrading(partial.ggTierGrading ?? base.ggTierGrading),
+    leagueFilter,
+    poolLabel,
     formationSelectionMode,
     formationVetoPoolSize,
     formationVetoFirstBan,

@@ -11,6 +11,11 @@ import {
 } from '../tierEngine';
 import { isForbiddenLegacyCard } from '../validateCardsDb';
 import { normalizeGgTierGrading, ggBuckets, ggTierLookup, type GgTierGrading } from '../engine/ggTierGrading';
+import {
+  filterCardsByLeagueConfig,
+  isLeagueFilterActive,
+  matchesLeagueFilter,
+} from '../engine/leagueFilter';
 import { getCardEffectiveGgr, stampCardEffectiveGgr } from '../engine/positionalGgr';
 import { isMarketEligibleCard } from '../marketEligibility';
 import {
@@ -298,6 +303,9 @@ function matchesFilters(card: DraftCard, filters?: DraftPackFilters): boolean {
   if (!isMarketEligibleCard(card, filters?.excludeUntradeableCards !== false)) return false;
   if (!filters) {
     return true;
+  }
+  if (filters.leagueFilter && !matchesLeagueFilter(card, filters.leagueFilter)) {
+    return false;
   }
   if (filters.includeIcons === false && card.cardType === 'ICON') {
     return false;
@@ -614,18 +622,37 @@ export function buildPositionTierMap(
   cards: readonly DraftCard[],
   byGg = cards.some((card) => card.ggRating != null),
   grading?: GgTierGrading,
+  adaptThresholdsForFilteredPool = false,
 ): Map<Position, Map<string, TierCost>> {
   const result = new Map<Position, Map<string, TierCost>>();
   const positions = new Set(cards.flatMap((card) => card.positions));
+  const normalizedGrading = normalizeGgTierGrading(grading);
   for (const position of positions) {
     if (byGg) {
       const tiers = new Map<string, TierCost>();
-      ggBuckets(
-        cards.filter((card) => card.positions.includes(position)),
-        grading,
+      const positionPool = cards.filter((card) => card.positions.includes(position));
+      let buckets = ggBuckets(
+        positionPool,
+        normalizedGrading,
         position === 'GK',
         [position],
-      ).forEach((bucket, index) => {
+      );
+      // При активном фильтре по лигам (например, 1–2 лиги или не-топ лиги)
+      // фиксированные глобальные пороги могут оставлять верхние/нижние тиры пустыми —
+      // в таком случае пересчитываем тиры процентилями строго от отфильтрованного пула.
+      if (adaptThresholdsForFilteredPool && normalizedGrading.mode === 'THRESHOLDS') {
+        const emptyBuckets = buckets.filter((b) => b.length === 0).length;
+        const uniqueInPos = new Set(positionPool.map((c) => c.basePlayerId)).size;
+        if (uniqueInPos >= 12 && (emptyBuckets >= 2 || buckets[0]!.length < 3 || buckets[5]!.length < 3)) {
+          buckets = ggBuckets(
+            positionPool,
+            { ...normalizedGrading, mode: 'PERCENTILES' },
+            position === 'GK',
+            [position],
+          );
+        }
+      }
+      buckets.forEach((bucket, index) => {
         for (const card of bucket) tiers.set(card.id, TIER_COSTS[index]!);
       });
       result.set(position, tiers);
@@ -708,20 +735,30 @@ export function generateDraftPack(
     throw new Error('В базе нет доступных для драфта карт с подтверждённой рыночной ценой.');
   }
   const pricedSource = safeSource75.length > 0 ? safeSource75 : MOCK_CARDS;
-  const useGg = filters?.tierCriteria !== 'PRICE' &&
-    pricedSource.some((card) => typeof card.ggRating === 'number' && card.ggRating > 0);
-  const baseSource = useGg
-    ? pricedSource.filter((card) => typeof card.ggRating === 'number' && card.ggRating > 0)
+  const leagueFilterActive = isLeagueFilterActive(filters?.leagueFilter);
+  const leagueScopedPriced = leagueFilterActive
+    ? filterCardsByLeagueConfig(pricedSource, filters?.leagueFilter)
     : pricedSource;
+  if (leagueFilterActive && leagueScopedPriced.length === 0) {
+    throw new Error('В выбранных лигах нет доступных для драфта карт.');
+  }
+  const useGg = filters?.tierCriteria !== 'PRICE' &&
+    leagueScopedPriced.some((card) => typeof card.ggRating === 'number' && card.ggRating > 0);
+  const baseSource = useGg
+    ? leagueScopedPriced.filter((card) => typeof card.ggRating === 'number' && card.ggRating > 0)
+    : leagueScopedPriced;
   const filteredPool = baseSource.filter((card) => matchesFilters(card, filters) &&
     (!useGg || (typeof card.ggRating === 'number' && card.ggRating > 0)));
+  if (leagueFilterActive && filteredPool.length === 0) {
+    throw new Error('В выбранных лигах и фильтрах нет подходящих карт для драфта.');
+  }
   const activePool = filteredPool.length > 0 ? filteredPool : [...baseSource];
   if (useGg && filteredPool.length === 0) {
     throw new Error('В текущих фильтрах нет карт с реальным GG-рейтингом.');
   }
   const grading = normalizeGgTierGrading(filters?.ggTierGrading);
   const positionTierMap = useGg || activePool.some((card) => card.metadataSource === 'LOCAL_DUMP')
-    ? buildPositionTierMap(activePool, useGg, grading)
+    ? buildPositionTierMap(activePool, useGg, grading, leagueFilterActive)
     : null;
 
   const globallyUsedCardIds = new Set<string>();
@@ -1002,14 +1039,25 @@ export function generateDraftPack(
     });
   }
 
-  // Пул Ящика Пандоры оценивается динамически по позициям активной схемы (без статичного глобального tierCost)
+  // Пул Ящика Пандоры оценивается динамически по позициям активной схемы от уже отфильтрованного пула
   const formationPositions = Array.from(
     new Set([
       ...formation.slots.map((s) => s.position),
       ...(secondaryFormation ? secondaryFormation.slots.map((s) => s.position) : []),
     ]),
   );
-  const ggCosts = useGg ? ggTierLookup(activePool, filters?.ggTierGrading, formationPositions) : null;
+  const pandoraGrading =
+    leagueFilterActive && grading.mode === 'THRESHOLDS'
+      ? (() => {
+          const check = ggBuckets(activePool, grading, false, formationPositions);
+          const goodCount = check[0]!.length + check[1]!.length + check[2]!.length;
+          const weakCount = check[3]!.length + check[4]!.length + check[5]!.length;
+          return goodCount < 10 || weakCount < 10
+            ? { ...grading, mode: 'PERCENTILES' as const }
+            : grading;
+        })()
+      : grading;
+  const ggCosts = useGg ? ggTierLookup(activePool, pandoraGrading, formationPositions) : null;
   const pandoraCards = ggCosts
     ? activePool
         .filter((card) => ggCosts.has(card.id))
