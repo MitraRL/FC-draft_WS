@@ -578,6 +578,8 @@ export interface FutCardProps {
   pickedBySide?: PlayerSide;
   /** Подпись причины блокировки (для tooltip / aria) */
   disabledReason?: string;
+  /** Короткая метка поверх замка (например, «Резерв» или «Только за 1») */
+  lockLabel?: string;
   onClick?: () => void;
   onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
   onMouseLeave?: () => void;
@@ -593,6 +595,7 @@ export function FutCard({
   highlightLinks,
   pickedBySide,
   disabledReason,
+  lockLabel,
   onClick,
   onMouseEnter,
   onMouseLeave,
@@ -775,7 +778,7 @@ export function FutCard({
           </span>
         )}
         {isLocked && !owner && (
-          <span className="fc-card__lock"><Lock aria-label="Недоступна" /></span>
+          <span className={`fc-card__lock ${lockLabel ? 'fc-card__lock--labeled' : ''}`}><Lock aria-label="Недоступна" />{lockLabel && <span>{lockLabel}</span>}</span>
         )}
         {chemistry !== undefined && (
           <div className={`fc-card__chemistry ${inPosition ? '' : 'fc-card__chemistry--out'}`} title={`Сыгранность: ${chemistry}/3`}>
