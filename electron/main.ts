@@ -267,13 +267,37 @@ function registerCardImageProtocol(): void {
   });
 }
 
+function resolveWindowIconPath(): string | undefined {
+  const projectRoot = path.join(__dirname, '..');
+  const iconNames =
+    process.platform === 'win32' ? ['icon.ico', 'icon.png'] : ['icon.png', 'icon.ico'];
+  const searchDirs = [
+    process.resourcesPath,
+    path.join(projectRoot, 'build'),
+    path.join(app.getAppPath(), 'build'),
+    path.join(process.cwd(), 'build'),
+  ];
+  for (const dir of searchDirs) {
+    if (!dir) continue;
+    for (const name of iconNames) {
+      const candidate = path.join(dir, name);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
 function createMainWindow(): BrowserWindow {
+  const windowIcon = resolveWindowIconPath();
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1200,
     minHeight: 700,
     title: 'EA FC 27 Fantasy Draft',
+    ...(windowIcon ? { icon: windowIcon } : {}),
     backgroundColor: '#080c16',
     autoHideMenuBar: true,
     webPreferences: {
@@ -651,6 +675,9 @@ function registerIpcHandlers(): void {
 }
 
 app.setName('EA FC 27 Fantasy Draft');
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.eafc27.fantasydraft');
+}
 
 void app.whenReady().then(() => {
   registerCardImageProtocol();
