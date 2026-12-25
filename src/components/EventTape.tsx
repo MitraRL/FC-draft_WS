@@ -9,8 +9,10 @@ export interface EventTapeProps {
 }
 
 /**
- * Шкала очерёдности ходов раунда (горизонтальная для broadcast-шапки или вертикальная).
- * Пилюли цвета стороны с ✕ (бан) и ✓ (пик); пройденные приглушены, активный ход подсвечен.
+ * Крупная высококонтрастная шкала очерёдности ходов раунда.
+ * - Будущие ходы: заметная цветная заливка стороны (~30%), чёткая рамка 2px и яркая белая иконка;
+ * - Активный ход: сплошная заливка, контрастная жирная иконка, scale(1.1) и свечение;
+ * - Пройденные ходы: хорошо различимая история (~42% непрозрачности с оттенком стороны).
  */
 export function EventTape({
   steps,
@@ -24,7 +26,7 @@ export function EventTape({
     <div
       className={
         isHorizontal
-          ? 'inline-flex items-center gap-1 rounded-xl border border-white/10 bg-slate-950/75 px-2 py-1 backdrop-blur-xl'
+          ? 'inline-flex items-center rounded-xl border border-white/15 bg-slate-950/75 px-2 py-1 backdrop-blur-xl'
           : 'flex flex-col items-center justify-center gap-1 rounded-2xl border border-white/10 bg-slate-950/75 px-1.5 py-1.5 backdrop-blur-xl'
       }
       aria-label="Шкала очерёдности ходов раунда"
@@ -36,8 +38,8 @@ export function EventTape({
       <div
         className={
           isHorizontal
-            ? 'flex items-center gap-1'
-            : 'flex flex-col items-center gap-[3px]'
+            ? 'flex items-center gap-1 xl:gap-1.5'
+            : 'flex flex-col items-center gap-1'
         }
       >
         {steps.map((step, idx) => {
@@ -50,36 +52,38 @@ export function EventTape({
             isBan ? 'Бан' : step.requiredPosition ? `Пик (${step.requiredPosition})` : 'Пик'
           }`;
 
-          let pillClasses = '';
+          let tileClasses = '';
           if (isCurrent) {
-            pillClasses = isRed
-              ? 'scale-110 border-rose-300 bg-rose-500 text-white shadow-[0_0_12px_rgba(244,63,94,0.85)] ring-2 ring-rose-400/45'
-              : 'scale-110 border-sky-300 bg-sky-500 text-slate-950 shadow-[0_0_12px_rgba(56,189,248,0.85)] ring-2 ring-sky-400/45';
+            tileClasses = isRed
+              ? 'z-10 scale-110 border-2 border-rose-100 bg-rose-500 text-white shadow-[0_0_16px_rgba(244,63,94,0.95)] ring-2 ring-rose-400/60'
+              : 'z-10 scale-110 border-2 border-sky-100 bg-sky-500 text-slate-950 shadow-[0_0_16px_rgba(56,189,248,0.95)] ring-2 ring-sky-400/60';
           } else if (isCompleted) {
-            pillClasses = isRed
-              ? 'border-rose-500/20 bg-rose-500/12 text-rose-300/45 opacity-50'
-              : 'border-sky-500/20 bg-sky-500/12 text-sky-300/45 opacity-50';
+            tileClasses = isRed
+              ? 'border-2 border-rose-400/55 bg-rose-500/25 text-rose-100 opacity-[0.42]'
+              : 'border-2 border-sky-400/55 bg-sky-500/25 text-sky-100 opacity-[0.42]';
           } else {
-            pillClasses = isRed
-              ? 'border-rose-500/40 bg-rose-500/12 text-rose-300'
-              : 'border-sky-500/40 bg-sky-500/12 text-sky-300';
+            tileClasses = isRed
+              ? 'border-2 border-rose-400/85 bg-rose-500/30 text-white'
+              : 'border-2 border-sky-400/85 bg-sky-500/30 text-white';
           }
 
           return (
             <div
               key={`${step.roundIndex}-${step.stepIndex}`}
               title={tooltip}
-              className={`relative flex items-center justify-center rounded-md border font-black transition-all ${
-                isHorizontal ? 'h-[20px] min-w-[20px] px-1 text-[9px]' : 'h-[18px] w-[18px] text-[9px]'
-              } ${pillClasses}`}
+              className={`relative flex items-center justify-center rounded-lg font-black transition-all ${
+                isHorizontal
+                  ? 'h-[30px] w-[30px] xl:h-[32px] xl:w-[34px] 2xl:h-[34px] 2xl:w-[38px]'
+                  : 'h-[26px] w-[26px]'
+              } ${tileClasses}`}
             >
               {isBan ? (
-                <X className="h-2.5 w-2.5 stroke-[3]" />
+                <X className="h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]" />
               ) : (
-                <Check className="h-2.5 w-2.5 stroke-[3]" />
+                <Check className="h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]" />
               )}
               {step.requiredPosition === 'GK' && (
-                <span className="pointer-events-none ml-0.5 text-[7px] font-black leading-none tracking-tight opacity-95">
+                <span className="pointer-events-none absolute -bottom-1 -right-1 rounded bg-amber-400 px-[3px] py-[0.5px] text-[7px] font-black leading-none tracking-tight text-slate-950 shadow-sm">
                   GK
                 </span>
               )}

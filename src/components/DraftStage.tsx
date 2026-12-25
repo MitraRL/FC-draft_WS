@@ -1027,11 +1027,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       }}
     >
       <div className="draft-broadcast-shell">
-        {/* ==================== 1. КОМПАКТНАЯ 1-СТРОЧНАЯ ВЕЩАТЕЛЬНАЯ ШАПКА (~38px) ==================== */}
-        <header className="flex min-h-[38px] flex-wrap items-center justify-between gap-1.5 rounded-xl border border-white/[0.09] bg-[#0c1222]/88 px-2.5 py-1 backdrop-blur-xl lg:h-[38px] lg:flex-nowrap">
-          {/* Слева: Раунд + статус хода/дебаффа + шкала ходов */}
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/12 bg-slate-950/80 px-2 py-0.5 text-[11px] font-black uppercase tracking-wider text-slate-100 draft-tabular">
+        {/* ==================== 1. ВЕЩАТЕЛЬНАЯ ШАПКА (~48px) С КРУПНОЙ ШКАЛОЙ ХОДОВ ПО ЦЕНТРУ ==================== */}
+        <header className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-[#0c1222]/90 px-3 py-1 backdrop-blur-xl lg:h-[48px] lg:flex-nowrap">
+          {/* Слева: Раунд + крупный статус хода / дебаффа */}
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-slate-950/85 px-2.5 py-1 text-xs font-black uppercase tracking-wider text-slate-100 draft-tabular xl:text-[13px]">
               <span>
                 Р{currentRound.roundNumber}/{draft.rounds.length}
               </span>
@@ -1043,7 +1043,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             <span
               role="status"
               title={topTurnStatus.title}
-              className={`inline-flex max-w-[260px] shrink-0 items-center truncate rounded-lg border px-2 py-0.5 text-[11px] font-black uppercase tracking-wide ${topTurnStatus.accent}`}
+              className={`inline-flex max-w-[270px] shrink-0 items-center truncate rounded-lg border px-2.5 py-1 text-xs font-black uppercase tracking-wide xl:text-[13px] ${topTurnStatus.accent}`}
             >
               <span className="truncate">{topTurnStatus.text}</span>
             </span>
@@ -1055,12 +1055,15 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               activePickBudgetCap < 15 && (
                 <span
                   title={`После текущего хода останется ещё ${activePickRemainingAfter} пик(а/ов) минимум по 1 PT`}
-                  className="hidden shrink-0 rounded-lg border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-200 xl:inline-flex"
+                  className="hidden shrink-0 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[11px] font-extrabold text-amber-200 2xl:inline-flex"
                 >
                   Резерв ≤{activePickBudgetCap}
                 </span>
               )}
+          </div>
 
+          {/* По центру свободного пространства: крупная читаемая линия очерёдности ходов */}
+          <div className="flex min-w-0 flex-1 items-center justify-center gap-2">
             <EventTape
               orientation="horizontal"
               steps={currentRound.turnTape}
@@ -1069,14 +1072,14 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             />
 
             {draft.status === 'FINISHED' && (
-              <div className="flex shrink-0 items-center gap-1">
+              <div className="flex shrink-0 items-center gap-1.5">
                 {onOpenSummary && (
                   <button
                     type="button"
                     onClick={onOpenSummary}
-                    className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2 py-0.5 text-[11px] font-black text-slate-950 transition hover:bg-amber-300"
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 text-xs font-black text-slate-950 transition hover:bg-amber-300"
                   >
-                    <Trophy className="h-3 w-3" />
+                    <Trophy className="h-3.5 w-3.5" />
                     Итоги
                   </button>
                 )}
@@ -1084,7 +1087,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                   <button
                     type="button"
                     onClick={() => void session.returnToLobby()}
-                    className="rounded-lg bg-emerald-400 px-2 py-0.5 text-[11px] font-black text-slate-950 transition hover:bg-emerald-300"
+                    className="rounded-lg bg-emerald-400 px-2.5 py-1 text-xs font-black text-slate-950 transition hover:bg-emerald-300"
                   >
                     Новый
                   </button>
@@ -1094,7 +1097,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           </div>
 
           {/* Справа: Вебки/OBS + компактные контролы */}
-          <div className="flex shrink-0 items-center justify-end gap-1">
+          <div className="flex shrink-0 items-center justify-end gap-1.5">
             <button
               type="button"
               onClick={handleToggleObsWebcams}

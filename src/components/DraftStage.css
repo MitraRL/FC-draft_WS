@@ -44,8 +44,8 @@
   --board-tier-count: 6;
   --board-card-gap: clamp(5px, 0.55vw, 10px);
   --board-badge-w: clamp(32px, 2.15vw, 40px);
-  /* 38-40px top bar + 12px outer pad + 6px shell gap + 8px board pad + ~16px row gaps = ~82px */
-  --board-row-h: calc((100dvh - 82px) / var(--board-tier-count));
+  /* 48px top bar + 12px outer pad + 6px shell gap + 8px board pad + ~16px row gaps = ~92px */
+  --board-row-h: calc((100dvh - 92px) / var(--board-tier-count));
   /* Pure FC shield ratio (462 / 344 = 1.343) fills ~93-95% of each row height */
   --board-card-w: clamp(
     64px,
@@ -210,7 +210,7 @@
 .draft-webcam-frame {
   position: relative;
   width: 100%;
-  height: min(56.25cqw, 27.6dvh);
+  height: min(56.25cqw, 27.2dvh);
   min-height: 158px;
   max-height: 312px;
   overflow: hidden;
