@@ -34,7 +34,9 @@ import {
 import { MOCK_CARDS, generateDraftPack } from '@shared/data/mockCards';
 import { STAGE_WIN_BONUS_PTS } from '@shared/engine/draftEngine';
 import { matchesLeagueFilter } from '@shared/engine/leagueFilter';
+import { matchesPaceFilter } from '@shared/engine/paceFilter';
 import { LeagueFilterPanel } from './LeagueFilterPanel';
+import { PaceFilterPanel } from './PaceFilterPanel';
 import {
   FORMATION_LIST,
   getAvailableVetoPoolSizes,
@@ -582,6 +584,7 @@ export function SettingsStudio({
         if (card.ovr < HARD_MIN_OVR) return false;
         if (settings.excludeUntradeableCards !== false && !isMarketEligibleCard(card)) return false;
         if (!matchesLeagueFilter(card, settings.leagueFilter)) return false;
+        if (!matchesPaceFilter(card, settings.paceFilter?.minPace)) return false;
         if (!q) return true;
         const normName = card.name
           .normalize('NFKD')
@@ -600,17 +603,18 @@ export function SettingsStudio({
       })
       .sort((a, b) => sortByGg ? (b.ggRating ?? -1) - (a.ggRating ?? -1) : 0)
       .slice(0, 60);
-  }, [cardDatabase, pickerSearch, sortByGg, settings.excludeUntradeableCards, settings.leagueFilter]);
+  }, [cardDatabase, pickerSearch, sortByGg, settings.excludeUntradeableCards, settings.leagueFilter, settings.paceFilter?.minPace]);
 
   const ggCosts = useMemo(() => settings.tierCriteria === 'PRICE' ? null :
     ggTierLookup(
       cardDatabase.filter(
         (card) =>
           isMarketEligibleCard(card, settings.excludeUntradeableCards !== false) &&
-          matchesLeagueFilter(card, settings.leagueFilter),
+          matchesLeagueFilter(card, settings.leagueFilter) &&
+          matchesPaceFilter(card, settings.paceFilter?.minPace),
       ),
       settings.ggTierGrading,
-    ), [cardDatabase, settings.ggTierGrading, settings.tierCriteria, settings.excludeUntradeableCards, settings.leagueFilter]);
+    ), [cardDatabase, settings.ggTierGrading, settings.tierCriteria, settings.excludeUntradeableCards, settings.leagueFilter, settings.paceFilter?.minPace]);
 
   if (!open) {
     return null;
@@ -814,7 +818,9 @@ export function SettingsStudio({
       patch.redFormationId !== undefined ||
       patch.blueFormationId !== undefined;
     const packFilterChanged =
-      patch.excludeUntradeableCards !== undefined || patch.leagueFilter !== undefined;
+      patch.excludeUntradeableCards !== undefined ||
+      patch.leagueFilter !== undefined ||
+      patch.paceFilter !== undefined;
     if (formationChanged || packFilterChanged) {
       const mainFormation = next.useIndividualFormations
         ? (next.redFormationId ?? next.formationId)
@@ -837,6 +843,7 @@ export function SettingsStudio({
             tierCriteria: next.tierCriteria,
             excludeUntradeableCards: next.excludeUntradeableCards,
             leagueFilter: next.leagueFilter,
+            paceFilter: next.paceFilter,
             secondaryFormationId: secondaryFormation,
             seed: Date.now() % 1000000,
           },
@@ -900,6 +907,7 @@ export function SettingsStudio({
         tierCriteria: settings.tierCriteria,
         excludeUntradeableCards: settings.excludeUntradeableCards,
         leagueFilter: settings.leagueFilter,
+        paceFilter: settings.paceFilter,
         recentSessionCardIds: readRecentDraftSessions(),
         secondaryFormationId: secondaryFormation,
         seed: Math.floor(Math.random() * 900000) + 10000,
@@ -1478,10 +1486,11 @@ export function SettingsStudio({
           {/* ==================== ВКЛАДКА 2: СХЕМА, ПРАВИЛА И ЗВУК ==================== */}
           {activeTab === 'RULES' && (
             <div className="grid gap-4 lg:grid-cols-2">
-              <div className="lg:col-span-2">
+              <div className="space-y-3 lg:col-span-2">
                 <LeagueFilterPanel
                   cards={cardDatabase}
                   value={settings.leagueFilter}
+                  paceFilter={settings.paceFilter}
                   poolLabelOverride={settings.poolLabel}
                   formationOrVeto={
                     settings.formationSelectionMode === 'veto' ? 'veto' : settings.formationId
@@ -1491,6 +1500,21 @@ export function SettingsStudio({
                   compact
                   onChange={(nextFilter, nextLabel) =>
                     updateSettings({ leagueFilter: nextFilter, poolLabel: nextLabel })
+                  }
+                />
+                <PaceFilterPanel
+                  cards={cardDatabase}
+                  value={settings.paceFilter}
+                  paceLabelOverride={settings.paceLabel}
+                  leagueFilter={settings.leagueFilter}
+                  formationOrVeto={
+                    settings.formationSelectionMode === 'veto' ? 'veto' : settings.formationId
+                  }
+                  excludeUntradeableCards={settings.excludeUntradeableCards}
+                  readOnly={readOnly}
+                  compact
+                  onChange={(nextPace, nextLabel) =>
+                    updateSettings({ paceFilter: nextPace, paceLabel: nextLabel })
                   }
                 />
               </div>

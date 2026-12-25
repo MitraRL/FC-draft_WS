@@ -6,6 +6,15 @@ import {
   matchesLeagueFilter,
   normalizeLeagueFilter,
 } from './leagueFilter';
+import {
+  DEFAULT_PACE_FILTER,
+  formatPaceFilterBadge,
+  getEffectiveMinPaceForRound,
+  isPaceFilterActive,
+  matchesPaceFilter,
+  normalizePaceFilter,
+  normalizePaceValue,
+} from './paceFilter';
 import { getCardEffectiveGgr, stampCardEffectiveGgr } from './positionalGgr';
 import { sortRoundCardsByTierGoalkeepersFirst } from '../cardOrder';
 import { generateDraftPack } from '../data/mockCards';
@@ -58,6 +67,8 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
   excludeUntradeableCards: true,
   leagueFilter: DEFAULT_LEAGUE_FILTER,
   poolLabel: 'Все лиги',
+  paceFilter: DEFAULT_PACE_FILTER,
+  paceLabel: undefined,
   formationId: '4-2-1-3',
   formationSelectionMode: 'fixed',
   formationVetoPoolSize: getDefaultVetoPoolSize(),
@@ -576,6 +587,7 @@ function initializeDraftRoundsForFormation(params: {
   let rngState = params.rngState >>> 0;
 
   const activeLeagueFilter = filters?.leagueFilter ?? settings.leagueFilter;
+  const activePaceFilter = filters?.paceFilter ?? settings.paceFilter;
   const packMatchesLeagueFilter = (candidatePack: GeneratedDraftPack): boolean => {
     if (!isLeagueFilterActive(activeLeagueFilter)) return true;
     const selectedSet = new Set<number>(activeLeagueFilter!.selectedLeagueIds);
@@ -589,11 +601,29 @@ function initializeDraftRoundsForFormation(params: {
     }
     return true;
   };
+  const packMatchesPaceFilter = (candidatePack: GeneratedDraftPack): boolean => {
+    if (!isPaceFilterActive(activePaceFilter)) return true;
+    for (let rIdx = 0; rIdx < candidatePack.rounds.length; rIdx += 1) {
+      const roundMinPace = getEffectiveMinPaceForRound(activePaceFilter, rIdx);
+      if (roundMinPace === null) continue;
+      for (const card of candidatePack.rounds[rIdx]!.cards) {
+        if (!matchesPaceFilter(card, roundMinPace)) return false;
+      }
+    }
+    const pandoraMinPace = normalizePaceValue(activePaceFilter?.minPace);
+    if (pandoraMinPace !== null) {
+      for (const card of [...candidatePack.pandoraPool.good, ...candidatePack.pandoraPool.weak]) {
+        if (!matchesPaceFilter(card, pandoraMinPace)) return false;
+      }
+    }
+    return true;
+  };
   const packMatchesFormation = Boolean(
     inputPack &&
       inputPack.formationId === formation.id &&
       inputPack.rounds.length === formation.rounds.length &&
-      packMatchesLeagueFilter(inputPack),
+      packMatchesLeagueFilter(inputPack) &&
+      packMatchesPaceFilter(inputPack),
   );
   const pack =
     packMatchesFormation && inputPack
@@ -606,6 +636,7 @@ function initializeDraftRoundsForFormation(params: {
             tierCriteria: filters?.tierCriteria ?? settings.tierCriteria,
             excludeUntradeableCards: settings.excludeUntradeableCards,
             leagueFilter: activeLeagueFilter,
+            paceFilter: activePaceFilter,
             specialCardsSharePercent:
               filters?.specialCardsSharePercent ?? settings.specialCardsSharePercent,
             secondaryFormationId:
@@ -681,12 +712,19 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     options.settings?.leagueFilter ?? options.filters?.leagueFilter,
     options.sourceCards,
   );
+  const normalizedPaceFilter = normalizePaceFilter(
+    options.settings?.paceFilter ?? options.filters?.paceFilter,
+  );
+  const resolvedPaceLabel =
+    options.settings?.paceLabel ?? (formatPaceFilterBadge(normalizedPaceFilter) ?? undefined);
   const settings: DraftSettings = normalizeDraftFormationSettings({
     ...DEFAULT_DRAFT_SETTINGS,
     ...options.settings,
     ggTierGrading: normalizeGgTierGrading(options.settings?.ggTierGrading ?? options.filters?.ggTierGrading),
     leagueFilter: normalizedLeagueFilter,
     poolLabel: options.settings?.poolLabel ?? formatLeaguePoolLabel(normalizedLeagueFilter),
+    paceFilter: normalizedPaceFilter,
+    paceLabel: resolvedPaceLabel,
   });
 
   const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
@@ -1260,14 +1298,15 @@ export function canOpenPandora(
   const playerAlreadyHasGk = Object.values(player.slots).some((c) =>
     Boolean(c && c.positions.every((pos) => pos === 'GK')),
   );
-  const hasEligibleCard = state.remotePandoraAvailable ?? [...state.pandoraPool.good, ...state.pandoraPool.weak].some(
-    (card) =>
-      isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
-      matchesLeagueFilter(card, state.settings.leagueFilter) &&
-      !state.usedPandoraCardIds.includes(card.id) &&
-      !hasDuplicateBasePlayer(player, card.basePlayerId) &&
-      !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),
-  );
+  const isPandoraCandidateBase = (card: DraftCard): boolean =>
+    isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
+    matchesLeagueFilter(card, state.settings.leagueFilter) &&
+    !state.usedPandoraCardIds.includes(card.id) &&
+    !hasDuplicateBasePlayer(player, card.basePlayerId) &&
+    !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK'));
+  const hasEligibleCard =
+    state.remotePandoraAvailable ??
+    [...state.pandoraPool.good, ...state.pandoraPool.weak].some(isPandoraCandidateBase);
   if (!hasEligibleCard) {
     return {
       allowed: false,
@@ -1432,7 +1471,8 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
 
   if (!hasOnePtCard) {
     const usedOnBoardBaseIds = new Set(round.cards.map((c) => c.basePlayerId));
-    const poolCandidates = [...state.pandoraPool.weak, ...state.pandoraPool.good].filter((card) => {
+    const roundMinPace = getEffectiveMinPaceForRound(state.settings.paceFilter, state.currentRoundIndex);
+    const poolCandidatesBase = [...state.pandoraPool.weak, ...state.pandoraPool.good].filter((card) => {
       if (usedOnBoardBaseIds.has(card.basePlayerId)) return false;
       if (hasDuplicateBasePlayer(victimPlayer, card.basePlayerId)) return false;
       if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) return false;
@@ -1446,6 +1486,13 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
       if (isPureGk && hasGk) return false;
       return true;
     });
+    const paceMatchedFallback =
+      roundMinPace !== null
+        ? poolCandidatesBase.filter((card) =>
+            matchesPaceFilter(card, roundMinPace, { targetPosition: turn.requiredPosition }),
+          )
+        : poolCandidatesBase;
+    const poolCandidates = paceMatchedFallback.length > 0 ? paceMatchedFallback : poolCandidatesBase;
 
     // Сортируем кандидатов по позиционному GGR текущего раунда (выбирая действительно дешёвую 1 PT карту для этих позиций)
     const fallbackPositions = turn.requiredPosition ? [turn.requiredPosition] : round.positions;
@@ -2305,18 +2352,24 @@ function reduceDraftAction(
       const playerAlreadyHasGk = Object.values(player.slots).some((c) =>
         Boolean(c && c.positions.every((pos) => pos === 'GK')),
       );
-      const filterEligible = (pool: readonly DraftCard[]): DraftCard[] =>
+      const pandoraMinPace = normalizePaceValue(state.settings.paceFilter?.minPace);
+      const filterEligible = (pool: readonly DraftCard[], enforcePace: boolean): DraftCard[] =>
         pool.filter(
           (card) =>
             isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false) &&
             matchesLeagueFilter(card, state.settings.leagueFilter) &&
+            (!enforcePace || matchesPaceFilter(card, pandoraMinPace)) &&
             !state.usedPandoraCardIds.includes(card.id) &&
             !hasDuplicateBasePlayer(player, card.basePlayerId) &&
             !(playerAlreadyHasGk && card.positions.every((pos) => pos === 'GK')),
         );
 
-      const eligibleGood = filterEligible(state.pandoraPool.good);
-      const eligibleWeak = filterEligible(state.pandoraPool.weak);
+      let eligibleGood = filterEligible(state.pandoraPool.good, true);
+      let eligibleWeak = filterEligible(state.pandoraPool.weak, true);
+      if (eligibleGood.length === 0 && eligibleWeak.length === 0 && pandoraMinPace !== null) {
+        eligibleGood = filterEligible(state.pandoraPool.good, false);
+        eligibleWeak = filterEligible(state.pandoraPool.weak, false);
+      }
 
       const roll1 = nextDeterministicRandom(state.rngState);
       const wantsGood = roll1.value < state.settings.pandoraGoodChance;

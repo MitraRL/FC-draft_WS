@@ -16,6 +16,12 @@ import {
   isLeagueFilterActive,
   matchesLeagueFilter,
 } from '../engine/leagueFilter';
+import {
+  filterCardsByPace,
+  getCardPace,
+  getEffectiveMinPaceForRound,
+  normalizePaceValue,
+} from '../engine/paceFilter';
 import { getCardEffectiveGgr, stampCardEffectiveGgr } from '../engine/positionalGgr';
 import { isMarketEligibleCard } from '../marketEligibility';
 import {
@@ -792,9 +798,25 @@ export function generateDraftPack(
     throw new Error('В текущих фильтрах нет карт с реальным GG-рейтингом.');
   }
   const grading = normalizeGgTierGrading(filters?.ggTierGrading);
-  const positionTierMap = useGg || activePool.some((card) => card.metadataSource === 'LOCAL_DUMP')
-    ? buildPositionTierMap(activePool, useGg, grading, leagueFilterActive)
-    : null;
+  const shouldBuildPositionTierMap =
+    useGg || activePool.some((card) => card.metadataSource === 'LOCAL_DUMP');
+
+  // Кэшируем пул и карту тиров по значению roundMinPace, чтобы общие настройки скорости
+  // не пересчитывали buildPositionTierMap повторно в каждом раунде, а переопределения perRoundMinPace
+  // пересчитывали границы тиров строго внутри своего «скоростного» пула.
+  const roundPoolCache = new Map<string, { pool: DraftCard[]; tierMap: Map<Position, Map<string, TierCost>> | null }>();
+  const getRoundPoolContext = (roundMinPace: number | null) => {
+    const cacheKey = roundMinPace === null ? 'NONE' : String(roundMinPace);
+    const cached = roundPoolCache.get(cacheKey);
+    if (cached) return cached;
+    const pool = roundMinPace !== null ? filterCardsByPace(activePool, roundMinPace) : activePool;
+    const tierMap = shouldBuildPositionTierMap
+      ? buildPositionTierMap(pool, useGg, grading, leagueFilterActive || roundMinPace !== null)
+      : null;
+    const entry = { pool, tierMap };
+    roundPoolCache.set(cacheKey, entry);
+    return entry;
+  };
 
   const globallyUsedCardIds = new Set<string>();
   const rounds: DraftRoundPack[] = [];
@@ -814,6 +836,10 @@ export function generateDraftPack(
 
   for (let roundIdx = 0; roundIdx < formation.rounds.length; roundIdx += 1) {
     const roundDef = formation.rounds[roundIdx]!;
+    const roundMinPace = getEffectiveMinPaceForRound(filters?.paceFilter, roundIdx);
+    const { pool: roundPool, tierMap: positionTierMap } = getRoundPoolContext(roundMinPace);
+    const paceFilterActiveForRound = roundMinPace !== null;
+
     const extraPositions = secondaryPositionsByRound[roundIdx] ?? [];
     const mergedPositions: Position[] = [...roundDef.positions, ...extraPositions];
     const uniqueRoundPositions = Array.from(new Set(mergedPositions));
@@ -848,12 +874,12 @@ export function generateDraftPack(
       if (isFlankRound && targetPositions.length === CARDS_PER_TIER) {
         const minNeededPerSide = remainingTiersAfter * 2 + 2;
         const freeLeftCount = new Set(
-          activePool
+          roundPool
             .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && isLeftFlank(c))
             .map((c) => c.basePlayerId),
         ).size;
         const freeRightCount = new Set(
-          activePool
+          roundPool
             .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && isRightFlank(c))
             .map((c) => c.basePlayerId),
         ).size;
@@ -868,12 +894,12 @@ export function generateDraftPack(
         const wingR: Position = isWingAttackRound ? 'RW' : 'RM';
         const minNeededPerWing = remainingTiersAfter + 1;
         const freeL = new Set(
-          activePool
+          roundPool
             .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && c.positions.includes(wingL))
             .map((c) => c.basePlayerId),
         ).size;
         const freeR = new Set(
-          activePool
+          roundPool
             .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && c.positions.includes(wingR))
             .map((c) => c.basePlayerId),
         ).size;
@@ -960,12 +986,12 @@ export function generateDraftPack(
 
         const wantSpecial = prioritizeSpecials ? specialCount < specialQuota : undefined;
         let selected =
-          pickWithFallbackRole(activePool, true, true, true, wantSpecial) ??
-          pickWithFallbackRole(activePool, true, false, true, wantSpecial) ??
-          (!useGg ? pickWithFallbackRole(activePool, false, true, true, wantSpecial) : undefined) ??
-          (!useGg ? pickWithFallbackRole(activePool, false, false, true, wantSpecial) : undefined) ??
-          pickWithFallbackRole(activePool, true, true, true) ??
-          pickWithFallbackRole(activePool, true, false, true);
+          pickWithFallbackRole(roundPool, true, true, true, wantSpecial) ??
+          pickWithFallbackRole(roundPool, true, false, true, wantSpecial) ??
+          (!useGg ? pickWithFallbackRole(roundPool, false, true, true, wantSpecial) : undefined) ??
+          (!useGg ? pickWithFallbackRole(roundPool, false, false, true, wantSpecial) : undefined) ??
+          pickWithFallbackRole(roundPool, true, true, true) ??
+          pickWithFallbackRole(roundPool, true, false, true);
 
         // Если глобальный порог prevTierMinGg (от другой роли в узком пуле, например CB < min GK)
         // отсёк весь точный тир роли targetPos — разрешаем точный тир по порогу самой роли targetPos
@@ -977,17 +1003,17 @@ export function generateDraftPack(
           rolePrevMinGg > prevTierMinGg
         ) {
           selected =
-            pickWithFallbackRole(activePool, true, true, true, wantSpecial, rolePrevMinGg) ??
-            pickWithFallbackRole(activePool, true, false, true, wantSpecial, rolePrevMinGg) ??
-            pickWithFallbackRole(activePool, true, true, true, undefined, rolePrevMinGg) ??
-            pickWithFallbackRole(activePool, true, false, true, undefined, rolePrevMinGg);
+            pickWithFallbackRole(roundPool, true, true, true, wantSpecial, rolePrevMinGg) ??
+            pickWithFallbackRole(roundPool, true, false, true, wantSpecial, rolePrevMinGg) ??
+            pickWithFallbackRole(roundPool, true, true, true, undefined, rolePrevMinGg) ??
+            pickWithFallbackRole(roundPool, true, false, true, undefined, rolePrevMinGg);
         }
 
         // Если в точном тире нет свободных карт этой позиции — берём ближайший тир той же позиции
-        // (сначала <= prevTierMinGg, затем <= rolePrevMinGg, затем без потолка)
+        // с сохранением minPace (сначала <= prevTierMinGg, затем <= rolePrevMinGg, затем без потолка)
         if (!selected && useGg) {
           const pickNearestGg = (strictRole: boolean, maxGgCap: number | null): DraftCard | undefined => {
-            const candidates = activePool.filter(
+            const candidates = roundPool.filter(
               (card) =>
                 matchesPositionTarget(card, strictRole) &&
                 !roundUsedBaseIds.has(card.basePlayerId) &&
@@ -1002,7 +1028,7 @@ export function generateDraftPack(
             const lowerBound = tierIdx < thresholds.length ? thresholds[tierIdx] : undefined;
             const distance = (card: DraftCard) => {
               const eff = cardPosGg(card);
-              if (grading.mode === 'THRESHOLDS' && eff > 0 && !leagueFilterActive) {
+              if (grading.mode === 'THRESHOLDS' && eff > 0 && !leagueFilterActive && !paceFilterActiveForRound) {
                 if (lowerBound !== undefined && eff < lowerBound) return lowerBound - eff;
                 if (upperBound !== undefined && eff > upperBound) return eff - upperBound;
                 return 0;
@@ -1027,30 +1053,72 @@ export function generateDraftPack(
             (isQuotaRound && prevTierMinGg !== null ? pickNearestGg(false, null) : undefined);
         }
 
+        // Если в скоростном пуле roundPool физически не осталось карт целевой позиции targetPos —
+        // мягко ослабляем порог скорости вниз строго внутри activePool (лиги не нарушаются!), беря самых быстрых
+        if (!selected && paceFilterActiveForRound) {
+          const pickFastestBelowThreshold = (predicate: (c: DraftCard) => boolean): DraftCard | undefined => {
+            const candidates = activePool.filter(
+              (card) => !roundUsedBaseIds.has(card.basePlayerId) && predicate(card),
+            );
+            if (candidates.length === 0) return undefined;
+            candidates.sort(
+              (a, b) =>
+                (getCardPace(b) ?? -1) - (getCardPace(a) ?? -1) ||
+                cardPosGg(b) - cardPosGg(a) ||
+                b.ovr - a.ovr,
+            );
+            return candidates[0];
+          };
+          selected =
+            pickFastestBelowThreshold((c) => matchesPositionTarget(c, isQuotaRound)) ??
+            (isQuotaRound ? pickFastestBelowThreshold((c) => matchesPositionTarget(c, false)) : undefined);
+        }
+
         // Безопасный фоллбэк только если сама позиция targetPos в узком пуле полностью исчерпана
         if (!selected && useGg) {
-          const available = activePool.filter((card) => !roundUsedBaseIds.has(card.basePlayerId));
-          const compatible = available.filter((card) =>
-            isFlankRound
-              ? isLeftFlank(card) || isRightFlank(card)
-              : card.positions.some((p) => mergedPositions.includes(p)),
-          );
-          if (compatible.length === 0) {
+          const pickCompatibleFrom = (pool: readonly DraftCard[], preferFastest: boolean): DraftCard | undefined => {
+            const available = pool.filter((card) => !roundUsedBaseIds.has(card.basePlayerId));
+            const compatible = available.filter((card) =>
+              isFlankRound
+                ? isLeftFlank(card) || isRightFlank(card)
+                : card.positions.some((p) => mergedPositions.includes(p)),
+            );
+            if (compatible.length === 0) return undefined;
+            if (preferFastest) {
+              compatible.sort(
+                (a, b) =>
+                  (getCardPace(b) ?? -1) - (getCardPace(a) ?? -1) ||
+                  (getCardEffectiveGgr(b, mergedPositions) ?? -1) - (getCardEffectiveGgr(a, mergedPositions) ?? -1),
+              );
+              return compatible[0];
+            }
+            const evalFallback = (card: DraftCard) => getCardEffectiveGgr(card, mergedPositions) ?? -1;
+            const capped =
+              prevTierMinGg !== null
+                ? compatible.filter((card) => evalFallback(card) <= prevTierMinGg!)
+                : compatible;
+            return pickWeightedCard(capped.length > 0 ? capped : compatible, rng, recentSessions);
+          };
+
+          selected =
+            pickCompatibleFrom(roundPool, false) ??
+            (paceFilterActiveForRound ? pickCompatibleFrom(activePool, true) : undefined);
+          if (!selected) {
             throw new Error('В раунде меньше 30 доступных игроков подходящих позиций.');
           }
-          const evalFallback = (card: DraftCard) => getCardEffectiveGgr(card, mergedPositions) ?? -1;
-          const capped =
-            prevTierMinGg !== null
-              ? compatible.filter((card) => evalFallback(card) <= prevTierMinGg!)
-              : compatible;
-          selected = pickWeightedCard(capped.length > 0 ? capped : compatible, rng, recentSessions);
+        }
+        if (!selected && roundPool !== activePool) {
+          selected = pickWithFallbackRole(activePool, false, true, true);
         }
         if (!selected && activePool !== baseSource) {
           selected = pickWithFallbackRole(baseSource, true, true, true);
         }
 
         if (!selected) {
-          selected = pickWithFallbackRole(activePool, false, true, true);
+          selected = pickWithFallbackRole(roundPool, false, true, true);
+        }
+        if (!selected && roundPool !== activePool) {
+          selected = pickWithFallbackRole(activePool, false, false, true);
         }
         if (!selected && activePool !== baseSource) {
           selected = pickWithFallbackRole(baseSource, false, true, true);
@@ -1152,17 +1220,24 @@ export function generateDraftPack(
     });
   }
 
-  // Пул Ящика Пандоры оценивается динамически по позициям активной схемы от уже отфильтрованного пула
+  // Пул Ящика Пандоры оценивается динамически по позициям активной схемы от уже отфильтрованного пула (лиги + общий minPace, кроме GK)
   const formationPositions = Array.from(
     new Set([
       ...formation.slots.map((s) => s.position),
       ...(secondaryFormation ? secondaryFormation.slots.map((s) => s.position) : []),
     ]),
   );
+  const pandoraMinPace = normalizePaceValue(filters?.paceFilter?.minPace);
+  const paceScopedPandoraPool =
+    pandoraMinPace !== null ? filterCardsByPace(activePool, pandoraMinPace) : activePool;
+  const pandoraSourcePool =
+    paceScopedPandoraPool.length >= 10
+      ? paceScopedPandoraPool
+      : [...activePool].sort((a, b) => (getCardPace(b) ?? 99) - (getCardPace(a) ?? 99));
   const pandoraGrading =
-    leagueFilterActive && grading.mode === 'THRESHOLDS'
+    (leagueFilterActive || pandoraMinPace !== null) && grading.mode === 'THRESHOLDS'
       ? (() => {
-          const check = ggBuckets(activePool, grading, false, formationPositions);
+          const check = ggBuckets(pandoraSourcePool, grading, false, formationPositions);
           const goodCount = check[0]!.length + check[1]!.length + check[2]!.length;
           const weakCount = check[3]!.length + check[4]!.length + check[5]!.length;
           return goodCount < 10 || weakCount < 10
@@ -1170,9 +1245,9 @@ export function generateDraftPack(
             : grading;
         })()
       : grading;
-  const ggCosts = useGg ? ggTierLookup(activePool, pandoraGrading, formationPositions) : null;
+  const ggCosts = useGg ? ggTierLookup(pandoraSourcePool, pandoraGrading, formationPositions) : null;
   const pandoraCards = ggCosts
-    ? activePool
+    ? pandoraSourcePool
         .filter((card) => ggCosts.has(card.id))
         .map((card) =>
           stampCardEffectiveGgr(
@@ -1180,7 +1255,7 @@ export function generateDraftPack(
             formationPositions,
           ),
         )
-    : activePool;
+    : pandoraSourcePool;
   const buildPandoraSubset = (predicate: (c: DraftCard) => boolean, tag: string): DraftCard[] => {
     const unusedAll = pandoraCards.filter(
       (c) => c.ovr >= HARD_MIN_OVR && predicate(c) && !globallyUsedCardIds.has(c.id),

@@ -29,11 +29,13 @@ import {
   type FormationId,
   type LeagueFilterConfig,
   type LeagueFilterPresetId,
+  type PaceFilterConfig,
 } from '@shared/types';
 
 export interface LeagueFilterPanelProps {
   cards: readonly DraftCard[];
   value?: LeagueFilterConfig;
+  paceFilter?: PaceFilterConfig;
   poolLabelOverride?: string;
   formationOrVeto?: FormationId | 'veto';
   excludeUntradeableCards?: boolean;
@@ -51,6 +53,7 @@ const numberFmt = new Intl.NumberFormat('ru-RU');
 export function LeagueFilterPanel({
   cards,
   value,
+  paceFilter,
   poolLabelOverride,
   formationOrVeto,
   excludeUntradeableCards = true,
@@ -83,8 +86,9 @@ export function LeagueFilterPanel({
       evaluateLeaguePool(cards, filter, {
         formationOrVeto,
         excludeUntradeableCards,
+        paceFilter,
       }),
-    [cards, excludeUntradeableCards, filter, formationOrVeto],
+    [cards, excludeUntradeableCards, filter, formationOrVeto, paceFilter],
   );
 
   const activePoolLabel = useMemo(

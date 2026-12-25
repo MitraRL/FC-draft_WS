@@ -366,6 +366,14 @@ export function DraftSummary({
                   {draft.settings.poolLabel}
                 </span>
               )}
+              {draft.settings.paceLabel && (
+                <span
+                  title={`Фильтр скорости полевых: ${draft.settings.paceLabel} (не влияет на ВРТ)`}
+                  className="rounded-md border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-emerald-100"
+                >
+                  {draft.settings.paceLabel}
+                </span>
+              )}
               <h1 className="truncate text-sm font-extrabold text-white xl:text-base">
                 <span className="text-rose-300">{redSummary.playerName}</span>
                 <span className="mx-1.5 text-slate-500">vs</span>

@@ -641,6 +641,14 @@ export interface LeagueFilterConfig {
   includeIcons: boolean;
 }
 
+/** Компактная конфигурация фильтра полевых игроков по минимальной скорости (PAC, не влияет на GK) */
+export interface PaceFilterConfig {
+  /** Общий минимальный показатель скорости PAC (1–99) для полевых игроков; null = выключено */
+  minPace: number | null;
+  /** Опциональное переопределение минимальной скорости для конкретных раундов (индексы 0, 1, 2, 3...) */
+  perRoundMinPace?: Partial<Record<number, number | null>>;
+}
+
 /** Фильтры генерации пака драфта */
 export interface DraftPackFilters {
   /** GG — основной критерий; цена используется только до импорта GG-файла. */
@@ -651,6 +659,8 @@ export interface DraftPackFilters {
   excludeUntradeableCards?: boolean;
   /** Фильтр пула по лигам и Кумирам (пресеты и ручной мультиселект) */
   leagueFilter?: LeagueFilterConfig;
+  /** Фильтр полевых игроков по минимальной скорости (PAC, никогда не отсеивает GK) */
+  paceFilter?: PaceFilterConfig;
   leagues?: string[];
   nations?: string[];
   clubs?: string[];
@@ -773,6 +783,10 @@ export interface DraftSettings {
   leagueFilter?: LeagueFilterConfig;
   /** Короткая текстовая метка активного пула лиг (передаётся в publicSnapshot вместо массива ID) */
   poolLabel?: string;
+  /** Фильтр полевых игроков по минимальной скорости (PAC, никогда не влияет на GK) */
+  paceFilter?: PaceFilterConfig;
+  /** Короткая метка фильтра скорости для отображения у гостя/зрителя в лобби и шапке */
+  paceLabel?: string;
   /** Целевая доля спецкарт при создании раундов. */
   specialCardsSharePercent?: number;
   formationId: FormationId;

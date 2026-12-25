@@ -411,6 +411,15 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               </span>
             )}
 
+            {draft.settings.paceLabel && (
+              <span
+                title={`Фильтр скорости полевых игроков: ${draft.settings.paceLabel} (не влияет на ВРТ)`}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11px] font-extrabold text-emerald-100"
+              >
+                {draft.settings.paceLabel}
+              </span>
+            )}
+
             {isCompleted && winnerId ? (
               <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/75 bg-emerald-500/25 px-3 py-1 text-xs font-black uppercase tracking-wider text-emerald-100 shadow-[0_0_20px_-4px_rgba(16,185,129,0.55)]">
                 <Sparkles className="h-3.5 w-3.5 text-emerald-300" />

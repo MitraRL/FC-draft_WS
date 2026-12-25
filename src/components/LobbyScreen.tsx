@@ -28,6 +28,7 @@ import {
   formatLeaguePoolLabel,
   normalizeLeagueFilter,
 } from '@shared/engine/leagueFilter';
+import { formatPaceFilterBadge, normalizePaceFilter } from '@shared/engine/paceFilter';
 import { readRecentDraftSessions, rememberDraftSession } from '../utils/recentDraftSessions';
 import { resolvePlayerStartingBudget } from '@shared/engine/draftEngine';
 import {
@@ -44,11 +45,13 @@ import {
   type FormationSelectionMode,
   type GeneratedDraftPack,
   type LeagueFilterConfig,
+  type PaceFilterConfig,
   type PlayerSide,
   type VetoFirstBanRule,
 } from '@shared/types';
 import type { DraftSessionController } from '../hooks/useDraftSession';
 import { LeagueFilterPanel } from './LeagueFilterPanel';
+import { PaceFilterPanel } from './PaceFilterPanel';
 
 const STORAGE_HOST_NAME = 'fc27_draft_host_name';
 const STORAGE_GUEST_NAME = 'fc27_draft_guest_name';
@@ -135,18 +138,26 @@ export function LobbyScreen({
   );
   const studioPoolLabel =
     studioSettings.poolLabel || formatLeaguePoolLabel(studioLeagueFilter);
+  const studioPaceFilter = useMemo(
+    () => normalizePaceFilter(studioSettings.paceFilter),
+    [studioSettings.paceFilter],
+  );
+  const studioPaceLabel =
+    studioSettings.paceLabel ?? (formatPaceFilterBadge(studioPaceFilter) ?? undefined);
 
   const onlineStartPoolEval = useMemo(
     () =>
       evaluateLeaguePool(cardDatabase, studioLeagueFilter, {
         formationOrVeto: studioFormationMode === 'veto' ? 'veto' : onlineFormation,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+        paceFilter: studioPaceFilter,
       }),
     [
       cardDatabase,
       onlineFormation,
       studioFormationMode,
       studioLeagueFilter,
+      studioPaceFilter,
       studioSettings.excludeUntradeableCards,
     ],
   );
@@ -156,12 +167,14 @@ export function LobbyScreen({
       evaluateLeaguePool(cardDatabase, studioLeagueFilter, {
         formationOrVeto: studioFormationMode === 'veto' ? 'veto' : localFormation,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+        paceFilter: studioPaceFilter,
       }),
     [
       cardDatabase,
       localFormation,
       studioFormationMode,
       studioLeagueFilter,
+      studioPaceFilter,
       studioSettings.excludeUntradeableCards,
     ],
   );
@@ -208,9 +221,16 @@ export function LobbyScreen({
     recordSession = false,
     forceUnified = false,
     leagueFilterOverride?: LeagueFilterConfig,
+    paceFilterOverride?: PaceFilterConfig,
   ): GeneratedDraftPack => {
     const effectiveLeagueFilter = leagueFilterOverride ?? studioLeagueFilter;
-    if (!forceFresh && draftPack.formationId === targetFormation && !leagueFilterOverride) {
+    const effectivePaceFilter = paceFilterOverride ?? studioPaceFilter;
+    if (
+      !forceFresh &&
+      draftPack.formationId === targetFormation &&
+      !leagueFilterOverride &&
+      !paceFilterOverride
+    ) {
       return draftPack;
     }
     const secondaryFormation =
@@ -231,6 +251,7 @@ export function LobbyScreen({
         tierCriteria: studioSettings.tierCriteria,
         excludeUntradeableCards: studioSettings.excludeUntradeableCards,
         leagueFilter: effectiveLeagueFilter,
+        paceFilter: effectivePaceFilter,
         specialCardsSharePercent: studioSettings.specialCardsSharePercent,
         secondaryFormationId: secondaryFormation,
         recentSessionCardIds: readRecentDraftSessions(),
@@ -249,6 +270,11 @@ export function LobbyScreen({
     nextPoolLabel: string,
     syncOnlineLobby = false,
   ) => {
+    const activePace =
+      syncOnlineLobby && session.lobby
+        ? normalizePaceFilter(session.lobby.settings.paceFilter ?? studioPaceFilter)
+        : studioPaceFilter;
+
     onChangeSettings?.({
       ...studioSettings,
       leagueFilter: nextFilter,
@@ -263,12 +289,13 @@ export function LobbyScreen({
     const nextEval = evaluateLeaguePool(cardDatabase, nextFilter, {
       formationOrVeto: isVeto ? 'veto' : activeFormation,
       excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+      paceFilter: activePace,
     });
 
     let nextPack: GeneratedDraftPack | null = null;
     if (!isVeto && nextEval.status !== 'insufficient') {
       try {
-        nextPack = resolvePackForFormation(activeFormation, true, false, false, nextFilter);
+        nextPack = resolvePackForFormation(activeFormation, true, false, false, nextFilter, activePace);
       } catch {
         nextPack = null;
       }
@@ -279,6 +306,60 @@ export function LobbyScreen({
         settings: {
           leagueFilter: nextFilter,
           poolLabel: nextPoolLabel,
+        },
+        ...(nextPack ? { customPack: nextPack } : { customPack: null }),
+      });
+    }
+  };
+
+  const handlePaceFilterChange = (
+    nextPaceFilter: PaceFilterConfig,
+    nextPaceLabel: string | undefined,
+    syncOnlineLobby = false,
+  ) => {
+    const activeLeague =
+      syncOnlineLobby && session.lobby
+        ? normalizeLeagueFilter(session.lobby.settings.leagueFilter ?? studioLeagueFilter, cardDatabase)
+        : studioLeagueFilter;
+
+    onChangeSettings?.({
+      ...studioSettings,
+      paceFilter: nextPaceFilter,
+      paceLabel: nextPaceLabel,
+    });
+
+    const activeFormation = syncOnlineLobby && session.lobby ? session.lobby.formationId : localFormation;
+    const isVeto =
+      syncOnlineLobby && session.lobby
+        ? session.lobby.settings.formationSelectionMode === 'veto'
+        : studioFormationMode === 'veto';
+    const nextEval = evaluateLeaguePool(cardDatabase, activeLeague, {
+      formationOrVeto: isVeto ? 'veto' : activeFormation,
+      excludeUntradeableCards: studioSettings.excludeUntradeableCards,
+      paceFilter: nextPaceFilter,
+    });
+
+    let nextPack: GeneratedDraftPack | null = null;
+    if (!isVeto && nextEval.status !== 'insufficient') {
+      try {
+        nextPack = resolvePackForFormation(
+          activeFormation,
+          true,
+          false,
+          false,
+          activeLeague,
+          nextPaceFilter,
+        );
+      } catch {
+        nextPack = null;
+      }
+    }
+
+    if (syncOnlineLobby && session.isHost) {
+      void session.updateLobbyConfig({
+        settings: {
+          paceFilter: nextPaceFilter,
+          paceLabel: nextPaceLabel,
         },
         ...(nextPack ? { customPack: nextPack } : { customPack: null }),
       });
@@ -361,6 +442,8 @@ export function LobbyScreen({
         ...studioSettings,
         leagueFilter: studioLeagueFilter,
         poolLabel: studioPoolLabel,
+        paceFilter: studioPaceFilter,
+        paceLabel: studioPaceLabel,
         formationSelectionMode: studioFormationMode,
         formationVetoPoolSize: studioVetoPoolSize,
         formationVetoFirstBan: studioVetoFirstBan,
@@ -430,6 +513,12 @@ export function LobbyScreen({
                     <>
                       • Пул:{' '}
                       <strong className="text-sky-200">{lobby.settings.poolLabel}</strong>{' '}
+                    </>
+                  )}
+                  {lobby.settings.paceLabel && (
+                    <>
+                      • Скорость:{' '}
+                      <strong className="font-mono text-emerald-200">{lobby.settings.paceLabel}</strong>{' '}
                     </>
                   )}
                   • Зрителей:{' '}
@@ -559,8 +648,13 @@ export function LobbyScreen({
                       : `Схема: ${lobby.formationId}`}
                   </span>
                   {lobby.settings.poolLabel && (
-                    <span className="rounded-xl border border-amber-400/30 bg-amber-500/12 px-3 py-1.5 text-xs font-bold text-amber-100">
+                    <span className="rounded-xl border border-amber-400/30 bg-amber-500/12 px-3.5 py-1.5 text-xs font-bold text-amber-100">
                       Пул: {lobby.settings.poolLabel}
+                    </span>
+                  )}
+                  {lobby.settings.paceLabel && (
+                    <span className="rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-3.5 py-1.5 font-mono text-xs font-extrabold text-emerald-100">
+                      {lobby.settings.paceLabel}
                     </span>
                   )}
                 </div>
@@ -656,12 +750,16 @@ export function LobbyScreen({
       lobby.settings.leagueFilter ?? studioLeagueFilter,
       cardDatabase,
     );
+    const activeOnlinePaceFilter = normalizePaceFilter(
+      lobby.settings.paceFilter ?? studioPaceFilter,
+    );
     const onlineLobbyPoolEval = session.isHost
       ? evaluateLeaguePool(cardDatabase, activeOnlineLeagueFilter, {
           formationOrVeto:
             lobby.settings.formationSelectionMode === 'veto' ? 'veto' : lobby.formationId,
           excludeUntradeableCards:
             lobby.settings.excludeUntradeableCards ?? studioSettings.excludeUntradeableCards,
+          paceFilter: activeOnlinePaceFilter,
         })
       : null;
     const onlinePoolInsufficient = onlineLobbyPoolEval?.status === 'insufficient';
@@ -1473,6 +1571,7 @@ export function LobbyScreen({
           <LeagueFilterPanel
             cards={cardDatabase}
             value={activeOnlineLeagueFilter}
+            paceFilter={activeOnlinePaceFilter}
             poolLabelOverride={lobby.settings.poolLabel}
             formationOrVeto={
               lobby.settings.formationSelectionMode === 'veto' ? 'veto' : lobby.formationId
@@ -1483,6 +1582,24 @@ export function LobbyScreen({
             readOnly={!session.isHost}
             onChange={(nextFilter, nextLabel) =>
               handleLeagueFilterChange(nextFilter, nextLabel, true)
+            }
+          />
+
+          {/* Фильтр полевых игроков по минимальной скорости (PAC, не влияет на ВРТ) */}
+          <PaceFilterPanel
+            cards={cardDatabase}
+            value={activeOnlinePaceFilter}
+            paceLabelOverride={lobby.settings.paceLabel}
+            leagueFilter={activeOnlineLeagueFilter}
+            formationOrVeto={
+              lobby.settings.formationSelectionMode === 'veto' ? 'veto' : lobby.formationId
+            }
+            excludeUntradeableCards={
+              lobby.settings.excludeUntradeableCards ?? studioSettings.excludeUntradeableCards
+            }
+            readOnly={!session.isHost}
+            onChange={(nextPace, nextLabel) =>
+              handlePaceFilterChange(nextPace, nextLabel, true)
             }
           />
 
@@ -1720,17 +1837,31 @@ export function LobbyScreen({
           </div>
         )}
 
-        {/* Фильтр пула по лигам и Кумирам (применяется к онлайну и локальному режиму) */}
-        <LeagueFilterPanel
-          cards={cardDatabase}
-          value={studioLeagueFilter}
-          formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
-          excludeUntradeableCards={studioSettings.excludeUntradeableCards}
-          compact
-          onChange={(nextFilter, nextLabel) =>
-            handleLeagueFilterChange(nextFilter, nextLabel, false)
-          }
-        />
+        {/* Фильтр пула по лигам и минимальной скорости (применяется к онлайну и локальному режиму) */}
+        <div className="space-y-3">
+          <LeagueFilterPanel
+            cards={cardDatabase}
+            value={studioLeagueFilter}
+            paceFilter={studioPaceFilter}
+            formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
+            excludeUntradeableCards={studioSettings.excludeUntradeableCards}
+            compact
+            onChange={(nextFilter, nextLabel) =>
+              handleLeagueFilterChange(nextFilter, nextLabel, false)
+            }
+          />
+          <PaceFilterPanel
+            cards={cardDatabase}
+            value={studioPaceFilter}
+            leagueFilter={studioLeagueFilter}
+            formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
+            excludeUntradeableCards={studioSettings.excludeUntradeableCards}
+            compact
+            onChange={(nextPace, nextLabel) =>
+              handlePaceFilterChange(nextPace, nextLabel, false)
+            }
+          />
+        </div>
 
         {/* Три карточки старта */}
         <div className="grid gap-5 lg:grid-cols-3">
@@ -2246,6 +2377,8 @@ export function LobbyScreen({
                       ...studioSettings,
                       leagueFilter: studioLeagueFilter,
                       poolLabel: studioPoolLabel,
+                      paceFilter: studioPaceFilter,
+                      paceLabel: studioPaceLabel,
                       formationSelectionMode: studioFormationMode,
                       formationVetoPoolSize: studioVetoPoolSize,
                       formationVetoFirstBan: studioVetoFirstBan,
@@ -2292,6 +2425,8 @@ export function LobbyScreen({
                       ...studioSettings,
                       leagueFilter: studioLeagueFilter,
                       poolLabel: studioPoolLabel,
+                      paceFilter: studioPaceFilter,
+                      paceLabel: studioPaceLabel,
                       formationSelectionMode: studioFormationMode,
                       formationVetoPoolSize: studioVetoPoolSize,
                       formationVetoFirstBan: studioVetoFirstBan,

@@ -8,9 +8,17 @@ import {
   type FormationPreset,
   type LeagueFilterConfig,
   type LeagueFilterPresetId,
+  type PaceFilterConfig,
   type Position,
 } from '../types';
 import { getCardChemistryType } from './chemistryEngine';
+import {
+  filterCardsByPace,
+  getEffectiveMinPaceForRound,
+  isGoalkeeperCard,
+  isPaceFilterActive,
+  normalizePaceValue,
+} from './paceFilter';
 
 /** Официальный числовой EA leagueId для Кумиров (Icons) */
 export const ICONS_LEAGUE_ID = 2118;
@@ -483,6 +491,8 @@ export interface EvaluateLeaguePoolOptions {
   excludeUntradeableCards?: boolean;
   /** Учитывать только карты с GG-рейтингом, если база содержит GG (по умолчанию true) */
   requireGgWhenPresent?: boolean;
+  /** Фильтр полевых игроков по минимальной скорости (PAC, никогда не ограничивает GK) */
+  paceFilter?: PaceFilterConfig | null;
 }
 
 const LEFT_FULLBACK_POS = new Set<Position>(['LB']);
@@ -524,7 +534,11 @@ export function evaluateLeaguePool(
     ? baseEligible.filter((card) => typeof card.ggRating === 'number' && card.ggRating > 0)
     : baseEligible;
 
-  const pool = filterCardsByLeagueConfig(ggEligible, leagueFilter);
+  const leaguePool = filterCardsByLeagueConfig(ggEligible, leagueFilter);
+  const paceFilter = options.paceFilter;
+  const paceActive = isPaceFilterActive(paceFilter);
+  const globalMinPace = normalizePaceValue(paceFilter?.minPace);
+  const pool = globalMinPace !== null ? filterCardsByPace(leaguePool, globalMinPace) : leaguePool;
 
   let iconCards = 0;
   let heroAndHofCards = 0;
@@ -545,8 +559,11 @@ export function evaluateLeaguePool(
   }
 
   const uniquePlayers = countUniqueBasePlayers(pool);
-  const gkUniqueCount = countUniqueBasePlayers(pool, (c) => c.positions.includes('GK'));
-  const cbUniqueCount = countUniqueBasePlayers(pool, (c) => c.positions.includes('CB'));
+  const gkUniqueCount = countUniqueBasePlayers(leaguePool, (c) => isGoalkeeperCard(c));
+  const cbUniqueCount = countUniqueBasePlayers(
+    paceActive ? filterCardsByPace(leaguePool, getEffectiveMinPaceForRound(paceFilter, 0)) : leaguePool,
+    (c) => c.positions.includes('CB'),
+  );
   const lbUniqueCount = countUniqueBasePlayers(pool, (c) =>
     c.positions.some((p) => LEFT_FULLBACK_POS.has(p)),
   );
@@ -572,7 +589,19 @@ export function evaluateLeaguePool(
   const criticalIssues: string[] = [];
   const warningIssues: string[] = [];
 
-  if (pool.length === 0) {
+  // Критические проверки достаточности идут по пулу лиг (без ослабления лиг доску не собрать),
+  // а дефицит из-за высокого порога PAC выводится как понятное предупреждение (в генераторе работает мягкий фоллбэк по самым быстрым).
+  const leagueCbUniqueCount = countUniqueBasePlayers(leaguePool, (c) => c.positions.includes('CB'));
+  const leagueLbUniqueCount = countUniqueBasePlayers(leaguePool, (c) =>
+    c.positions.some((p) => LEFT_FULLBACK_POS.has(p)),
+  );
+  const leagueRbUniqueCount = countUniqueBasePlayers(leaguePool, (c) =>
+    c.positions.some((p) => RIGHT_FULLBACK_POS.has(p)),
+  );
+  const leagueLmUniqueCount = countUniqueBasePlayers(leaguePool, (c) => c.positions.includes('LM'));
+  const leagueRmUniqueCount = countUniqueBasePlayers(leaguePool, (c) => c.positions.includes('RM'));
+
+  if (leaguePool.length === 0) {
     criticalIssues.push('Не выбрано ни одной подходящей карты — выберите хотя бы одну лигу или включите Кумиров.');
   } else {
     if (gkUniqueCount < 6) {
@@ -583,9 +612,14 @@ export function evaluateLeaguePool(
       warningIssues.push(`Небольшой выбор вратарей (${gkUniqueCount} уникальных) — часть тиров доберётся из доступных ВРТ.`);
     }
 
-    if (cbUniqueCount < 14) {
+    if (leagueCbUniqueCount < 14) {
       criticalIssues.push(
-        `Мало центральных защитников (${cbUniqueCount} из мин. 14) — выберите ещё лигу.`,
+        `Мало центральных защитников (${leagueCbUniqueCount} из мин. 14) — выберите ещё лигу.`,
+      );
+    } else if (paceActive && cbUniqueCount < 18) {
+      const r1Pace = getEffectiveMinPaceForRound(paceFilter, 0);
+      warningIssues.push(
+        `Порог PAC ${r1Pace}+ оставляет только ${cbUniqueCount} ЦЗ — недостающие слоты доберутся из самых быстрых доступных ЦЗ.`,
       );
     }
 
@@ -593,16 +627,16 @@ export function evaluateLeaguePool(
       f.slots.some((s) => s.position === 'LB' || s.position === 'RB'),
     );
     if (needsFullbacks) {
-      const fbTotal = countUniqueBasePlayers(pool, (c) =>
+      const fbTotal = countUniqueBasePlayers(leaguePool, (c) =>
         c.positions.some((p) => p === 'LB' || p === 'RB'),
       );
-      if (lbUniqueCount < 6 || rbUniqueCount < 6 || fbTotal < 30) {
+      if (leagueLbUniqueCount < 6 || leagueRbUniqueCount < 6 || fbTotal < 30) {
         criticalIssues.push(
-          `Мало крайних защитников (ЛЗ: ${lbUniqueCount}, ПЗ: ${rbUniqueCount}, всего: ${fbTotal}/30) — выберите ещё лигу.`,
+          `Мало крайних защитников (ЛЗ: ${leagueLbUniqueCount}, ПЗ: ${leagueRbUniqueCount}, всего: ${fbTotal}/30) — выберите ещё лигу.`,
         );
-      } else if (lbUniqueCount < 14 || rbUniqueCount < 14) {
+      } else if (leagueLbUniqueCount < 14 || leagueRbUniqueCount < 14) {
         warningIssues.push(
-          `Узкий выбор крайних защитников (ЛЗ: ${lbUniqueCount}, ПЗ: ${rbUniqueCount}).`,
+          `Узкий выбор крайних защитников (ЛЗ: ${leagueLbUniqueCount}, ПЗ: ${leagueRbUniqueCount}).`,
         );
       }
     }
@@ -611,30 +645,48 @@ export function evaluateLeaguePool(
       f.rounds.some((r) => r.positions.includes('LM') && r.positions.includes('RM') && r.positions.length === 2),
     );
     if (needsWideMids) {
-      const wmTotal = countUniqueBasePlayers(pool, (c) =>
+      const wmTotal = countUniqueBasePlayers(leaguePool, (c) =>
         c.positions.some((p) => p === 'LM' || p === 'RM'),
       );
-      if (lmUniqueCount < 6 || rmUniqueCount < 6 || wmTotal < 30) {
+      if (leagueLmUniqueCount < 6 || leagueRmUniqueCount < 6 || wmTotal < 30) {
         criticalIssues.push(
-          `Мало фланговых полузащитников LM/RM (LM: ${lmUniqueCount}, RM: ${rmUniqueCount}, всего: ${wmTotal}/30) — выберите ещё лигу.`,
+          `Мало фланговых полузащитников LM/RM (LM: ${leagueLmUniqueCount}, RM: ${leagueRmUniqueCount}, всего: ${wmTotal}/30) — выберите ещё лигу.`,
         );
       }
     }
 
     // Проверяем, хватает ли уникальных игроков на 30-карточную доску в каждом раунде целевых схем
     for (const formation of targetFormations) {
-      for (const round of formation.rounds) {
+      for (let rIdx = 0; rIdx < formation.rounds.length; rIdx += 1) {
+        const round = formation.rounds[rIdx]!;
         const roundPosSet = new Set<Position>(round.positions);
-        const compatibleCount = countUniqueBasePlayers(pool, (c) =>
+        const leagueCompatibleCount = countUniqueBasePlayers(leaguePool, (c) =>
           c.positions.some((p) => roundPosSet.has(p)),
         );
-        if (compatibleCount < 30) {
+        if (leagueCompatibleCount < 30) {
           const posText = Array.from(roundPosSet).join('/');
-          const msg = `В раунде ${round.roundNumber} (${posText}) только ${compatibleCount} из 30 уникальных игроков — выберите ещё лигу.`;
+          const msg = `В раунде ${round.roundNumber} (${posText}) только ${leagueCompatibleCount} из 30 уникальных игроков — выберите ещё лигу.`;
           if (!criticalIssues.includes(msg)) {
             criticalIssues.push(msg);
           }
           break;
+        }
+
+        if (paceActive) {
+          const roundMinPace = getEffectiveMinPaceForRound(paceFilter, rIdx);
+          if (roundMinPace !== null) {
+            const paceRoundPool = filterCardsByPace(leaguePool, roundMinPace);
+            const paceCompatibleCount = countUniqueBasePlayers(paceRoundPool, (c) =>
+              c.positions.some((p) => roundPosSet.has(p)),
+            );
+            if (paceCompatibleCount < 30) {
+              const posText = Array.from(roundPosSet).join('/');
+              const msg = `Порог PAC ${roundMinPace}+ в Р${round.roundNumber} (${posText}) оставляет ${paceCompatibleCount}/30 игроков — нехватку доберём самыми быстрыми.`;
+              if (!warningIssues.includes(msg)) {
+                warningIssues.push(msg);
+              }
+            }
+          }
         }
       }
     }
@@ -667,6 +719,9 @@ export function evaluateLeaguePool(
     summaryMessage: issues[0] ?? null,
   };
 }
+
+/** Псевдоним комплексной оценки достаточности пула (лиги + минимальная скорость PAC) */
+export const evaluateDraftPool = evaluateLeaguePool;
 
 /**
  * Короткая человекочитаемая метка активного пула лиг для UI и компактного publicSnapshot (< 50 КБ).

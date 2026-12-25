@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { previewCardImpact } from '@shared/engine/chemistryEngine';
+import { getEffectiveMinPaceForRound } from '@shared/engine/paceFilter';
 import {
   canOpenPandora,
   getCardPickability,
@@ -1099,6 +1100,23 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                 {draft.settings.poolLabel}
               </span>
             )}
+
+            {(() => {
+              const roundMinPace = getEffectiveMinPaceForRound(
+                draft.settings.paceFilter,
+                draft.currentRoundIndex,
+              );
+              if (roundMinPace === null) return null;
+              return (
+                <span
+                  data-testid="active-pace-badge"
+                  title={`Фильтр скорости в раунде ${currentRound.roundNumber}: полевые от ${roundMinPace} PAC (не влияет на ВРТ)`}
+                  className="inline-flex shrink-0 items-center rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2 py-1 font-mono text-[11px] font-extrabold text-emerald-200"
+                >
+                  PAC {roundMinPace}+
+                </span>
+              );
+            })()}
 
             {activePickBudgetCap !== null &&
               !draft.isPaused &&

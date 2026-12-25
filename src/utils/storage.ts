@@ -1,5 +1,6 @@
 import { normalizeGgTierGrading } from '@shared/engine/ggTierGrading';
 import { formatLeaguePoolLabel, normalizeLeagueFilter } from '@shared/engine/leagueFilter';
+import { formatPaceFilterBadge, normalizePaceFilter } from '@shared/engine/paceFilter';
 import { FORMATIONS, normalizeVetoPoolSize } from '@shared/formations';
 import {
   DEFAULT_OVR_TIER_THRESHOLDS,
@@ -1038,12 +1039,19 @@ export function mergeDraftSettings(
     partial.poolLabel ??
     (partial.leagueFilter ? formatLeaguePoolLabel(leagueFilter) : base.poolLabel) ??
     formatLeaguePoolLabel(leagueFilter);
+  const paceFilter = normalizePaceFilter(partial.paceFilter ?? base.paceFilter);
+  const paceLabel =
+    partial.paceLabel !== undefined
+      ? partial.paceLabel
+      : (formatPaceFilterBadge(paceFilter) ?? undefined);
   return {
     ...base,
     ...partial,
     ggTierGrading: normalizeGgTierGrading(partial.ggTierGrading ?? base.ggTierGrading),
     leagueFilter,
     poolLabel,
+    paceFilter,
+    paceLabel,
     formationSelectionMode,
     formationVetoPoolSize,
     formationVetoFirstBan,

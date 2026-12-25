@@ -7,6 +7,13 @@ import {
   getOppositeSide,
 } from './engine/draftEngine';
 import { formatLeaguePoolLabel, isLeagueFilterActive } from './engine/leagueFilter';
+import {
+  formatPaceFilterBadge,
+  getEffectiveMinPaceForRound,
+  isPaceFilterActive,
+  normalizePaceFilter,
+  normalizePaceValue,
+} from './engine/paceFilter';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
 import { getSpecialDynamicImageUrl } from './specialCardDetails';
@@ -63,6 +70,8 @@ export interface PublicLobbySnapshot {
   participants: PublicLobbyParticipantSummary[];
   /** Короткая текстовая метка активного пула лиг (без массива ID, чтобы снапшот оставался < 50 КБ) */
   poolLabel?: string;
+  /** Короткая текстовая метка фильтра скорости (например 'PAC 75+') */
+  paceLabel?: string;
   settings: DraftSettings;
 }
 
@@ -121,6 +130,10 @@ export interface PublicActiveDraftSnapshot {
   formationVeto?: FormationVetoState | null;
   /** Короткая текстовая метка активного пула лиг */
   poolLabel?: string;
+  /** Короткая текстовая метка фильтра скорости матча */
+  paceLabel?: string;
+  /** Активный порог минимальной скорости (PAC) текущего раунда (null/undefined = выключено) */
+  activeMinPace?: number | null;
   currentRoundIndex: number;
   currentStepIndex: number;
   currentTurn: TurnStep | null;
@@ -342,8 +355,20 @@ function resolvePublicPoolLabel(settings: DraftSettings): string | undefined {
   return undefined;
 }
 
+function resolvePublicPaceLabel(settings: DraftSettings, roundsCount = 4): string | undefined {
+  if (isPaceFilterActive(settings.paceFilter)) {
+    return formatPaceFilterBadge(settings.paceFilter, undefined, roundsCount) ?? undefined;
+  }
+  if (typeof settings.paceLabel === 'string' && settings.paceLabel.trim().length > 0) {
+    return settings.paceLabel.trim();
+  }
+  return undefined;
+}
+
 function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
   const poolLabel = resolvePublicPoolLabel(settings);
+  const paceFilterActive = isPaceFilterActive(settings.paceFilter);
+  const paceLabel = resolvePublicPaceLabel(settings);
   return {
     formationId: settings.formationId,
     formationSelectionMode: settings.formationSelectionMode === 'veto' ? 'veto' : 'fixed',
@@ -373,6 +398,8 @@ function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
     excludeUntradeableCards: settings.excludeUntradeableCards,
     specialCardsSharePercent: settings.specialCardsSharePercent,
     ...(poolLabel ? { poolLabel } : {}),
+    ...(paceFilterActive ? { paceFilter: normalizePaceFilter(settings.paceFilter) } : {}),
+    ...(paceLabel ? { paceLabel } : {}),
   };
 }
 
@@ -463,6 +490,7 @@ export function buildPublicDraftSnapshot(
   const fallbackSettings = draft?.settings ?? DEFAULT_DRAFT_SETTINGS;
   const lobbyInput = options.lobby;
   const lobbyPoolLabel = resolvePublicPoolLabel(lobbyInput?.settings ?? fallbackSettings);
+  const lobbyPaceLabel = resolvePublicPaceLabel(lobbyInput?.settings ?? fallbackSettings);
   const publicLobby: PublicLobbySnapshot = lobbyInput
     ? {
         controlMode: lobbyInput.controlMode,
@@ -482,6 +510,7 @@ export function buildPublicDraftSnapshot(
             connected: p.connected,
           })),
         ...(lobbyPoolLabel ? { poolLabel: lobbyPoolLabel } : {}),
+        ...(lobbyPaceLabel ? { paceLabel: lobbyPaceLabel } : {}),
         settings: sanitizePublicSettings(lobbyInput.settings),
       }
     : {
@@ -507,6 +536,7 @@ export function buildPublicDraftSnapshot(
           },
         ],
         ...(lobbyPoolLabel ? { poolLabel: lobbyPoolLabel } : {}),
+        ...(lobbyPaceLabel ? { paceLabel: lobbyPaceLabel } : {}),
         settings: sanitizePublicSettings(fallbackSettings),
       };
 
@@ -594,6 +624,12 @@ export function buildPublicDraftSnapshot(
     : null;
 
   const draftPoolLabel = resolvePublicPoolLabel(draft.settings) ?? lobbyPoolLabel;
+  const draftPaceLabel =
+    resolvePublicPaceLabel(draft.settings, draft.rounds.length || draft.formation.rounds.length) ??
+    lobbyPaceLabel;
+  const activeMinPace = isFormationVeto
+    ? normalizePaceValue(draft.settings.paceFilter?.minPace)
+    : getEffectiveMinPaceForRound(draft.settings.paceFilter, activeRoundIndex);
   const publicDraft: PublicActiveDraftSnapshot = {
     id: draft.id,
     createdAt: draft.createdAt,
@@ -604,6 +640,8 @@ export function buildPublicDraftSnapshot(
     formationId: draft.formation.id,
     ...(serializedVeto ? { formationVeto: serializedVeto } : {}),
     ...(draftPoolLabel ? { poolLabel: draftPoolLabel } : {}),
+    ...(draftPaceLabel ? { paceLabel: draftPaceLabel } : {}),
+    ...(activeMinPace !== null ? { activeMinPace } : {}),
     currentRoundIndex: draft.currentRoundIndex,
     currentStepIndex: draft.currentStepIndex,
     currentTurn: isFormationVeto ? null : draft.currentTurn ? { ...draft.currentTurn } : null,
@@ -678,10 +716,22 @@ export function hydratePublicSnapshotToRoomSnapshot(
     snapshot.draft?.poolLabel ??
     snapshot.lobby?.poolLabel ??
     snapshot.lobby?.settings?.poolLabel;
+  const hydratedPaceFilter = snapshot.lobby?.settings?.paceFilter
+    ? normalizePaceFilter(snapshot.lobby.settings.paceFilter)
+    : typeof snapshot.draft?.activeMinPace === 'number'
+      ? { minPace: normalizePaceValue(snapshot.draft.activeMinPace) }
+      : undefined;
+  const hydratedPaceLabel =
+    snapshot.draft?.paceLabel ??
+    snapshot.lobby?.paceLabel ??
+    snapshot.lobby?.settings?.paceLabel ??
+    (hydratedPaceFilter ? (formatPaceFilterBadge(hydratedPaceFilter) ?? undefined) : undefined);
   const safeSettings: DraftSettings = {
     ...DEFAULT_DRAFT_SETTINGS,
     ...(snapshot.lobby?.settings ?? {}),
     ...(hydratedPoolLabel ? { poolLabel: hydratedPoolLabel } : {}),
+    ...(hydratedPaceFilter ? { paceFilter: hydratedPaceFilter } : {}),
+    ...(hydratedPaceLabel ? { paceLabel: hydratedPaceLabel } : {}),
     appMode: 'ONLINE',
   };
   const safeFormationId: FormationId =
