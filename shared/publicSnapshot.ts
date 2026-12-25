@@ -1,5 +1,5 @@
 import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
-import { findOptimalSquadChemistry } from './engine/chemistryEngine';
+import { findOptimalSquadChemistry, getCardChemistryType } from './engine/chemistryEngine';
 import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide, getPlayerAllCards } from './engine/draftEngine';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
@@ -291,6 +291,8 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
     compact.promoName = migrated.promoName;
   }
   if (migrated.imageKind === 'FULL_CARD') compact.imageKind = migrated.imageKind;
+  const chemType = getCardChemistryType(migrated);
+  if (chemType !== 'standard') compact.chemType = chemType;
   if (migrated.chemProfile) compact.chemProfile = { ...migrated.chemProfile };
 
   if (resolvedPortraitUrl) compact.imageUrl = resolvedPortraitUrl;
@@ -333,7 +335,6 @@ function sanitizePublicSettings(settings: DraftSettings): DraftSettings {
     lockPandoraOnTimeout: settings.lockPandoraOnTimeout,
     initialTimerSeconds: settings.initialTimerSeconds,
     timeoutDebuffMode: settings.timeoutDebuffMode ?? 'only_cost_1',
-    useOptimalManager: settings.useOptimalManager,
     firstTurnSide: settings.firstTurnSide,
     roundStarterRule: settings.roundStarterRule,
     appMode: 'ONLINE',
@@ -774,9 +775,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
       pandoraUsed,
       pandoraCard,
       pandoraOutcome: pandoraUsed ? (p?.pandoraOutcome ?? null) : null,
-      optimalSquad: p?.optimalSquad ?? findOptimalSquadChemistry([], formation, {
-        useOptimalManager: safeSettings.useOptimalManager,
-      }),
+      optimalSquad: p?.optimalSquad ?? findOptimalSquadChemistry([], formation),
     };
 
     // Если оптимальный состав не передан по сети (компактный формат < 50 КБ) — пересчитываем локально за < 1 мс
@@ -784,7 +783,6 @@ export function hydratePublicSnapshotToRoomSnapshot(
       basePlayer.optimalSquad = findOptimalSquadChemistry(
         getPlayerAllCards(basePlayer),
         formation,
-        { useOptimalManager: safeSettings.useOptimalManager },
       );
     }
 

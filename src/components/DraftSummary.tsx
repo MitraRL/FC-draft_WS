@@ -527,7 +527,7 @@ export function DraftSummary({
                           {summary.totalChemistry} / 33
                         </p>
                         <p className="text-[10px] text-slate-400">
-                          {draft.settings.useOptimalManager ? 'с авто-тренером' : 'без тренера'}
+                          по 11 игрокам
                         </p>
                       </div>
 
@@ -560,7 +560,6 @@ export function DraftSummary({
                 currentRoundSlotIds={[]}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'RED'}
-                useOptimalManager={draft.settings.useOptimalManager}
                 highlightedLinks={emptyLinks}
                 hoveredCard={null}
                 onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'RED' })}
@@ -574,7 +573,6 @@ export function DraftSummary({
                 currentRoundSlotIds={[]}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'BLUE'}
-                useOptimalManager={draft.settings.useOptimalManager}
                 highlightedLinks={emptyLinks}
                 hoveredCard={null}
                 onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'BLUE' })}

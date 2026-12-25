@@ -241,7 +241,7 @@ export interface SettingsStudioProps {
 /**
  * Студия настроек и конструктора раундов EA FC 27:
  * 1) Бюджеты, гандикапы, +7 PTS бонус и пресеты;
- * 2) Схема (общая/индивидуальная), таймер, Ящик Пандоры, авто-тренер и громкость звука;
+ * 2) Схема (общая/индивидуальная/вето), таймер, Ящик Пандоры и громкость звука;
  * 3) База EA FC 27 — FUT-DB.com (Бесплатно), резервный открытый синхронизатор, Промо-патчи,
  *    настраиваемые пороги тиров (OVR + цена) и Конструктор 30 карт каждого раунда.
  */
@@ -1690,19 +1690,6 @@ export function SettingsStudio({
                       checked={settings.lockPandoraOnTimeout ?? true}
                       onChange={(e) => updateSettings({ lockPandoraOnTimeout: e.target.checked })}
                       className="h-4 w-4 accent-amber-400"
-                    />
-                  </label>
-
-                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-slate-950/60 px-3.5 py-2.5 text-xs">
-                    <span className="font-semibold text-slate-200">
-                      Учитывать идеального авто-тренера (+1 лига / +1 нация)
-                    </span>
-                    <input
-                      type="checkbox"
-                      disabled={readOnly}
-                      checked={settings.useOptimalManager}
-                      onChange={(e) => updateSettings({ useOptimalManager: e.target.checked })}
-                      className="h-4 w-4 accent-emerald-400"
                     />
                   </label>
                 </div>

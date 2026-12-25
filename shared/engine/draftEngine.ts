@@ -62,7 +62,6 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
   lockPandoraOnTimeout: true,
   initialTimerSeconds: 600,
   timeoutDebuffMode: 'only_cost_1',
-  useOptimalManager: true,
   firstTurnSide: 'RED',
   roundStarterRule: 'ALTERNATE',
   appMode: 'ONLINE',
@@ -357,13 +356,10 @@ export function hasDuplicateBasePlayer(player: PlayerDraftState, basePlayerId: s
   return false;
 }
 
-/** Пересчитывает оптимальный состав игрока (11 из 11 или 11 из 12) */
-function recomputePlayerOptimalSquad(
-  player: PlayerDraftState,
-  useOptimalManager: boolean,
-): PlayerDraftState {
+/** Пересчитывает оптимальный состав игрока (11 из 11 или 11 из 12, строго без тренера) */
+function recomputePlayerOptimalSquad(player: PlayerDraftState): PlayerDraftState {
   const allCards = getPlayerAllCards(player);
-  const optimalSquad = findOptimalSquadChemistry(allCards, player.formation, { useOptimalManager });
+  const optimalSquad = findOptimalSquadChemistry(allCards, player.formation);
   return {
     ...player,
     optimalSquad,
@@ -394,9 +390,7 @@ function createInitialPlayerState(
     pandoraUsed: false,
     pandoraCard: null,
     pandoraOutcome: null,
-    optimalSquad: findOptimalSquadChemistry([], formation, {
-      useOptimalManager: settings.useOptimalManager,
-    }),
+    optimalSquad: findOptimalSquadChemistry([], formation),
   };
 }
 
@@ -1422,10 +1416,7 @@ function commitPickIntoSlot(
   const currentPlayer = clonePlayerState(state.players[side]);
   currentPlayer.budget -= card.tierCost;
   currentPlayer.slots[slotId] = card;
-  const updatedPlayer = recomputePlayerOptimalSquad(
-    currentPlayer,
-    state.settings.useOptimalManager,
-  );
+  const updatedPlayer = recomputePlayerOptimalSquad(currentPlayer);
 
   const cursor = advanceTurnCursor(updatedRounds, state.currentRoundIndex, state.currentStepIndex);
   const slotLabel =
@@ -2109,10 +2100,7 @@ function reduceDraftAction(
       nextPlayerBase.pandoraCard = drawnCard;
       nextPlayerBase.pandoraOutcome = chosenOutcome;
 
-      const updatedPlayer = recomputePlayerOptimalSquad(
-        nextPlayerBase,
-        state.settings.useOptimalManager,
-      );
+      const updatedPlayer = recomputePlayerOptimalSquad(nextPlayerBase);
 
       const roundNumber = state.rounds[state.currentRoundIndex]?.roundNumber ?? 1;
       const nextLog = appendLog(

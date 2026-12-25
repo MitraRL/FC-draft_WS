@@ -1,6 +1,6 @@
 import { averageGg } from '@shared/engine/averageGg';
 import { useMemo } from 'react';
-import { Clock, Coins, Sparkles, UserCheck } from 'lucide-react';
+import { Clock, Coins, Sparkles } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
   CardChemistryBreakdown,
@@ -118,7 +118,6 @@ export interface TacticalPitchProps {
   isPaused?: boolean;
   isActiveTurn: boolean;
   isMySide: boolean;
-  useOptimalManager: boolean;
   /** 'standard' используется в DraftSummary; 'broadcast' — полновысотное мини-поле в 3-колоночном DraftStage */
   layout?: 'standard' | 'broadcast';
   /** Карта линков при наведении на кандидата на доске (cardId -> типы линков) */
@@ -144,7 +143,6 @@ export function TacticalPitch({
   isPaused,
   isActiveTurn,
   isMySide,
-  useOptimalManager,
   layout = 'standard',
   highlightedLinks,
   hoveredCard,
@@ -190,15 +188,6 @@ export function TacticalPitch({
       benchedCard &&
       benchedCard.id !== player.pandoraCard.id,
   );
-
-  const appliedManager = player.optimalSquad.chemistry.appliedManager;
-  const managerText = useMemo(() => {
-    if (!useOptimalManager || !appliedManager) return null;
-    const parts: string[] = [];
-    if (appliedManager.leagueName) parts.push(appliedManager.leagueName);
-    if (appliedManager.nationName) parts.push(appliedManager.nationName);
-    return parts.length > 0 ? parts.join(' · ') : null;
-  }, [appliedManager, useOptimalManager]);
 
   const gg = averageGg(player.optimalSquad.startingAssignments);
   const chemTotal = player.optimalSquad.totalChemistry;
@@ -250,17 +239,6 @@ export function TacticalPitch({
             </>
           )}
         </div>
-
-        {/* Верхний правый компактный бейдж авто-тренера */}
-        {managerText && (
-          <div
-            title={`Авто-тренер: ${managerText}`}
-            className="pointer-events-none absolute right-2 top-2 z-20 inline-flex max-w-[44%] items-center gap-1 truncate rounded-lg border border-emerald-400/25 bg-[#080c16]/80 px-2 py-1 text-[9px] font-semibold text-emerald-300/95 backdrop-blur-md"
-          >
-            <UserCheck className="h-3 w-3 shrink-0" />
-            <span className="truncate">{managerText}</span>
-          </div>
-        )}
 
         {/* 11 позиционных слотов (плотное вертикальное распределение линий без пустой зелени) */}
         {pitchAssignments.map(({ slot, card }) => {
@@ -442,7 +420,7 @@ export function TacticalPitch({
         </div>
       </div>
 
-      {/* Подсказка авто-тренера и среднего рейтинга */}
+      {/* Подсказка схемы, среднего рейтинга и GG */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400 draft-tabular">
         <span>
           Схема <strong className="text-slate-200">{formation.name}</strong> · OVR{' '}
@@ -451,14 +429,6 @@ export function TacticalPitch({
           </strong>
         </span>
         <strong className="text-amber-200">Ср. GG {gg?.toFixed(1) ?? '—'}</strong>
-        {managerText ? (
-          <span className="inline-flex items-center gap-1 text-emerald-300/90">
-            <UserCheck className="h-3 w-3" />
-            Авто-тренер: {managerText}
-          </span>
-        ) : useOptimalManager ? (
-          <span className="text-slate-500">Авто-тренер: активен</span>
-        ) : null}
       </div>
 
       {/* Тело: Футбольное поле + боковой слот 12-го игрока */}

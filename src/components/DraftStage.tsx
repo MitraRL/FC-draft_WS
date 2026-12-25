@@ -406,13 +406,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       currentCards,
       hoveredCard,
       targetPlayer.formation,
-      draft.settings.useOptimalManager,
     );
   }, [
     currentRound.bannedCardIds,
     currentRound.pickedCardIds,
     draft.players,
-    draft.settings.useOptimalManager,
     hoveredCard,
     previewSide,
   ]);
@@ -1024,7 +1022,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           isPaused={draft.isPaused}
           isActiveTurn={isChooserActive}
           isMySide={isMySide}
-          useOptimalManager={draft.settings.useOptimalManager}
           highlightedLinks={previewSide === side ? highlightedLinksMap : emptyLinksMap}
           hoveredCard={previewSide === side ? hoveredCard : null}
           previewChemDelta={chemDelta}

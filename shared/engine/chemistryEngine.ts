@@ -1,59 +1,149 @@
 import { resolveFormation } from '../formations';
 import type {
   CardChemistryBreakdown,
+  CardChemistryType,
   CardImpactPreview,
   CardLinkDetail,
   ChemLinkType,
   ChemistryCalculationResult,
-  ChemistryOptions,
   DraftCard,
   FormationId,
   FormationPreset,
   FormationSlot,
-  ManagerConfig,
   OptimalSquadResult,
   Position,
   SlotAssignment,
 } from '../types';
 
-interface EffectiveCardWeights {
+/** Идентификаторы редкостей Icon в EA FC 27 (Base, Barclaysmen, WW, WW Red, Thunderstruck, Champion Int.) */
+export const ICON_RARITY_IDS = new Set<number>([12, 21, 35, 53, 157, 161]);
+
+/** Идентификаторы чисто-Hero редкостей в EA FC 27 (без смешанных промо вроде 54/55) */
+export const HERO_RARITY_IDS = new Set<number>([18, 67, 70, 72, 168]);
+
+/** Идентификаторы редкостей Hall of FUT в EA FC 27 (Base Hall of FUT = 9, Hall of FUT: Unleashed = 10) */
+export const HALL_OF_FUT_RARITY_IDS = new Set<number>([9, 10]);
+
+/** Специальные клубные ID, не являющиеся обычными клубами */
+export const ICON_CLUB_ID = '112658';
+export const HERO_CLUB_ID = '114605';
+export const HALL_OF_FUT_CLUB_ID = '132794';
+
+export interface CardChemistryProfile {
+  chemistryType: CardChemistryType;
+  isAlwaysFullChemOnPosition: boolean;
   guaranteedChemistry: 0 | 1 | 2 | 3;
-  clubWeight: number;
-  leagueWeight: number;
-  nationWeight: number;
+  clubLinkWeight: number;
+  leagueLinkWeight: number;
+  nationLinkWeight: number;
   allLeaguesBonus: number;
 }
 
-/** Определяет вклады карточки в счётчики химии (когда она стоит на родной позиции) */
-function getCardWeights(card: DraftCard): EffectiveCardWeights {
-  const profile = card.chemProfile;
+/**
+ * Единая функция определения химического типа карты по правилам EA FC 27:
+ * `'icon' | 'hero' | 'hall_of_fut' | 'standard'`.
+ */
+export function getCardChemistryType(
+  card: Pick<
+    DraftCard,
+    'cardType' | 'chemType' | 'rarityId' | 'rarityName' | 'promoName' | 'clubId' | 'clubName' | 'leagueId'
+  >,
+): CardChemistryType {
+  if (
+    card.chemType === 'icon' ||
+    card.chemType === 'hero' ||
+    card.chemType === 'hall_of_fut' ||
+    card.chemType === 'standard'
+  ) {
+    return card.chemType;
+  }
 
-  if (card.cardType === 'ICON') {
+  const clubId = String(card.clubId ?? '').trim().toLowerCase();
+  const leagueId = String(card.leagueId ?? '').trim().toLowerCase();
+  const rarityText = `${card.rarityName ?? ''} ${card.promoName ?? ''}`.trim();
+  const clubText = String(card.clubName ?? '').trim();
+
+  // 1. ICON (проверяется до HERO, чтобы гибридные записи с leagueId='icons' вроде Louisa Necib оставались ICON)
+  if (
+    card.cardType === 'ICON' ||
+    clubId === ICON_CLUB_ID ||
+    clubId === 'icon' ||
+    leagueId === 'icons' ||
+    (typeof card.rarityId === 'number' && ICON_RARITY_IDS.has(card.rarityId)) ||
+    /\bicons?\b/i.test(rarityText)
+  ) {
+    return 'icon';
+  }
+
+  // 2. HALL OF FUT (Base Hall of FUT = 9, Hall of FUT: Unleashed = 10, clubId = 132794)
+  if (
+    (typeof card.rarityId === 'number' && HALL_OF_FUT_RARITY_IDS.has(card.rarityId)) ||
+    clubId === HALL_OF_FUT_CLUB_ID ||
+    /hall\s*of\s*fut/i.test(rarityText) ||
+    /hall\s*of\s*fut/i.test(clubText)
+  ) {
+    return 'hall_of_fut';
+  }
+
+  // 3. HERO (включая промо-версии с cardType='HERO' или clubId='114605')
+  if (
+    card.cardType === 'HERO' ||
+    clubId === HERO_CLUB_ID ||
+    clubId.startsWith('hero_') ||
+    (typeof card.rarityId === 'number' && HERO_RARITY_IDS.has(card.rarityId)) ||
+    /\bhero(?:es)?\b/i.test(rarityText)
+  ) {
+    return 'hero';
+  }
+
+  return 'standard';
+}
+
+/**
+ * Возвращает полный химический профиль и веса линков карты по актуальным правилам EA FC 27:
+ * - `icon`: на своей позиции 3/3, +1 ко ВСЕМ лигам состава, +1 к своей нации, 0 к клубу;
+ * - `hero` и `hall_of_fut`: на своей позиции 3/3, +1 к своей лиге, +1 к своей нации, 0 к клубу;
+ * - `standard`: по порогам Клуб (2/4/7), Лига (3/5/8), Нация (2/5/8), вклад +1/+1/+1.
+ */
+export function getCardChemistryProfile(card: DraftCard): CardChemistryProfile {
+  const chemistryType = getCardChemistryType(card);
+  const override = card.chemProfile;
+
+  if (chemistryType === 'icon') {
+    const guaranteedChemistry = override?.guaranteedChemistry ?? 3;
     return {
-      guaranteedChemistry: profile?.guaranteedChemistry ?? 3,
-      clubWeight: profile?.clubWeight ?? 0,
-      leagueWeight: profile?.leagueWeight ?? 0,
-      nationWeight: profile?.nationWeight ?? 2,
-      allLeaguesBonus: profile?.allLeaguesBonus ?? 1,
+      chemistryType,
+      isAlwaysFullChemOnPosition: guaranteedChemistry >= 3,
+      guaranteedChemistry,
+      clubLinkWeight: override?.clubWeight ?? 0,
+      leagueLinkWeight: override?.leagueWeight ?? 0,
+      nationLinkWeight: override?.nationWeight ?? 1,
+      allLeaguesBonus: override?.allLeaguesBonus ?? 1,
     };
   }
 
-  if (card.cardType === 'HERO') {
+  if (chemistryType === 'hall_of_fut' || chemistryType === 'hero') {
+    const guaranteedChemistry = override?.guaranteedChemistry ?? 3;
     return {
-      guaranteedChemistry: profile?.guaranteedChemistry ?? 3,
-      clubWeight: profile?.clubWeight ?? 0,
-      leagueWeight: profile?.leagueWeight ?? 2,
-      nationWeight: profile?.nationWeight ?? 1,
-      allLeaguesBonus: profile?.allLeaguesBonus ?? 0,
+      chemistryType,
+      isAlwaysFullChemOnPosition: guaranteedChemistry >= 3,
+      guaranteedChemistry,
+      clubLinkWeight: override?.clubWeight ?? 0,
+      leagueLinkWeight: override?.leagueWeight ?? 1,
+      nationLinkWeight: override?.nationWeight ?? 1,
+      allLeaguesBonus: override?.allLeaguesBonus ?? 0,
     };
   }
 
+  const guaranteedChemistry = override?.guaranteedChemistry ?? 0;
   return {
-    guaranteedChemistry: profile?.guaranteedChemistry ?? 0,
-    clubWeight: profile?.clubWeight ?? 1,
-    leagueWeight: profile?.leagueWeight ?? 1,
-    nationWeight: profile?.nationWeight ?? 1,
-    allLeaguesBonus: profile?.allLeaguesBonus ?? 0,
+    chemistryType: 'standard',
+    isAlwaysFullChemOnPosition: guaranteedChemistry >= 3,
+    guaranteedChemistry,
+    clubLinkWeight: override?.clubWeight ?? 1,
+    leagueLinkWeight: override?.leagueWeight ?? 1,
+    nationLinkWeight: override?.nationWeight ?? 1,
+    allLeaguesBonus: override?.allLeaguesBonus ?? 0,
   };
 }
 
@@ -82,23 +172,34 @@ function getNationPoints(count: number): number {
 }
 
 function isRealLeague(card: DraftCard): boolean {
-  return card.cardType !== 'ICON' && card.leagueId !== '' && card.leagueId !== 'icons';
+  const chemType = getCardChemistryType(card);
+  const leagueId = String(card.leagueId ?? '').trim().toLowerCase();
+  return chemType !== 'icon' && leagueId !== '' && leagueId !== 'icons';
 }
 
 function isRealClub(card: DraftCard): boolean {
+  const chemType = getCardChemistryType(card);
+  const clubId = String(card.clubId ?? '').trim().toLowerCase();
   return (
-    card.cardType !== 'ICON' &&
-    card.cardType !== 'HERO' &&
-    card.clubId !== '' &&
-    card.clubId !== 'icon' &&
-    !card.clubId.startsWith('hero_')
+    chemType === 'standard' &&
+    clubId !== '' &&
+    clubId !== 'icon' &&
+    clubId !== ICON_CLUB_ID &&
+    clubId !== HERO_CLUB_ID &&
+    clubId !== HALL_OF_FUT_CLUB_ID &&
+    !clubId.startsWith('hero_')
   );
 }
 
-/** Внутренний быстрый расчёт химии по списку слотов и конкретному тренеру */
-function evaluateWithManager(
+/**
+ * Чистый расчёт сыгранности состава EA FC 27 (0–33) строго по 11 игрокам на поле (без тренера):
+ * - Вне своей позиции: личная химия 0 и вклад 0 (включая Icon, Hero, Hall of FUT);
+ * - Пороги: Клуб 2/4/7, Лига 3/5/8, Нация 2/5/8;
+ * - Icon в позиции: 3/3 себе, +1 ко всем лигам состава, +1 к нации;
+ * - Hero / Hall of FUT в позиции: 3/3 себе, +1 к своей лиге, +1 к своей нации, 0 к клубу.
+ */
+export function calculateLineupChemistry(
   assignments: readonly SlotAssignment[],
-  manager: ManagerConfig | null,
 ): ChemistryCalculationResult {
   const clubCounts: Record<string, number> = {};
   const leagueCounts: Record<string, number> = {};
@@ -114,7 +215,7 @@ function evaluateWithManager(
     slot: FormationSlot;
     card: DraftCard;
     inPosition: boolean;
-    weights: EffectiveCardWeights;
+    profile: CardChemistryProfile;
   }> = [];
 
   for (const { slot, card } of assignments) {
@@ -125,33 +226,33 @@ function evaluateWithManager(
     totalOvr += card.ovr;
 
     const inPosition = card.positions.includes(slot.position);
-    const weights = getCardWeights(card);
-    prepared.push({ slot, card, inPosition, weights });
+    const profile = getCardChemistryProfile(card);
+    prepared.push({ slot, card, inPosition, profile });
 
-    // Вне своей позиции — химия 0 и вклад в счётчики 0 (включая Икон и Героев)
+    // Вне своей позиции — химия 0 и вклад в счётчики 0 (включая Icon, Hero и Hall of FUT)
     if (!inPosition) {
       continue;
     }
 
     inPositionCount += 1;
 
-    if (weights.clubWeight > 0 && isRealClub(card)) {
-      clubCounts[card.clubId] = (clubCounts[card.clubId] ?? 0) + weights.clubWeight;
+    if (profile.clubLinkWeight > 0 && isRealClub(card)) {
+      clubCounts[card.clubId] = (clubCounts[card.clubId] ?? 0) + profile.clubLinkWeight;
     }
 
     if (isRealLeague(card)) {
       presentRealLeagues.add(card.leagueId);
-      if (weights.leagueWeight > 0) {
-        leagueCounts[card.leagueId] = (leagueCounts[card.leagueId] ?? 0) + weights.leagueWeight;
+      if (profile.leagueLinkWeight > 0) {
+        leagueCounts[card.leagueId] = (leagueCounts[card.leagueId] ?? 0) + profile.leagueLinkWeight;
       }
     }
 
-    if (weights.nationWeight > 0 && card.nationId) {
-      nationCounts[card.nationId] = (nationCounts[card.nationId] ?? 0) + weights.nationWeight;
+    if (profile.nationLinkWeight > 0 && card.nationId) {
+      nationCounts[card.nationId] = (nationCounts[card.nationId] ?? 0) + profile.nationLinkWeight;
     }
 
-    if (weights.allLeaguesBonus > 0) {
-      allLeaguesBonus += weights.allLeaguesBonus;
+    if (profile.allLeaguesBonus > 0) {
+      allLeaguesBonus += profile.allLeaguesBonus;
     }
   }
 
@@ -160,14 +261,6 @@ function evaluateWithManager(
     for (const leagueId of presentRealLeagues) {
       leagueCounts[leagueId] = (leagueCounts[leagueId] ?? 0) + allLeaguesBonus;
     }
-  }
-
-  // Тренер добавляет +1 к своей лиге и +1 к своей нации
-  if (manager?.leagueId) {
-    leagueCounts[manager.leagueId] = (leagueCounts[manager.leagueId] ?? 0) + 1;
-  }
-  if (manager?.nationId) {
-    nationCounts[manager.nationId] = (nationCounts[manager.nationId] ?? 0) + 1;
   }
 
   let totalChemistry = 0;
@@ -189,7 +282,7 @@ function evaluateWithManager(
     }
 
     const clubPoints =
-      item.weights.clubWeight > 0 && isRealClub(item.card)
+      item.profile.clubLinkWeight > 0 && isRealClub(item.card)
         ? getClubPoints(clubCounts[item.card.clubId] ?? 0)
         : 0;
     const leaguePoints = isRealLeague(item.card)
@@ -200,7 +293,7 @@ function evaluateWithManager(
       : 0;
 
     const rawPoints = clubPoints + leaguePoints + nationPoints;
-    const finalChem = Math.min(3, Math.max(item.weights.guaranteedChemistry, rawPoints)) as
+    const finalChem = Math.min(3, Math.max(item.profile.guaranteedChemistry, rawPoints)) as
       | 0
       | 1
       | 2
@@ -219,16 +312,6 @@ function evaluateWithManager(
     });
   }
 
-  const appliedManager =
-    manager && (manager.leagueId || manager.nationId)
-      ? {
-          leagueId: manager.leagueId,
-          leagueName: manager.leagueName,
-          nationId: manager.nationId,
-          nationName: manager.nationName,
-        }
-      : null;
-
   return {
     totalChemistry,
     inPositionCount,
@@ -238,111 +321,8 @@ function evaluateWithManager(
     clubCounts,
     leagueCounts,
     nationCounts,
-    appliedManager,
+    appliedManager: null,
   };
-}
-
-/**
- * Автоматический точный подбор оптимального тренера (+1 к одной лиге и +1 к одной нации).
- * Проверяются все пороговые лиги (счётчик 2/4/7) и нации (счётчик 1/4/7) игроков с химией < 3.
- */
-function findOptimalManagerResult(
-  assignments: readonly SlotAssignment[],
-): ChemistryCalculationResult {
-  const baseline = evaluateWithManager(assignments, null);
-
-  const leagueNames = new Map<string, string>();
-  const nationNames = new Map<string, string>();
-  const candidateLeagues = new Set<string>();
-  const candidateNations = new Set<string>();
-
-  const chemByCardId = new Map<string, number>();
-  for (const entry of baseline.cards) {
-    chemByCardId.set(entry.cardId, entry.chemistry);
-  }
-
-  for (const { slot, card } of assignments) {
-    if (!card || !card.positions.includes(slot.position)) {
-      continue;
-    }
-    const currentChem = chemByCardId.get(card.id) ?? 0;
-    if (currentChem >= 3) {
-      continue;
-    }
-
-    if (isRealLeague(card)) {
-      leagueNames.set(card.leagueId, card.leagueName);
-      const count = baseline.leagueCounts[card.leagueId] ?? 0;
-      if (count === 2 || count === 4 || count === 7) {
-        candidateLeagues.add(card.leagueId);
-      }
-    }
-
-    if (card.nationId) {
-      nationNames.set(card.nationId, card.nationName);
-      const count = baseline.nationCounts[card.nationId] ?? 0;
-      if (count === 1 || count === 4 || count === 7) {
-        candidateNations.add(card.nationId);
-      }
-    }
-  }
-
-  if (candidateLeagues.size === 0 && candidateNations.size === 0) {
-    return baseline;
-  }
-
-  const leagueChoices: Array<string | undefined> = [
-    undefined,
-    ...Array.from(candidateLeagues).sort(),
-  ];
-  const nationChoices: Array<string | undefined> = [
-    undefined,
-    ...Array.from(candidateNations).sort(),
-  ];
-
-  let bestResult = baseline;
-  let bestFieldCount = 0;
-
-  for (const leagueId of leagueChoices) {
-    for (const nationId of nationChoices) {
-      if (!leagueId && !nationId) {
-        continue;
-      }
-      const fieldCount = (leagueId ? 1 : 0) + (nationId ? 1 : 0);
-      const candidate = evaluateWithManager(assignments, {
-        leagueId,
-        leagueName: leagueId ? leagueNames.get(leagueId) : undefined,
-        nationId,
-        nationName: nationId ? nationNames.get(nationId) : undefined,
-      });
-
-      if (
-        candidate.totalChemistry > bestResult.totalChemistry ||
-        (candidate.totalChemistry === bestResult.totalChemistry &&
-          candidate.totalChemistry > baseline.totalChemistry &&
-          fieldCount < bestFieldCount)
-      ) {
-        bestResult = candidate;
-        bestFieldCount = fieldCount;
-      }
-    }
-  }
-
-  return bestResult;
-}
-
-/**
- * Чистый расчёт сыгранности состава EA FC (0–33) строго по правилам AGENTS.md
- * с поддержкой ручного тренера или автоматического подбора оптимального тренера.
- */
-export function calculateLineupChemistry(
-  assignments: readonly SlotAssignment[],
-  options?: ChemistryOptions,
-): ChemistryCalculationResult {
-  if (options?.useOptimalManager) {
-    return findOptimalManagerResult(assignments);
-  }
-  return evaluateWithManager(assignments, options?.manager ?? null);
 }
 
 interface SubsetOptimizationResult {
@@ -443,7 +423,6 @@ function findNonNativePosition(card: DraftCard): Position {
 function optimizeSubsetPlacement(
   subset: readonly DraftCard[],
   formation: FormationPreset,
-  options?: ChemistryOptions,
 ): SubsetOptimizationResult {
   const initialCapacity = new Map<Position, number>();
   for (const slot of formation.slots) {
@@ -477,7 +456,6 @@ function optimizeSubsetPlacement(
   const validPositionsByIdx = cardEntries.map((entry) => entry.validPositions);
   const n = orderedCards.length;
 
-  // Подсчёт спроса на каждую позицию (нужен, чтобы не ветвиться на «вне позиции» без конкуренции)
   const demandByPos = new Map<Position, number>();
   for (const validList of validPositionsByIdx) {
     for (const pos of validList) {
@@ -485,7 +463,6 @@ function optimizeSubsetPlacement(
     }
   }
 
-  // Суффиксная верхняя граница числа игроков, потенциально способных встать в позицию
   const remainingPlaceable = new Array<number>(n + 1).fill(0);
   for (let i = n - 1; i >= 0; i -= 1) {
     remainingPlaceable[i] =
@@ -495,7 +472,6 @@ function optimizeSubsetPlacement(
   const remainingCap = new Map<Position, number>(initialCapacity);
   const currentChoice = new Array<Position | null>(n).fill(null);
 
-  // Кэш химии по битовой маске in-position карточек
   const maskChemistryCache = new Map<number, number>();
   const bestPrimaryForMask = new Map<number, number>();
   const bestHolder: { value: BestPlacementCandidate | null } = { value: null };
@@ -524,7 +500,7 @@ function optimizeSubsetPlacement(
       });
     }
 
-    const result = calculateLineupChemistry(syntheticAssignments, options);
+    const result = calculateLineupChemistry(syntheticAssignments);
     maskChemistryCache.set(inPosMask, result.totalChemistry);
     return result.totalChemistry;
   };
@@ -594,8 +570,6 @@ function optimizeSubsetPlacement(
       }
     }
 
-    // Пробуем оставить карту вне позиции только если она никуда не влезла
-    // ИЛИ если за её позиции конкурируют другие карты подмножества
     if (!placedInAtLeastOne || hasContestedPosition) {
       currentChoice[idx] = null;
       dfs(idx + 1, inPosMask, inPosCount, primaryMatches);
@@ -607,7 +581,7 @@ function optimizeSubsetPlacement(
   const resolvedBest = bestHolder.value;
   const finalChoice = resolvedBest ? resolvedBest.choice : new Array<Position | null>(n).fill(null);
   const startingAssignments = materializeAssignments(formation, orderedCards, finalChoice);
-  const chemistry = calculateLineupChemistry(startingAssignments, options);
+  const chemistry = calculateLineupChemistry(startingAssignments);
 
   return {
     startingAssignments,
@@ -640,21 +614,19 @@ function isBetterSquadCandidate(
 }
 
 /**
- * Автоматический подбор оптимального состава:
+ * Автоматический подбор оптимального состава (строго по 11 игрокам без тренера):
  * - при <= 11 картах ищет лучшую расстановку по слотам схемы;
- * - при 12 картах (с 12-м игроком из Ящика Пандоры) перебирает все 12 подмножеств по 11 карт
- *   с backtracking по слотам и дедупликацией одинаковых позиций.
+ * - при 12 картах (с 12-м игроком из Ящика Пандоры) перебирает все 12 подмножеств по 11 карт.
  * Тай-брейкеры: макс. химия -> макс. в позиции -> макс. сумма OVR.
  */
 export function findOptimalSquadChemistry(
   cards: readonly DraftCard[],
   formationInput: FormationPreset | FormationId,
-  options?: ChemistryOptions,
 ): OptimalSquadResult {
   const formation = resolveFormation(formationInput);
 
   if (cards.length <= formation.slots.length) {
-    const result = optimizeSubsetPlacement(cards, formation, options);
+    const result = optimizeSubsetPlacement(cards, formation);
     return {
       startingAssignments: result.startingAssignments,
       benchedCard: null,
@@ -665,13 +637,12 @@ export function findOptimalSquadChemistry(
     };
   }
 
-  // Перебор всех 12 подмножеств по 11 карточек (оставляя 1 карту на скамейке)
   let bestResult: SubsetOptimizationResult | null = null;
   let bestBenchedCard: DraftCard | null = null;
 
   for (let omitIndex = 0; omitIndex < cards.length; omitIndex += 1) {
     const subset = cards.filter((_, idx) => idx !== omitIndex);
-    const evaluated = optimizeSubsetPlacement(subset, formation, options);
+    const evaluated = optimizeSubsetPlacement(subset, formation);
 
     if (isBetterSquadCandidate(evaluated, bestResult)) {
       bestResult = evaluated;
@@ -694,10 +665,12 @@ export function findOptimalSquadChemistry(
 export function getCardLinkTypes(cardA: DraftCard, cardB: DraftCard): ChemLinkType[] {
   const links: ChemLinkType[] = [];
 
-  const aIsIcon = cardA.cardType === 'ICON';
-  const bIsIcon = cardB.cardType === 'ICON';
+  const aType = getCardChemistryType(cardA);
+  const bType = getCardChemistryType(cardB);
+  const aIsIcon = aType === 'icon';
+  const bIsIcon = bType === 'icon';
 
-  // Икона даёт +1 ко всем лигам любого не-Икона игрока
+  // Икона даёт +1 ко всем лигам любого игрока с реальной лигой (включая Hero и Hall of FUT)
   if ((aIsIcon && isRealLeague(cardB)) || (bIsIcon && isRealLeague(cardA))) {
     links.push('icon');
   }
@@ -718,7 +691,7 @@ export function getCardLinkTypes(cardA: DraftCard, cardB: DraftCard): ChemLinkTy
 }
 
 /**
- * Живое превью влияния карточки при наведении на доске:
+ * Живое превью влияния карточки при наведении на доске (строго без авто-тренера):
  * возвращает список id карт состава с общими линками (club / league / nation / icon)
  * и дельту итоговой сыгранности (newChem - oldChem).
  */
@@ -726,16 +699,14 @@ export function previewCardImpact(
   currentCards: readonly DraftCard[],
   candidateCard: DraftCard,
   formationInput: FormationPreset | FormationId,
-  useOptimalManager = false,
 ): CardImpactPreview {
   const formation = resolveFormation(formationInput);
-  const options: ChemistryOptions = { useOptimalManager };
 
-  const currentResult = findOptimalSquadChemistry(currentCards, formation, options);
+  const currentResult = findOptimalSquadChemistry(currentCards, formation);
   const projectedCards = currentCards.some((card) => card.id === candidateCard.id)
     ? [...currentCards]
     : [...currentCards, candidateCard];
-  const projectedResult = findOptimalSquadChemistry(projectedCards, formation, options);
+  const projectedResult = findOptimalSquadChemistry(projectedCards, formation);
 
   const links: CardLinkDetail[] = [];
   const linkedCardIds: string[] = [];

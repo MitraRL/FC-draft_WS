@@ -407,15 +407,18 @@ export type Fc27SyncResponse =
       error: string;
     };
 
+/** Тип химического профиля карты по правилам EA FC 27 */
+export type CardChemistryType = 'icon' | 'hero' | 'hall_of_fut' | 'standard';
+
 /** Особый профиль сыгранности карточки (например, для промо-карт или кастомных правил) */
 export interface CardChemProfile {
   /** Гарантированный минимум химии при нахождении на родной позиции */
   guaranteedChemistry?: 0 | 1 | 2 | 3;
-  /** Вклад в счётчик клуба на родной позиции (по умолчанию 1 для STANDARD/PROMO/TOTW, 0 для ICON/HERO) */
+  /** Вклад в счётчик клуба на родной позиции (по умолчанию 1 для STANDARD/PROMO/TOTW, 0 для ICON/HERO/HALL_OF_FUT) */
   clubWeight?: number;
-  /** Вклад в счётчик своей лиги на родной позиции (по умолчанию 1, для HERO = 2, для ICON = 0) */
+  /** Вклад в счётчик своей лиги на родной позиции (EA FC 27: 1 для STANDARD/HERO/HALL_OF_FUT, 0 для ICON) */
   leagueWeight?: number;
-  /** Вклад в счётчик нации на родной позиции (по умолчанию 1, для ICON = 2) */
+  /** Вклад в счётчик нации на родной позиции (EA FC 27: 1 для всех типов) */
   nationWeight?: number;
   /** Бонус ко ВСЕМ лигам состава (для ICON = 1) */
   allLeaguesBonus?: number;
@@ -504,6 +507,8 @@ export interface DraftCard {
   sourceImageUrl?: string;
   /** PORTRAIT — портрет/динамическое фото внутри щита EA FC 27; FULL_CARD — готовый полный рендер */
   imageKind?: CardImageKind;
+  /** Явный химический тип карты (компактный флаг для публичных снапшотов) */
+  chemType?: CardChemistryType;
   chemProfile?: CardChemProfile;
 }
 
@@ -774,8 +779,8 @@ export interface DraftSettings {
   initialTimerSeconds: number;
   /** Режим дебаффа при истечении таймера хода (00:00) */
   timeoutDebuffMode?: TimeoutDebuffMode;
-  /** Автоматический подбор оптимального тренера при расчёте химии */
-  useOptimalManager: boolean;
+  /** @deprecated Авто-тренер удалён — химия считается строго по 11 игрокам на поле */
+  useOptimalManager?: boolean;
   /** Кто делает первый ход в 1-м раунде */
   firstTurnSide: PlayerSide;
   /** Правило выбора первого хода в каждом раунде */
