@@ -402,14 +402,23 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     }
     const targetPlayer = draft.players[previewSide];
     const currentCards = getPlayerAllCards(targetPlayer);
+    const roundSlotIds = currentRound.slotIdsBySide?.[previewSide] ?? currentRound.slotIds;
     return previewCardImpact(
       currentCards,
       hoveredCard,
       targetPlayer.formation,
+      {
+        currentSlots: targetPlayer.slots,
+        roundSlotIds,
+        manualSlotArrangement: targetPlayer.manualSlotArrangement,
+        benchedCard: targetPlayer.optimalSquad.benchedCard,
+      },
     );
   }, [
     currentRound.bannedCardIds,
     currentRound.pickedCardIds,
+    currentRound.slotIds,
+    currentRound.slotIdsBySide,
     draft.players,
     hoveredCard,
     previewSide,
@@ -1027,6 +1036,23 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           previewChemDelta={chemDelta}
           onPitchCardHover={handlePitchCardHover}
           onPitchCardLeave={handlePitchCardLeave}
+          canSwapSlots={
+            !session.isWatchSpectator &&
+            !draft.isPaused &&
+            (session.appMode === 'LOCAL' ||
+              (draft.controlMode === 'HOST_ONLY'
+                ? session.isHost
+                : session.identity?.side === side))
+          }
+          onSwapSlots={(fromSlotId, toSlotId) => {
+            soundEngine.playClick();
+            void session.dispatchDraftAction({
+              type: 'SWAP_SLOTS',
+              side,
+              fromSlotId,
+              toSlotId,
+            });
+          }}
         />
       </aside>
     );

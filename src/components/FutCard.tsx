@@ -670,6 +670,8 @@ export interface FutCardProps {
   lockLabel?: string;
   /** Разрешать клик для просмотра карточки в режиме наблюдателя (?watch=), даже если visualState !== 'available' */
   allowInspectClick?: boolean;
+  /** Выделение карты на поле как источника ручной перестановки слотов (клик-клик) */
+  isSwapSelected?: boolean;
   onClick?: () => void;
   onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
   onMouseLeave?: () => void;
@@ -687,6 +689,7 @@ export function FutCard({
   disabledReason,
   lockLabel,
   allowInspectClick = false,
+  isSwapSelected = false,
   onClick,
   onMouseEnter,
   onMouseLeave,
@@ -789,8 +792,11 @@ export function FutCard({
   const displayNameSize = Math.min(11.25, 137 / Math.max(1, displayName.length));
   const isMini = size === 'mini';
   const isBoard = size === 'board';
+  const isPitch = size === 'pitch';
   const isDetail = size === 'preview' || size === 'modal';
-  const isClickable = isBoard && (visualState === 'available' || allowInspectClick) && Boolean(onClick);
+  const isClickable =
+    Boolean(onClick) &&
+    ((isBoard && (visualState === 'available' || allowInspectClick)) || isPitch);
   const isBanned = isMini || (isBoard && visualState === 'banned');
   const owner = pickedBySide ?? (visualState === 'picked-red' ? 'RED' : visualState === 'picked-blue' ? 'BLUE' : undefined);
   const isLocked = isBoard && visualState === 'locked';
@@ -809,11 +815,13 @@ export function FutCard({
         ? 'opacity-75 drop-shadow-[0_0_10px_rgba(56,189,248,0.8)]'
         : isLocked
           ? 'opacity-45 grayscale-[60%]'
-          : hasHighlight
-            ? 'z-20 scale-110 drop-shadow-[0_0_16px_rgba(52,211,153,0.95)]'
-            : size === 'pitch' && !inPosition
-              ? 'opacity-85 grayscale-[35%]'
-              : '';
+          : isSwapSelected
+            ? 'fc-card--swap-selected z-30 scale-110'
+            : hasHighlight
+              ? 'z-20 scale-110 drop-shadow-[0_0_16px_rgba(52,211,153,0.95)]'
+              : size === 'pitch' && !inPosition
+                ? 'opacity-85 grayscale-[35%]'
+                : '';
 
   const appearance = {
     '--fc-top': shellConfig.svgTopColor,
@@ -839,11 +847,12 @@ export function FutCard({
     <div
       data-card-size={size}
       data-card-id={card.id}
-      role={isBoard ? 'button' : undefined}
+      data-in-position={isPitch ? String(inPosition) : undefined}
+      role={isBoard || isClickable ? 'button' : undefined}
       tabIndex={isClickable ? 0 : undefined}
       aria-disabled={isBoard ? !isClickable : undefined}
       aria-label={isBoard ? `${card.name}, ${card.ovr}, ${getPositionLabel(primary)}` : undefined}
-      title={disabledReason ?? card.name}
+      title={disabledReason ?? (isPitch && !inPosition ? `${card.name} — Вне позиции (химия 0/3, 0 линков)` : card.name)}
       onClick={isClickable ? onClick : undefined}
       onKeyDown={isClickable ? (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
@@ -936,9 +945,24 @@ export function FutCard({
         {isLocked && !owner && (
           <span className={`fc-card__lock ${lockLabel ? 'fc-card__lock--labeled' : ''}`}><Lock aria-label="Недоступна" />{lockLabel && <span>{lockLabel}</span>}</span>
         )}
+        {isPitch && !inPosition && (
+          <span
+            className="fc-card__oop-badge"
+            data-out-of-position="true"
+            aria-label="Вне позиции"
+            title="Вне позиции · Химия 0/3 · 0 линков"
+          >
+            !
+          </span>
+        )}
         {chemistry !== undefined && (
-          <div className={`fc-card__chemistry ${inPosition ? '' : 'fc-card__chemistry--out'}`} title={`Сыгранность: ${chemistry}/3`}>
-            {[0, 1, 2].map((index) => <span key={index} data-filled={index < chemistry} />)}
+          <div
+            className={`fc-card__chemistry ${inPosition ? '' : 'fc-card__chemistry--out'}`}
+            title={inPosition ? `Сыгранность: ${chemistry}/3` : 'Вне позиции: 0/3 (0 линков)'}
+          >
+            {[0, 1, 2].map((index) => (
+              <span key={index} data-filled={inPosition && index < chemistry} />
+            ))}
           </div>
         )}
         {hasHighlight && (

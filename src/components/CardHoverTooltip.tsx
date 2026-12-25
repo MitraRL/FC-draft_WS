@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Coins, Info, Link2, Lock, Shield, Sparkles } from 'lucide-react';
+import { getCardChemistryType } from '@shared/engine/chemistryEngine';
 import type { CardImpactPreview, DraftCard, PlayerSide } from '@shared/types';
 import { CARD_TYPE_LABELS_RU, FutCard, getCardPlayStylesPlus, getCardStats, getPositionLabel } from './FutCard';
 
@@ -140,7 +141,15 @@ export function CardHoverTooltip({
             <div><dt className="text-slate-400">Лига</dt><dd>{card.leagueName}</dd></div>
             <div>
               <dt className="text-slate-400">Клуб</dt>
-              <dd>{card.cardType === 'ICON' ? 'Кумир (+1 ко всем лигам)' : card.cardType === 'HERO' ? 'Герой (+2 к лиге)' : card.clubName}</dd>
+              <dd>
+                {(() => {
+                  const chemType = getCardChemistryType(card);
+                  if (chemType === 'icon') return 'Кумир (+1 ко всем лигам, +1 к нации)';
+                  if (chemType === 'hall_of_fut') return 'Hall of FUT (+1 к лиге, +1 к нации)';
+                  if (chemType === 'hero') return 'Герой (+1 к лиге, +1 к нации)';
+                  return card.clubName;
+                })()}
+              </dd>
             </div>
             {playStyles.length > 0 && (
               <div><dt className="text-amber-200">PlayStyle+</dt><dd>{playStyles.join(', ')}</dd></div>
@@ -174,12 +183,12 @@ export function CardHoverTooltip({
           </span>
           <span
             className={`font-black ${
-              pitchChemistry.inPosition ? 'text-sky-300' : 'text-rose-300'
+              pitchChemistry.inPosition ? 'text-sky-300' : 'text-amber-300'
             }`}
           >
             {pitchChemistry.inPosition
               ? `Сыгранность: ${pitchChemistry.chemistry} / 3`
-              : 'Вне позиции (химия 0)'}
+              : 'Вне позиции · 0/3 (0 линков)'}
           </span>
         </div>
       )}

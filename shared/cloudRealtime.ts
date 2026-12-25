@@ -31,6 +31,7 @@ export type GuestAllowedDraftAction = Extract<
   | { type: 'PICK_CARD' }
   | { type: 'SELECT_SLOT' }
   | { type: 'CANCEL_SLOT_SELECTION' }
+  | { type: 'SWAP_SLOTS' }
   | { type: 'OPEN_PANDORA' }
 >;
 
@@ -40,6 +41,7 @@ const GUEST_ALLOWED_ACTION_TYPES = new Set<string>([
   'PICK_CARD',
   'SELECT_SLOT',
   'CANCEL_SLOT_SELECTION',
+  'SWAP_SLOTS',
   'OPEN_PANDORA',
 ]);
 
@@ -385,6 +387,22 @@ export function authorizeCloudPlayerAction(
     return {
       ok: true,
       payload: { pin: obj.pin.trim(), clientId, action: { type: 'CANCEL_SLOT_SELECTION' } },
+    };
+  }
+  if (action.type === 'SWAP_SLOTS') {
+    const side = action.side === 'RED' || action.side === 'BLUE' ? action.side : null;
+    const fromSlotId = typeof action.fromSlotId === 'string' && action.fromSlotId.trim() ? action.fromSlotId.trim().slice(0, 32) : '';
+    const toSlotId = typeof action.toSlotId === 'string' && action.toSlotId.trim() ? action.toSlotId.trim().slice(0, 32) : '';
+    if (!side || !fromSlotId || !toSlotId || fromSlotId === toSlotId) {
+      return { ok: false, error: 'INVALID_PAYLOAD' };
+    }
+    return {
+      ok: true,
+      payload: {
+        pin: obj.pin.trim(),
+        clientId,
+        action: { type: 'SWAP_SLOTS', side, fromSlotId, toSlotId },
+      },
     };
   }
   return {

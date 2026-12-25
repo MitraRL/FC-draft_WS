@@ -42,7 +42,11 @@ import type {
   TurnStep,
   VetoFirstBanRule,
 } from '../types';
-import { findOptimalSquadChemistry } from './chemistryEngine';
+import {
+  evaluateSlottedSquadChemistry,
+  findOptimalSquadChemistry,
+  isCardInSlotPosition,
+} from './chemistryEngine';
 import { isMarketEligibleCard } from '../marketEligibility';
 
 /** Настройки драфта по умолчанию */
@@ -312,17 +316,21 @@ export function buildRoundTurnTape(
   return steps;
 }
 
-/** Возвращает все карточки игрока (основные слоты + 12-й игрок из Ящика Пандоры) */
+/** Возвращает все уникальные карточки игрока (основные слоты + запасной/12-й игрок из Ящика Пандоры) */
 export function getPlayerAllCards(player: PlayerDraftState): DraftCard[] {
   const cards: DraftCard[] = [];
-  for (const card of Object.values(player.slots)) {
-    if (card) {
+  const seenIds = new Set<string>();
+  const pushUnique = (card: DraftCard | null | undefined) => {
+    if (card && !seenIds.has(card.id)) {
+      seenIds.add(card.id);
       cards.push(card);
     }
+  };
+  for (const card of Object.values(player.slots)) {
+    pushUnique(card);
   }
-  if (player.pandoraCard) {
-    cards.push(player.pandoraCard);
-  }
+  pushUnique(player.benchedCard);
+  pushUnique(player.pandoraCard);
   return cards;
 }
 
@@ -365,16 +373,77 @@ export function hasDuplicateBasePlayer(player: PlayerDraftState, basePlayerId: s
       return true;
     }
   }
+  if (player.benchedCard && player.benchedCard.basePlayerId === basePlayerId) {
+    return true;
+  }
   if (player.pandoraCard && player.pandoraCard.basePlayerId === basePlayerId) {
     return true;
   }
   return false;
 }
 
-/** Пересчитывает оптимальный состав игрока (11 из 11 или 11 из 12, строго без тренера) */
+/**
+ * Единая точка расчёта сыгранности игрока (используется и на хосте, и в publicSnapshot на клиенте/зрителе):
+ * - при <= 11 картах или после ручной перестановки (`manualSlotArrangement`) считает строго по фактическим
+ *   `player.slots` на поле без скрытой перетасовки (игрок вне `slot.position` получает 0/3 и 0 линков);
+ * - при 12 картах (все 11 основных слотов + Пандора) и без ручной перестановки автоматически выбирает
+ *   лучшие 11 из 12 по правилам EA FC 27 (химия -> макс. в позиции -> сумма OVR).
+ */
+export function computePlayerSquadChemistry(
+  player: Pick<
+    PlayerDraftState,
+    'formation' | 'slots' | 'pandoraCard' | 'benchedCard' | 'manualSlotArrangement'
+  >,
+) {
+  const filledMainSlots = player.formation.slots.reduce(
+    (count, slot) => (player.slots[slot.slotId] ? count + 1 : count),
+    0,
+  );
+  const allCardsCount = (() => {
+    const seen = new Set<string>();
+    for (const slot of player.formation.slots) {
+      const c = player.slots[slot.slotId];
+      if (c) seen.add(c.id);
+    }
+    if (player.benchedCard) seen.add(player.benchedCard.id);
+    if (player.pandoraCard) seen.add(player.pandoraCard.id);
+    return seen.size;
+  })();
+
+  if (
+    !player.manualSlotArrangement &&
+    filledMainSlots >= player.formation.slots.length &&
+    allCardsCount > player.formation.slots.length
+  ) {
+    const uniqueAll: DraftCard[] = [];
+    const seen = new Set<string>();
+    for (const slot of player.formation.slots) {
+      const c = player.slots[slot.slotId];
+      if (c && !seen.has(c.id)) {
+        seen.add(c.id);
+        uniqueAll.push(c);
+      }
+    }
+    if (player.benchedCard && !seen.has(player.benchedCard.id)) {
+      seen.add(player.benchedCard.id);
+      uniqueAll.push(player.benchedCard);
+    }
+    if (player.pandoraCard && !seen.has(player.pandoraCard.id)) {
+      seen.add(player.pandoraCard.id);
+      uniqueAll.push(player.pandoraCard);
+    }
+    return findOptimalSquadChemistry(uniqueAll, player.formation);
+  }
+
+  const benchCard = player.manualSlotArrangement
+    ? (player.benchedCard ?? null)
+    : (player.pandoraCard ?? null);
+  return evaluateSlottedSquadChemistry(player.slots, player.formation, benchCard);
+}
+
+/** Пересчитывает состав и сыгранность игрока строго по фактическим слотам (или 11 из 12 до ручного свапа) */
 function recomputePlayerOptimalSquad(player: PlayerDraftState): PlayerDraftState {
-  const allCards = getPlayerAllCards(player);
-  const optimalSquad = findOptimalSquadChemistry(allCards, player.formation);
+  const optimalSquad = computePlayerSquadChemistry(player);
   return {
     ...player,
     optimalSquad,
@@ -405,7 +474,9 @@ function createInitialPlayerState(
     pandoraUsed: false,
     pandoraCard: null,
     pandoraOutcome: null,
-    optimalSquad: findOptimalSquadChemistry([], formation),
+    manualSlotArrangement: false,
+    benchedCard: null,
+    optimalSquad: evaluateSlottedSquadChemistry(slots, formation, null),
   };
 }
 
@@ -705,6 +776,8 @@ function clonePlayerState(player: PlayerDraftState): PlayerDraftState {
   return {
     ...player,
     slots: { ...player.slots },
+    manualSlotArrangement: Boolean(player.manualSlotArrangement),
+    benchedCard: player.benchedCard ?? null,
     optimalSquad: {
       ...player.optimalSquad,
       startingAssignments: player.optimalSquad.startingAssignments.map((item) => ({ ...item })),
@@ -1095,7 +1168,7 @@ export function getCardPickability(
   const requiredPos = state.currentTurn.requiredPosition;
   const nativeMatchingSlots = requiredPos
     ? roleCompatibleSlots.filter((slot) => slot.position === requiredPos)
-    : roleCompatibleSlots.filter((slot) => card.positions.includes(slot.position));
+    : roleCompatibleSlots.filter((slot) => isCardInSlotPosition(card, slot.position));
 
   const isOutOfPosition = nativeMatchingSlots.length === 0;
   const candidateSlots = isOutOfPosition ? roleCompatibleSlots : nativeMatchingSlots;
@@ -1455,11 +1528,37 @@ function commitPickIntoSlot(
   const currentPlayer = clonePlayerState(state.players[side]);
   currentPlayer.budget -= card.tierCost;
   currentPlayer.slots[slotId] = card;
+
+  // Умная авто-расстановка по умолчанию (до ручных свапов):
+  // если новая карта встала не на свою позицию (например, второй LB попал на RB,
+  // а на LB стоит универсал LB/RB) — меняем их местами, чтобы оба стояли в позиции.
+  // Если оба чистые LB, ни один не подходит под RB — первый остаётся на LB с химией, второй на RB с 0/3.
+  let finalPlacedSlotId = slotId;
+  if (!currentPlayer.manualSlotArrangement) {
+    const targetSlot = currentPlayer.formation.slots.find((s) => s.slotId === slotId);
+    if (targetSlot && !isCardInSlotPosition(card, targetSlot.position)) {
+      for (const otherSlot of currentPlayer.formation.slots) {
+        if (otherSlot.slotId === slotId) continue;
+        const otherCard = currentPlayer.slots[otherSlot.slotId];
+        if (!otherCard) continue;
+        if (
+          isCardInSlotPosition(card, otherSlot.position) &&
+          isCardInSlotPosition(otherCard, targetSlot.position)
+        ) {
+          currentPlayer.slots[otherSlot.slotId] = card;
+          currentPlayer.slots[slotId] = otherCard;
+          finalPlacedSlotId = otherSlot.slotId;
+          break;
+        }
+      }
+    }
+  }
+
   const updatedPlayer = recomputePlayerOptimalSquad(currentPlayer);
 
   const cursor = advanceTurnCursor(updatedRounds, state.currentRoundIndex, state.currentStepIndex);
   const slotLabel =
-    updatedPlayer.formation.slots.find((s) => s.slotId === slotId)?.label ?? slotId;
+    updatedPlayer.formation.slots.find((s) => s.slotId === finalPlacedSlotId)?.label ?? finalPlacedSlotId;
   const nextLog = appendLog(
     state.actionLog,
     round.roundNumber,
@@ -2082,6 +2181,115 @@ function reduceDraftAction(
       };
     }
 
+    case 'SWAP_SLOTS': {
+      if (state.status === 'FORMATION_VETO') {
+        return fail(state, 'WRONG_TURN_PHASE', 'Перестановка слотов доступна после начала драфта.');
+      }
+      if (state.isPaused && state.status === 'IN_PROGRESS') {
+        return fail(state, 'DRAFT_PAUSED', 'Драфт на паузе — перестановка временно заблокирована.');
+      }
+      if (state.controlMode === 'HOST_ONLY') {
+        if (!actor.isHost) {
+          return fail(state, 'UNAUTHORIZED_ACTION', 'Управление у ведущего (режим просмотра).');
+        }
+      } else {
+        // В PLAYERS и LOCAL хост может переставлять свою сторону (и любую в LOCAL),
+        // а подключённый игрок — строго только свой собственный состав; зрителям запрещено.
+        const isLocalHost = actor.isHost && state.settings.appMode === 'LOCAL';
+        if (!isLocalHost) {
+          if (!actor.actorSide || actor.actorSide !== action.side) {
+            return fail(
+              state,
+              'UNAUTHORIZED_ACTION',
+              'Можно переставлять игроков только внутри собственного состава.',
+            );
+          }
+        }
+      }
+
+      const { side, fromSlotId, toSlotId } = action;
+      if (!fromSlotId || !toSlotId || fromSlotId === toSlotId) {
+        return fail(state, 'INVALID_SLOT', 'Выберите два разных слота для перестановки.');
+      }
+
+      const currentPlayer = clonePlayerState(state.players[side]);
+      const validSlotIds = new Set(currentPlayer.formation.slots.map((s) => s.slotId));
+      const hasBenchCard = Boolean(
+        currentPlayer.pandoraCard || currentPlayer.benchedCard || currentPlayer.optimalSquad.benchedCard,
+      );
+      const isValidTarget = (id: string) => validSlotIds.has(id) || (id === 'BENCH' && hasBenchCard);
+
+      if (!isValidTarget(fromSlotId) || !isValidTarget(toSlotId)) {
+        return fail(state, 'INVALID_SLOT', 'Указан недопустимый слот расстановки.');
+      }
+
+      // Если до этого отображался авто-подбор 11 из 12 (Пандора), сначала материализуем его в slots + benchedCard
+      if (!currentPlayer.manualSlotArrangement) {
+        if (currentPlayer.optimalSquad.benchedCard) {
+          for (const assignment of currentPlayer.optimalSquad.startingAssignments) {
+            currentPlayer.slots[assignment.slot.slotId] = assignment.card;
+          }
+          currentPlayer.benchedCard = currentPlayer.optimalSquad.benchedCard;
+        } else {
+          currentPlayer.benchedCard = currentPlayer.pandoraCard ?? null;
+        }
+      }
+
+      const readSlotCard = (id: string): DraftCard | null =>
+        id === 'BENCH' ? (currentPlayer.benchedCard ?? null) : (currentPlayer.slots[id] ?? null);
+      const writeSlotCard = (id: string, value: DraftCard | null) => {
+        if (id === 'BENCH') {
+          currentPlayer.benchedCard = value;
+        } else {
+          currentPlayer.slots[id] = value;
+        }
+      };
+
+      const cardA = readSlotCard(fromSlotId);
+      const cardB = readSlotCard(toSlotId);
+      if (!cardA && !cardB) {
+        return fail(state, 'INVALID_SLOT', 'Оба выбранных слота пусты.');
+      }
+
+      const snapshot = createSnapshot(
+        state,
+        `Перестановка слотов (${currentPlayer.name}: ${fromSlotId} ↔ ${toSlotId})`,
+      );
+
+      writeSlotCard(fromSlotId, cardB);
+      writeSlotCard(toSlotId, cardA);
+      currentPlayer.manualSlotArrangement = true;
+
+      const updatedPlayer = recomputePlayerOptimalSquad(currentPlayer);
+      const labelOf = (id: string) =>
+        id === 'BENCH'
+          ? '12-й'
+          : (updatedPlayer.formation.slots.find((s) => s.slotId === id)?.label ?? id);
+      const roundNumber = state.rounds[state.currentRoundIndex]?.roundNumber ?? 1;
+      const nextLog = appendLog(
+        state.actionLog,
+        roundNumber,
+        'SWAP_SLOTS',
+        `${updatedPlayer.name} переставил слоты ${labelOf(fromSlotId)} ↔ ${labelOf(toSlotId)} (химия ${updatedPlayer.optimalSquad.totalChemistry}/33)`,
+        side,
+      );
+
+      return {
+        ok: true,
+        state: {
+          ...state,
+          updatedAt: new Date(nowMs).toISOString(),
+          players: {
+            ...state.players,
+            [side]: updatedPlayer,
+          },
+          actionLog: nextLog,
+          history: [...state.history, snapshot].slice(-25),
+          future: [],
+        },
+      };
+    }
+
     case 'OPEN_PANDORA': {
       const auth = canActorPerformTurnAction(state, actor);
       if (!auth.allowed) {
@@ -2139,6 +2347,9 @@ function reduceDraftAction(
       nextPlayerBase.pandoraUsed = true;
       nextPlayerBase.pandoraCard = drawnCard;
       nextPlayerBase.pandoraOutcome = chosenOutcome;
+      if (nextPlayerBase.manualSlotArrangement) {
+        nextPlayerBase.benchedCard = drawnCard;
+      }
 
       const updatedPlayer = recomputePlayerOptimalSquad(nextPlayerBase);
 

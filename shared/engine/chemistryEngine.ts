@@ -191,9 +191,29 @@ function isRealClub(card: DraftCard): boolean {
   );
 }
 
+/** Нормализация кода позиции для строгого точного сравнения ('LB' != 'RB', 'LM' != 'LW') */
+export function normalizePositionCode(pos: string | undefined | null): string {
+  return String(pos ?? '').trim().toUpperCase();
+}
+
 /**
- * Чистый расчёт сыгранности состава EA FC 27 (0–33) строго по 11 игрокам на поле (без тренера):
- * - Вне своей позиции: личная химия 0 и вклад 0 (включая Icon, Hero, Hall of FUT);
+ * Строгая проверка совпадения позиции слота с массивом `card.positions`:
+ * карта считается на своей позиции ТОЛЬКО при точном наличии кода `slotPosition` в `card.positions`.
+ */
+export function isCardInSlotPosition(
+  card: Pick<DraftCard, 'positions'>,
+  slotPosition: Position | string,
+): boolean {
+  const target = normalizePositionCode(slotPosition);
+  if (!target || !Array.isArray(card.positions)) {
+    return false;
+  }
+  return card.positions.some((pos) => normalizePositionCode(pos) === target);
+}
+
+/**
+ * Чистый расчёт сыгранности состава EA FC 27 (0–33) строго по фактическим слотам на поле (без тренера):
+ * - Вне своей позиции: личная химия строго 0/3 и вклад строго 0 (включая Icon, Hero, Hall of FUT);
  * - Пороги: Клуб 2/4/7, Лига 3/5/8, Нация 2/5/8;
  * - Icon в позиции: 3/3 себе, +1 ко всем лигам состава, +1 к нации;
  * - Hero / Hall of FUT в позиции: 3/3 себе, +1 к своей лиге, +1 к своей нации, 0 к клубу.
@@ -225,7 +245,7 @@ export function calculateLineupChemistry(
     filledCount += 1;
     totalOvr += card.ovr;
 
-    const inPosition = card.positions.includes(slot.position);
+    const inPosition = isCardInSlotPosition(card, slot.position);
     const profile = getCardChemistryProfile(card);
     prepared.push({ slot, card, inPosition, profile });
 
@@ -322,6 +342,60 @@ export function calculateLineupChemistry(
     leagueCounts,
     nationCounts,
     appliedManager: null,
+  };
+}
+
+/** Псевдоним расчёта сыгранности команды строго по фактическим слотам расстановки */
+export const calculateTeamChemistry = calculateLineupChemistry;
+
+/**
+ * Расчёт сыгранности состава строго по фактической расстановке `slots` на поле
+ * без какой-либо скрытой перетасовки карт на другие слоты.
+ */
+export function evaluateSlottedSquadChemistry(
+  slots: Readonly<Record<string, DraftCard | null>>,
+  formationInput: FormationPreset | FormationId,
+  benchedCard: DraftCard | null = null,
+): OptimalSquadResult {
+  const formation = resolveFormation(formationInput);
+  const startingAssignments: SlotAssignment[] = formation.slots.map((slot) => ({
+    slot,
+    card: slots[slot.slotId] ?? null,
+  }));
+  const chemistry = calculateLineupChemistry(startingAssignments);
+
+  return {
+    startingAssignments,
+    benchedCard,
+    chemistry,
+    totalChemistry: chemistry.totalChemistry,
+    inPositionCount: chemistry.inPositionCount,
+    totalOvr: chemistry.totalOvr,
+  };
+}
+
+/**
+ * Умная авто-расстановка массива карточек по слотам схемы:
+ * ставит максимум карт на родные позиции (макс. химия -> макс. в позиции -> сумма OVR),
+ * а не поместившиеся карты (например, второго чистого LB) кладёт в оставшиеся слоты (RB) с 0/3 и 0 линков.
+ */
+export function assignCardsToFormationSlots(
+  cards: readonly DraftCard[],
+  formationInput: FormationPreset | FormationId,
+): {
+  slots: Record<string, DraftCard | null>;
+  benchedCard: DraftCard | null;
+  optimalSquad: OptimalSquadResult;
+} {
+  const optimalSquad = findOptimalSquadChemistry(cards, formationInput);
+  const slots: Record<string, DraftCard | null> = {};
+  for (const assignment of optimalSquad.startingAssignments) {
+    slots[assignment.slot.slotId] = assignment.card;
+  }
+  return {
+    slots,
+    benchedCard: optimalSquad.benchedCard,
+    optimalSquad,
   };
 }
 
@@ -690,17 +764,124 @@ export function getCardLinkTypes(cardA: DraftCard, cardB: DraftCard): ChemLinkTy
   return links;
 }
 
+export interface PreviewCardImpactOptions {
+  /** Фактические слоты игрока на поле (для точной проверки inPosition и исключения линков от вне-позиционных карт) */
+  currentSlots?: Readonly<Record<string, DraftCard | null>>;
+  /** ID слотов текущего раунда, куда может встать наведённая карточка */
+  roundSlotIds?: readonly string[];
+  /** Если true — игрок вручную переставлял слоты, авто-обмен при превью не применяется */
+  manualSlotArrangement?: boolean;
+  /** 12-й игрок на скамейке (если уже открыт) */
+  benchedCard?: DraftCard | null;
+}
+
 /**
  * Живое превью влияния карточки при наведении на доске (строго без авто-тренера):
  * возвращает список id карт состава с общими линками (club / league / nation / icon)
  * и дельту итоговой сыгранности (newChem - oldChem).
+ * При передаче `options.currentSlots` учитывает реальные слоты: игроки вне своей позиции
+ * не дают линков и не подсвечиваются, а кандидат проверяется строго на доступных слотах раунда.
  */
 export function previewCardImpact(
   currentCards: readonly DraftCard[],
   candidateCard: DraftCard,
   formationInput: FormationPreset | FormationId,
+  options?: PreviewCardImpactOptions,
 ): CardImpactPreview {
   const formation = resolveFormation(formationInput);
+
+  if (options?.currentSlots) {
+    const currentResult = evaluateSlottedSquadChemistry(
+      options.currentSlots,
+      formation,
+      options.benchedCard ?? null,
+    );
+
+    const projectedSlots: Record<string, DraftCard | null> = { ...options.currentSlots };
+    const alreadyOnPitch = Object.values(projectedSlots).some((c) => c?.id === candidateCard.id);
+
+    let candidatePlacedInPosition = false;
+    if (!alreadyOnPitch) {
+      const roundSet = options.roundSlotIds && options.roundSlotIds.length > 0
+        ? new Set(options.roundSlotIds)
+        : null;
+      const candidateEmptySlots = formation.slots.filter(
+        (slot) => !projectedSlots[slot.slotId] && (!roundSet || roundSet.has(slot.slotId)),
+      );
+      const isPureGk =
+        candidateCard.positions.length > 0 &&
+        candidateCard.positions.every((p) => normalizePositionCode(p) === 'GK');
+      const roleSlots = isPureGk
+        ? candidateEmptySlots.filter((s) => s.position === 'GK')
+        : candidateEmptySlots.filter((s) => s.position !== 'GK');
+      const poolSlots = roleSlots.length > 0 ? roleSlots : candidateEmptySlots;
+      const nativeSlot = poolSlots.find((s) => isCardInSlotPosition(candidateCard, s.position));
+      const chosenSlot = nativeSlot ?? poolSlots[0];
+
+      if (chosenSlot) {
+        projectedSlots[chosenSlot.slotId] = candidateCard;
+        candidatePlacedInPosition = isCardInSlotPosition(candidateCard, chosenSlot.position);
+
+        // Если пользователь не фиксировал расстановку вручную и новая карта встала вне позиции,
+        // проверяем умный взаимовыгодный обмен с уже стоящей на поле мультипозиционной картой
+        if (!candidatePlacedInPosition && !options.manualSlotArrangement) {
+          for (const otherSlot of formation.slots) {
+            if (otherSlot.slotId === chosenSlot.slotId) continue;
+            const otherCard = projectedSlots[otherSlot.slotId];
+            if (!otherCard) continue;
+            if (
+              isCardInSlotPosition(candidateCard, otherSlot.position) &&
+              isCardInSlotPosition(otherCard, chosenSlot.position)
+            ) {
+              projectedSlots[otherSlot.slotId] = candidateCard;
+              projectedSlots[chosenSlot.slotId] = otherCard;
+              candidatePlacedInPosition = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const projectedResult = evaluateSlottedSquadChemistry(
+      projectedSlots,
+      formation,
+      options.benchedCard ?? null,
+    );
+
+    const inPosCardIds = new Set(
+      currentResult.chemistry.cards.filter((c) => c.inPosition).map((c) => c.cardId),
+    );
+    const links: CardLinkDetail[] = [];
+    const linkedCardIds: string[] = [];
+
+    // Если сам кандидат встаёт вне позиции, он даёт 0 линков; карты на поле вне позиции тоже не дают линков
+    if (candidatePlacedInPosition) {
+      for (const assignment of currentResult.startingAssignments) {
+        const existingCard = assignment.card;
+        if (!existingCard || existingCard.id === candidateCard.id) {
+          continue;
+        }
+        if (!inPosCardIds.has(existingCard.id)) {
+          continue;
+        }
+        const linkTypes = getCardLinkTypes(candidateCard, existingCard);
+        if (linkTypes.length > 0) {
+          links.push({ cardId: existingCard.id, linkTypes });
+          linkedCardIds.push(existingCard.id);
+        }
+      }
+    }
+
+    return {
+      oldChemistry: currentResult.totalChemistry,
+      newChemistry: projectedResult.totalChemistry,
+      chemistryDelta: projectedResult.totalChemistry - currentResult.totalChemistry,
+      linkedCardIds,
+      links,
+      projectedResult,
+    };
+  }
 
   const currentResult = findOptimalSquadChemistry(currentCards, formation);
   const projectedCards = currentCards.some((card) => card.id === candidateCard.id)

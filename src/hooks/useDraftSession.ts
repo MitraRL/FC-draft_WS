@@ -93,6 +93,7 @@ const GUEST_ALLOWED_ACTIONS = new Set<DraftAction['type']>([
   'PICK_CARD',
   'SELECT_SLOT',
   'CANCEL_SLOT_SELECTION',
+  'SWAP_SLOTS',
   'OPEN_PANDORA',
 ]);
 

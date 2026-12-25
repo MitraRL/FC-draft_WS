@@ -1,6 +1,11 @@
 import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
-import { findOptimalSquadChemistry, getCardChemistryType } from './engine/chemistryEngine';
-import { canOpenPandora, DEFAULT_DRAFT_SETTINGS, getOppositeSide, getPlayerAllCards } from './engine/draftEngine';
+import { getCardChemistryType } from './engine/chemistryEngine';
+import {
+  canOpenPandora,
+  computePlayerSquadChemistry,
+  DEFAULT_DRAFT_SETTINGS,
+  getOppositeSide,
+} from './engine/draftEngine';
 import { formatLeaguePoolLabel, isLeagueFilterActive } from './engine/leagueFilter';
 import { FORMATIONS } from './formations';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from './leagueBadges';
@@ -92,6 +97,12 @@ export interface PublicPlayerSnapshot {
   /** Открытая карта Пандоры передаётся ТОЛЬКО после реальной активации */
   pandoraCard: DraftCard | null;
   pandoraOutcome: 'GOOD' | 'WEAK' | null;
+  /** true после ручной перестановки слотов (SWAP_SLOTS) */
+  manualSlotArrangement?: boolean;
+  /** Запасная 12-я карта после ручного свапа с 12-м слотом (передаётся только если отличается от pandoraCard) */
+  benchedCard?: DraftCard | null;
+  /** Ссылка на запасную карту из активного раунда (экономит байты снапшота) */
+  benchedCardId?: string;
   /**
    * Опционально на проводе (в новых снапшотах не дублируется, а мгновенно пересчитывается
    * на клиенте по `slots + pandoraCard`, удерживая даже FINISHED-снапшот строго < 50 КБ).
@@ -405,6 +416,18 @@ function serializePlayerForSnapshot(
       ? sanitizeCardForPublicSnapshot(player.pandoraCard)
       : null;
 
+  const isManual = Boolean(player.manualSlotArrangement);
+  const manualBench = isManual ? (player.benchedCard ?? null) : null;
+  const benchDiffersFromPandora = Boolean(manualBench && manualBench.id !== player.pandoraCard?.id);
+  const benchedCardId =
+    benchDiffersFromPandora && manualBench && activeRoundCardIds?.has(manualBench.id)
+      ? manualBench.id
+      : undefined;
+  const exposedBenchedCard =
+    benchDiffersFromPandora && manualBench && !benchedCardId
+      ? sanitizeCardForPublicSnapshot(manualBench)
+      : undefined;
+
   return {
     side: player.side,
     name: player.name,
@@ -417,6 +440,9 @@ function serializePlayerForSnapshot(
     pandoraUsed: player.pandoraUsed,
     pandoraCard: exposedPandoraCard,
     pandoraOutcome: player.pandoraUsed ? player.pandoraOutcome : null,
+    ...(isManual ? { manualSlotArrangement: true } : {}),
+    ...(benchedCardId ? { benchedCardId } : {}),
+    ...(exposedBenchedCard ? { benchedCard: exposedBenchedCard } : {}),
   };
 }
 
@@ -791,6 +817,20 @@ export function hydratePublicSnapshotToRoomSnapshot(
 
     const pandoraUsed = Boolean(p?.pandoraUsed);
     const pandoraCard = pandoraUsed && p?.pandoraCard ? hydrateCard(p.pandoraCard) : null;
+    const manualSlotArrangement = Boolean(p?.manualSlotArrangement);
+    const pandoraAlreadyInSlots = Boolean(
+      pandoraCard && Object.values(slots).some((c) => c?.id === pandoraCard.id),
+    );
+    const hydratedBenchCard = manualSlotArrangement
+      ? p?.benchedCard
+        ? hydrateCard(p.benchedCard)
+        : p?.benchedCardId
+          ? (roundCardsById.get(p.benchedCardId) ?? null)
+          : pandoraAlreadyInSlots
+            ? null
+            : pandoraCard
+      : null;
+
     const basePlayer: PlayerDraftState = {
       side,
       name: p?.name || (side === 'RED' ? safeSettings.redName : safeSettings.blueName),
@@ -802,15 +842,20 @@ export function hydratePublicSnapshotToRoomSnapshot(
       pandoraUsed,
       pandoraCard,
       pandoraOutcome: pandoraUsed ? (p?.pandoraOutcome ?? null) : null,
-      optimalSquad: p?.optimalSquad ?? findOptimalSquadChemistry([], formation),
+      manualSlotArrangement,
+      benchedCard: hydratedBenchCard,
+      optimalSquad: p?.optimalSquad ?? computePlayerSquadChemistry({
+        formation,
+        slots,
+        pandoraCard,
+        benchedCard: hydratedBenchCard,
+        manualSlotArrangement,
+      }),
     };
 
-    // Если оптимальный состав не передан по сети (компактный формат < 50 КБ) — пересчитываем локально за < 1 мс
+    // Если оптимальный состав не передан по сети (компактный формат < 50 КБ) — пересчитываем локально строго по слотам
     if (!p?.optimalSquad) {
-      basePlayer.optimalSquad = findOptimalSquadChemistry(
-        getPlayerAllCards(basePlayer),
-        formation,
-      );
+      basePlayer.optimalSquad = computePlayerSquadChemistry(basePlayer);
     }
 
     return basePlayer;

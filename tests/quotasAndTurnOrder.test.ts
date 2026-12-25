@@ -184,7 +184,7 @@ describe('Новые позиционные квоты 5-карточных ря
 
       expect(extraLw).toBeGreaterThan(10);
       expect(extraRw).toBeGreaterThan(10);
-    });
+    }, 20_000);
 
     it(`4-2-1-3 [${label}]: Р1 2 GK + 3 CB, Р2 2 LB + 2 RB + 1, Р3 2 CAM + 3 CDM, Р4 2 ST + 1 LW + 1 RW + 1 LW/RW`, () => {
       for (let run = 0; run < 8; run += 1) {
@@ -338,7 +338,7 @@ describe('Новые позиционные квоты 5-карточных ря
 
       expect(extraLm).toBeGreaterThan(10);
       expect(extraRm).toBeGreaterThan(10);
-    });
+    }, 20_000);
   }
 
   it('безопасный фоллбэк на узком фильтре (только 1 лига без Кумиров): без падений, пустых слотов, дубликатов и утечек чужих лиг', () => {

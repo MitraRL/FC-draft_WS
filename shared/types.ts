@@ -834,7 +834,11 @@ export interface PlayerDraftState {
   pandoraUsed: boolean;
   pandoraCard: DraftCard | null;
   pandoraOutcome: 'GOOD' | 'WEAK' | null;
-  /** Актуальный оптимальный расчёт состава (11 из 11 или 11 из 12) */
+  /** true после ручной перестановки слотов (SWAP_SLOTS): химия считается строго по текущим слотам без авто-перетасовки */
+  manualSlotArrangement?: boolean;
+  /** Явно указанный 12-й запасной игрок при ручной перестановке (если отличается от pandoraCard) */
+  benchedCard?: DraftCard | null;
+  /** Актуальный расчёт сыгранности состава строго по фактическим слотам (или 11 из 12 до ручного свапа) */
   optimalSquad: OptimalSquadResult;
 }
 
@@ -929,6 +933,7 @@ export type DraftAction =
   | { type: 'PICK_CARD'; cardId: string; slotId?: string }
   | { type: 'SELECT_SLOT'; slotId: string }
   | { type: 'CANCEL_SLOT_SELECTION' }
+  | { type: 'SWAP_SLOTS'; side: PlayerSide; fromSlotId: string; toSlotId: string }
   | { type: 'OPEN_PANDORA' }
   | { type: 'SET_CONTROL_MODE'; controlMode: ControlMode }
   | { type: 'TOGGLE_PAUSE'; paused?: boolean }

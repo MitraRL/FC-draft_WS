@@ -1,7 +1,8 @@
 import { averageGg } from '@shared/engine/averageGg';
+import { isCardInSlotPosition } from '@shared/engine/chemistryEngine';
 import { getSummaryPitchLayout } from '@shared/formations';
-import { useMemo, type CSSProperties } from 'react';
-import { Clock, Coins, Sparkles } from 'lucide-react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { ArrowLeftRight, Clock, Coins, Sparkles } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
   CardChemistryBreakdown,
@@ -153,6 +154,9 @@ export interface TacticalPitchProps {
   /** Коллбэки наведения на мини-карточку на поле для открытия крупного превью со статами */
   onPitchCardHover?: (payload: PitchCardHoverPayload) => void;
   onPitchCardLeave?: (cardId: string) => void;
+  /** Разрешена ли ручная перестановка двух слотов на поле кликом (клик по одной -> клик по второй) */
+  canSwapSlots?: boolean;
+  onSwapSlots?: (fromSlotId: string, toSlotId: string) => void;
 }
 
 /**
@@ -174,7 +178,43 @@ export function TacticalPitch({
   previewChemDelta,
   onPitchCardHover,
   onPitchCardLeave,
+  canSwapSlots = false,
+  onSwapSlots,
 }: TacticalPitchProps) {
+  const [selectedSwapSlotId, setSelectedSwapSlotId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!canSwapSlots) {
+      setSelectedSwapSlotId(null);
+    }
+  }, [canSwapSlots, formation.id]);
+
+  useEffect(() => {
+    if (!selectedSwapSlotId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedSwapSlotId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedSwapSlotId]);
+
+  const handleSlotSwapClick = (slotId: string, hasCard: boolean) => {
+    if (!canSwapSlots || !onSwapSlots) return;
+    if (!selectedSwapSlotId) {
+      if (!hasCard) return;
+      setSelectedSwapSlotId(slotId);
+      return;
+    }
+    if (selectedSwapSlotId === slotId) {
+      setSelectedSwapSlotId(null);
+      return;
+    }
+    onSwapSlots(selectedSwapSlotId, slotId);
+    setSelectedSwapSlotId(null);
+  };
+
   const isRed = side === 'RED';
   const lowTime = player.timeRemainingMs > 0 && player.timeRemainingMs < 60_000;
   const timeExpired = player.timeRemainingMs <= 0;
@@ -183,37 +223,43 @@ export function TacticalPitch({
   const summaryLayout = useMemo(() => getSummaryPitchLayout(formation), [formation]);
 
   const benchedCard = player.optimalSquad.benchedCard;
-  const showingBest11Of12 = Boolean(player.pandoraCard && benchedCard);
+  const showingBest11Of12 = Boolean(
+    !player.manualSlotArrangement && player.pandoraCard && benchedCard,
+  );
 
-  const chemByCardId = useMemo(() => {
+  // Индексируем сыгранность строго по slotId (фактическому слоту на поле), а не только по cardId
+  const chemBySlotId = useMemo(() => {
     const map = new Map<string, CardChemistryBreakdown>();
     for (const entry of player.optimalSquad.chemistry.cards) {
-      map.set(entry.cardId, entry);
+      map.set(entry.slotId, entry);
     }
     return map;
   }, [player.optimalSquad.chemistry.cards]);
 
   const pitchAssignments = useMemo(() => {
-    if (showingBest11Of12) {
+    if (player.optimalSquad.startingAssignments.length === formation.slots.length) {
       return player.optimalSquad.startingAssignments;
     }
     return formation.slots.map((slot) => ({
       slot,
       card: player.slots[slot.slotId] ?? null,
     }));
-  }, [formation.slots, player.optimalSquad.startingAssignments, player.slots, showingBest11Of12]);
+  }, [formation.slots, player.optimalSquad.startingAssignments, player.slots]);
 
   const filledSlotCount = useMemo(
     () => pitchAssignments.filter((item) => Boolean(item.card)).length,
     [pitchAssignments],
   );
 
-  const sideSlotCard = showingBest11Of12 ? benchedCard : player.pandoraCard;
+  const sideSlotCard = player.manualSlotArrangement
+    ? (player.benchedCard ?? benchedCard ?? null)
+    : showingBest11Of12
+      ? benchedCard
+      : player.pandoraCard;
   const pandoraInStartingXi = Boolean(
-    showingBest11Of12 &&
-      player.pandoraCard &&
-      benchedCard &&
-      benchedCard.id !== player.pandoraCard.id,
+    player.pandoraCard &&
+      sideSlotCard &&
+      sideSlotCard.id !== player.pandoraCard.id,
   );
 
   const gg = averageGg(player.optimalSquad.startingAssignments);
@@ -267,6 +313,14 @@ export function TacticalPitch({
           )}
         </div>
 
+        {/* Подсказка режима ручной перестановки слотов */}
+        {selectedSwapSlotId && (
+          <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg backdrop-blur-md">
+            <ArrowLeftRight className="h-3 w-3 text-amber-300" />
+            <span>Выберите слот для обмена</span>
+          </div>
+        )}
+
         {/* 11 позиционных слотов (плотное вертикальное распределение линий без пустой зелени) */}
         {pitchAssignments.map(({ slot, card }) => {
           const isRoundSlot = currentRoundSlotIds.includes(slot.slotId);
@@ -274,13 +328,14 @@ export function TacticalPitch({
             !card &&
               hoveredCard &&
               isRoundSlot &&
-              hoveredCard.positions.includes(slot.position),
+              isCardInSlotPosition(hoveredCard, slot.position),
           );
-          const chemEntry = card ? chemByCardId.get(card.id) : undefined;
+          const chemEntry = card ? chemBySlotId.get(slot.slotId) : undefined;
           const links = card ? highlightedLinks.get(card.id) : undefined;
-          const chemVal = chemEntry?.chemistry ?? 0;
-          const inPosVal =
-            chemEntry?.inPosition ?? (card ? card.positions.includes(slot.position) : true);
+          const inPosVal = card ? isCardInSlotPosition(card, slot.position) : true;
+          const chemVal = inPosVal ? (chemEntry?.chemistry ?? 0) : 0;
+          const isSwapSource = selectedSwapSlotId === slot.slotId;
+          const isSwapTargetCandidate = Boolean(selectedSwapSlotId && selectedSwapSlotId !== slot.slotId);
 
           // Уплотняем вертикальные разрывы (15..89% -> 13..87%), сохраняя чистый зазор между CB и GK
           const broadcastY = 13 + ((slot.y - 15) / (89 - 15)) * 74;
@@ -288,13 +343,16 @@ export function TacticalPitch({
           return (
             <div
               key={slot.slotId}
+              data-pitch-slot={slot.slotId}
+              data-slot-pos={slot.position}
               style={{
                 left: `${slot.x}%`,
                 top: `${broadcastY}%`,
               }}
               className={`absolute -translate-x-1/2 -translate-y-1/2 ${
                 card ? 'fc-pitch-slot-filled z-10' : 'z-[5]'
-              }`}
+              } ${isSwapTargetCandidate ? 'cursor-pointer rounded-xl ring-1 ring-amber-300/60' : ''}`}
+              onClick={!card && isSwapTargetCandidate ? () => handleSlotSwapClick(slot.slotId, false) : undefined}
             >
               {card ? (
                 <FutCard
@@ -303,6 +361,8 @@ export function TacticalPitch({
                   chemistry={chemVal}
                   inPosition={inPosVal}
                   highlightLinks={links}
+                  isSwapSelected={isSwapSource}
+                  onClick={canSwapSlots && onSwapSlots ? () => handleSlotSwapClick(slot.slotId, true) : undefined}
                   onMouseEnter={(e) =>
                     onPitchCardHover?.({
                       card,
@@ -328,29 +388,33 @@ export function TacticalPitch({
 
         {/* Встроенный слот 12-го игрока (Пандора / запас) в правом нижнем углу поля */}
         {sideSlotCard && (
-          <div className="draft-pitch-bench-card absolute bottom-1.5 right-1.5 z-20 flex flex-col items-center rounded-xl border border-amber-400/35 bg-[#080c16]/88 p-1.5 shadow-lg backdrop-blur-md">
+          <div
+            className={`draft-pitch-bench-card absolute bottom-1.5 right-1.5 z-20 flex flex-col items-center rounded-xl border bg-[#080c16]/88 p-1.5 shadow-lg backdrop-blur-md ${
+              selectedSwapSlotId === 'BENCH'
+                ? 'border-amber-300 ring-2 ring-amber-400/70'
+                : 'border-amber-400/35'
+            }`}
+          >
             <span className="mb-0.5 inline-flex items-center gap-0.5 text-[8px] font-black uppercase tracking-wider text-amber-300">
               <Sparkles className="h-2.5 w-2.5" />
-              {showingBest11Of12 ? (pandoraInStartingXi ? 'Запас' : '12-й') : 'Пандора'}
+              {showingBest11Of12 || player.manualSlotArrangement
+                ? (pandoraInStartingXi ? 'Запас' : '12-й')
+                : 'Пандора'}
             </span>
             <FutCard
               card={sideSlotCard}
               size="pitch"
-              chemistry={
-                showingBest11Of12 ? undefined : (chemByCardId.get(sideSlotCard.id)?.chemistry ?? 0)
-              }
-              inPosition={
-                showingBest11Of12
-                  ? true
-                  : (chemByCardId.get(sideSlotCard.id)?.inPosition ?? true)
-              }
+              chemistry={undefined}
+              inPosition
+              isSwapSelected={selectedSwapSlotId === 'BENCH'}
+              onClick={canSwapSlots && onSwapSlots ? () => handleSlotSwapClick('BENCH', true) : undefined}
               highlightLinks={highlightedLinks.get(sideSlotCard.id)}
               onMouseEnter={(e) =>
                 onPitchCardHover?.({
                   card: sideSlotCard,
-                  chemistry: chemByCardId.get(sideSlotCard.id)?.chemistry ?? 0,
-                  inPosition: chemByCardId.get(sideSlotCard.id)?.inPosition ?? true,
-                  slotLabel: showingBest11Of12 ? 'Запас (12-й)' : 'Ящик Пандоры',
+                  chemistry: 0,
+                  inPosition: true,
+                  slotLabel: pandoraInStartingXi ? 'Запас (12-й)' : 'Ящик Пандоры (12-й)',
                   anchor: { x: e.clientX, y: e.clientY },
                 })
               }
@@ -534,20 +598,28 @@ export function TacticalPitch({
         >
           <div className="summary-pitch-surface">{pitchSvgMarkings}</div>
 
+          {selectedSwapSlotId && (
+            <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg backdrop-blur-md">
+              <ArrowLeftRight className="h-3 w-3 text-amber-300" />
+              <span>Выберите слот для обмена</span>
+            </div>
+          )}
+
           {pitchAssignments.map(({ slot, card }) => {
             const isRoundSlot = currentRoundSlotIds.includes(slot.slotId);
             const matchesHoveredPos = Boolean(
               !card &&
                 hoveredCard &&
                 isRoundSlot &&
-                hoveredCard.positions.includes(slot.position),
+                isCardInSlotPosition(hoveredCard, slot.position),
             );
-            const chemEntry = card ? chemByCardId.get(card.id) : undefined;
+            const chemEntry = card ? chemBySlotId.get(slot.slotId) : undefined;
             const links = card ? highlightedLinks.get(card.id) : undefined;
-            const chemVal = chemEntry?.chemistry ?? 0;
-            const inPosVal =
-              chemEntry?.inPosition ?? (card ? card.positions.includes(slot.position) : true);
+            const inPosVal = card ? isCardInSlotPosition(card, slot.position) : true;
+            const chemVal = inPosVal ? (chemEntry?.chemistry ?? 0) : 0;
             const coord = summaryLayout.slots[slot.slotId] ?? { x: slot.x, y: slot.y };
+            const isSwapSource = selectedSwapSlotId === slot.slotId;
+            const isSwapTargetCandidate = Boolean(selectedSwapSlotId && selectedSwapSlotId !== slot.slotId);
 
             return (
               <div
@@ -560,7 +632,8 @@ export function TacticalPitch({
                 }}
                 className={`summary-pitch-slot ${
                   card ? 'summary-pitch-slot--filled' : 'summary-pitch-slot--empty'
-                }`}
+                } ${isSwapTargetCandidate ? 'cursor-pointer rounded-xl ring-1 ring-amber-300/60' : ''}`}
+                onClick={!card && isSwapTargetCandidate ? () => handleSlotSwapClick(slot.slotId, false) : undefined}
               >
                 {card ? (
                   <FutCard
@@ -569,6 +642,8 @@ export function TacticalPitch({
                     chemistry={chemVal}
                     inPosition={inPosVal}
                     highlightLinks={links}
+                    isSwapSelected={isSwapSource}
+                    onClick={canSwapSlots && onSwapSlots ? () => handleSlotSwapClick(slot.slotId, true) : undefined}
                     onMouseEnter={(e) =>
                       onPitchCardHover?.({
                         card,
@@ -601,30 +676,37 @@ export function TacticalPitch({
               12-й
             </span>
             <p className="mt-0.5 text-[8.5px] leading-tight text-slate-400">
-              {showingBest11Of12 ? 'Запас' : 'Пандора'}
+              {showingBest11Of12 || player.manualSlotArrangement ? 'Запас' : 'Пандора'}
             </p>
           </div>
 
-          <div className="summary-bench-card my-1">
+          <div
+            className={`summary-bench-card my-1 ${
+              !sideSlotCard && selectedSwapSlotId && selectedSwapSlotId !== 'BENCH' && player.pandoraUsed
+                ? 'cursor-pointer rounded-xl ring-1 ring-amber-300/60'
+                : ''
+            }`}
+            onClick={
+              !sideSlotCard && selectedSwapSlotId && selectedSwapSlotId !== 'BENCH' && player.pandoraUsed
+                ? () => handleSlotSwapClick('BENCH', false)
+                : undefined
+            }
+          >
             {sideSlotCard ? (
               <FutCard
                 card={sideSlotCard}
                 size="pitch"
-                chemistry={
-                  showingBest11Of12 ? undefined : (chemByCardId.get(sideSlotCard.id)?.chemistry ?? 0)
-                }
-                inPosition={
-                  showingBest11Of12
-                    ? true
-                    : (chemByCardId.get(sideSlotCard.id)?.inPosition ?? true)
-                }
+                chemistry={undefined}
+                inPosition
+                isSwapSelected={selectedSwapSlotId === 'BENCH'}
+                onClick={canSwapSlots && onSwapSlots ? () => handleSlotSwapClick('BENCH', true) : undefined}
                 highlightLinks={highlightedLinks.get(sideSlotCard.id)}
                 onMouseEnter={(e) =>
                   onPitchCardHover?.({
                     card: sideSlotCard,
-                    chemistry: chemByCardId.get(sideSlotCard.id)?.chemistry ?? 0,
-                    inPosition: chemByCardId.get(sideSlotCard.id)?.inPosition ?? true,
-                    slotLabel: showingBest11Of12 ? 'Запас (12-й)' : 'Ящик Пандоры',
+                    chemistry: 0,
+                    inPosition: true,
+                    slotLabel: pandoraInStartingXi ? 'Запас (12-й)' : 'Ящик Пандоры (12-й)',
                     anchor: { x: e.clientX, y: e.clientY },
                   })
                 }

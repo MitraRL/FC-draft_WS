@@ -1190,6 +1190,9 @@ export function App() {
           onSaveMatchHistory={handleSaveMatchHistory}
           onDeleteHistoryEntry={handleDeleteHistoryEntry}
           onUndo={() => void session.dispatchDraftAction({ type: 'UNDO' })}
+          onSwapSlots={(side, fromSlotId, toSlotId) =>
+            void session.dispatchDraftAction({ type: 'SWAP_SLOTS', side, fromSlotId, toSlotId })
+          }
           onInspectBoard={() => setInspectBoardAfterFinish(true)}
           onReturnToLobby={() => void session.returnToLobby()}
         />

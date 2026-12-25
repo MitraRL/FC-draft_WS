@@ -213,6 +213,7 @@ export interface DraftSummaryProps {
   onSaveMatchHistory: (entry: MatchHistoryEntry) => void;
   onDeleteHistoryEntry: (id: string) => void;
   onUndo: () => void;
+  onSwapSlots?: (side: PlayerSide, fromSlotId: string, toSlotId: string) => void;
   onInspectBoard: () => void;
   onReturnToLobby: () => void;
 }
@@ -234,6 +235,7 @@ export function DraftSummary({
   onSaveMatchHistory,
   onDeleteHistoryEntry,
   onUndo,
+  onSwapSlots,
   onInspectBoard,
   onReturnToLobby,
 }: DraftSummaryProps) {
@@ -506,6 +508,16 @@ export function DraftSummary({
                 hoveredCard={null}
                 onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'RED' })}
                 onPitchCardLeave={leavePlayer}
+                canSwapSlots={
+                  Boolean(onSwapSlots) &&
+                  !isWatchSpectator &&
+                  (!isOnline || (draft.controlMode === 'HOST_ONLY' ? isHost : mySide === 'RED'))
+                }
+                onSwapSlots={
+                  onSwapSlots
+                    ? (fromSlotId, toSlotId) => onSwapSlots('RED', fromSlotId, toSlotId)
+                    : undefined
+                }
               />
 
               <TacticalPitch
@@ -530,6 +542,16 @@ export function DraftSummary({
                 hoveredCard={null}
                 onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'BLUE' })}
                 onPitchCardLeave={leavePlayer}
+                canSwapSlots={
+                  Boolean(onSwapSlots) &&
+                  !isWatchSpectator &&
+                  (!isOnline || (draft.controlMode === 'HOST_ONLY' ? isHost : mySide === 'BLUE'))
+                }
+                onSwapSlots={
+                  onSwapSlots
+                    ? (fromSlotId, toSlotId) => onSwapSlots('BLUE', fromSlotId, toSlotId)
+                    : undefined
+                }
               />
             </section>
 
