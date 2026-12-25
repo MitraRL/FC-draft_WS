@@ -10,7 +10,7 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Supabase REST endpoint
+      - name: Ping Supabase
         env:
           SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL || vars.VITE_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY || vars.VITE_SUPABASE_ANON_KEY }}
@@ -20,12 +20,36 @@ jobs:
             exit 1
           fi
 
-          CLEAN_URL="${SUPABASE_URL%/}"
-          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
-            "${CLEAN_URL}/rest/v1/" \
-            -H "apikey: ${SUPABASE_ANON_KEY}")
+          CLEAN_URL=$(printf '%s' "$SUPABASE_URL" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          CLEAN_URL="${CLEAN_URL%/}"
+          CLEAN_KEY=$(printf '%s' "$SUPABASE_ANON_KEY" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 
-          echo "Supabase HTTP status: ${STATUS}"
-          if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
-            exit 1
+          HEADERS=(-H "apikey: ${CLEAN_KEY}")
+          case "$CLEAN_KEY" in
+            eyJ*)
+              HEADERS+=(-H "Authorization: Bearer ${CLEAN_KEY}")
+              ;;
+          esac
+
+          BODY_FILE=$(mktemp)
+          STATUS=$(curl -sS -o "$BODY_FILE" -w "%{http_code}" "${CLEAN_URL}/rest/v1/" "${HEADERS[@]}")
+          echo "REST /rest/v1/ HTTP status: ${STATUS}"
+
+          if [ "$STATUS" -ge 200 ] && [ "$STATUS" -lt 300 ]; then
+            rm -f "$BODY_FILE"
+            exit 0
           fi
+
+          echo "REST response: $(cat "$BODY_FILE")"
+
+          HEALTH_STATUS=$(curl -sS -o "$BODY_FILE" -w "%{http_code}" "${CLEAN_URL}/auth/v1/health" -H "apikey: ${CLEAN_KEY}")
+          echo "Auth /auth/v1/health HTTP status: ${HEALTH_STATUS}"
+
+          if [ "$HEALTH_STATUS" -ge 200 ] && [ "$HEALTH_STATUS" -lt 300 ]; then
+            rm -f "$BODY_FILE"
+            exit 0
+          fi
+
+          echo "Health response: $(cat "$BODY_FILE")"
+          rm -f "$BODY_FILE"
+          exit 1
