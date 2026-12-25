@@ -1,5 +1,6 @@
 import { averageGg } from '@shared/engine/averageGg';
-import { useMemo } from 'react';
+import { getSummaryPitchLayout } from '@shared/formations';
+import { useMemo, type CSSProperties } from 'react';
 import { Clock, Coins, Sparkles } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
@@ -17,6 +18,16 @@ function formatClock(ms: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function formatCompactCoins(coins: number): string {
+  if (coins >= 1_000_000) {
+    return `${(coins / 1_000_000).toFixed(2)}M`;
+  }
+  if (coins >= 1_000) {
+    return `${Math.round(coins / 1_000)}K`;
+  }
+  return String(coins);
 }
 
 /**
@@ -110,6 +121,17 @@ export interface PitchCardHoverPayload {
   anchor: { x: number; y: number };
 }
 
+export interface SummaryPitchHeaderMeta {
+  spentBudget: number;
+  startingBudget: number;
+  remainingBudget: number;
+  totalCoinPrice: number;
+  averageOvr: number;
+  usedPandora: boolean;
+  isStageWinner: boolean;
+  leadsGg: boolean;
+}
+
 export interface TacticalPitchProps {
   side: PlayerSide;
   player: PlayerDraftState;
@@ -118,8 +140,10 @@ export interface TacticalPitchProps {
   isPaused?: boolean;
   isActiveTurn: boolean;
   isMySide: boolean;
-  /** 'standard' используется в DraftSummary; 'broadcast' — полновысотное мини-поле в 3-колоночном DraftStage */
-  layout?: 'standard' | 'broadcast';
+  /** 'summary' / 'standard' используется в DraftSummary; 'broadcast' — полновысотное мини-поле в 3-колоночном DraftStage */
+  layout?: 'standard' | 'summary' | 'broadcast';
+  /** Объединённая сводка метрик команды для компактной шапки на экране итогов */
+  summaryMeta?: SummaryPitchHeaderMeta;
   /** Карта линков при наведении на кандидата на доске (cardId -> типы линков) */
   highlightedLinks: ReadonlyMap<string, ChemLinkType[]>;
   /** Карта под курсором (для подсветки подходящих пустых слотов текущего раунда) */
@@ -144,6 +168,7 @@ export function TacticalPitch({
   isActiveTurn,
   isMySide,
   layout = 'standard',
+  summaryMeta,
   highlightedLinks,
   hoveredCard,
   previewChemDelta,
@@ -153,7 +178,9 @@ export function TacticalPitch({
   const isRed = side === 'RED';
   const lowTime = player.timeRemainingMs > 0 && player.timeRemainingMs < 60_000;
   const timeExpired = player.timeRemainingMs <= 0;
-  const maxPickCost = getMaxPickCost(player, formation);
+  const maxPickCost = layout === 'broadcast' ? 0 : getMaxPickCost(player, formation);
+
+  const summaryLayout = useMemo(() => getSummaryPitchLayout(formation), [formation]);
 
   const benchedCard = player.optimalSquad.benchedCard;
   const showingBest11Of12 = Boolean(player.pandoraCard && benchedCard);
@@ -335,79 +362,133 @@ export function TacticalPitch({
     );
   }
 
-  // ==================== СТАНДАРТНЫЙ РЕЖИМ (DraftSummary) ====================
-  const panelAccent = isRed
-    ? isActiveTurn
-      ? 'border-rose-400/70 bg-rose-950/20 shadow-[0_0_28px_rgba(244,63,94,0.2)]'
-      : 'border-rose-500/25 bg-white/[0.03]'
-    : isActiveTurn
-      ? 'border-sky-400/70 bg-sky-950/20 shadow-[0_0_28px_rgba(56,189,248,0.2)]'
-      : 'border-sky-500/25 bg-white/[0.03]';
+  // ==================== РЕЖИМ ИТОГОВ (DraftSummary / standard) ====================
+  const startingBudget = summaryMeta?.startingBudget ?? (player.startingBudget || 100);
+  const remainingBudget = summaryMeta?.remainingBudget ?? player.budget;
+  const spentBudget = summaryMeta?.spentBudget ?? Math.max(0, startingBudget - remainingBudget);
+  const avgOvr = summaryMeta?.averageOvr ?? player.optimalSquad.chemistry.averageOvr;
+  const usedPandora = summaryMeta?.usedPandora ?? player.pandoraUsed;
+  const isStageWinner = Boolean(summaryMeta?.isStageWinner);
+  const leadsGg = Boolean(summaryMeta?.leadsGg);
+  const totalCoinPrice = useMemo(() => {
+    if (summaryMeta) {
+      return summaryMeta.totalCoinPrice;
+    }
+    const startingSum = player.optimalSquad.startingAssignments.reduce(
+      (sum, item) => sum + (item.card?.coinPrice ?? 0),
+      0,
+    );
+    return startingSum + (player.optimalSquad.benchedCard?.coinPrice ?? 0);
+  }, [player.optimalSquad.benchedCard?.coinPrice, player.optimalSquad.startingAssignments, summaryMeta]);
+
+  const cardThemeClass = isStageWinner
+    ? 'summary-team-card--winner'
+    : isRed
+      ? 'summary-team-card--red'
+      : 'summary-team-card--blue';
+
+  const pitchCanvasStyle = {
+    '--summary-row-step': summaryLayout.rowStep,
+    '--summary-max-cols': summaryLayout.maxCols,
+  } as CSSProperties;
 
   return (
     <section
-      className={`flex flex-col gap-2.5 rounded-2xl border p-3 backdrop-blur-xl transition-all ${panelAccent}`}
+      data-summary-side={side}
+      data-formation-id={formation.id}
+      className={`summary-team-card ${cardThemeClass}`}
     >
-      {/* HUD игрока */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              isRed
-                ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.9)]'
-                : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
-            }`}
-          />
-          <h3 className="truncate text-sm font-extrabold text-white">{player.name}</h3>
-          {isMySide && (
-            <span className="rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
-              Вы
-            </span>
-          )}
-          {isActiveTurn && (
+      {/* Единая компактная шапка состава без дублирования */}
+      <div className="summary-team-header">
+        <div className="summary-team-header__top">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span
-              className={`rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase ${
-                isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isRed
+                  ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.9)]'
+                  : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
               }`}
-            >
-              Ход
+            />
+            <h2 className="truncate text-sm font-extrabold text-white">{player.name}</h2>
+            <span className="shrink-0 rounded-md border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
+              {formation.name}
             </span>
-          )}
+            {isMySide && (
+              <span className="shrink-0 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
+                Вы
+              </span>
+            )}
+            <span className="hidden shrink-0 text-[10px] font-medium text-slate-400 sm:inline">
+              {usedPandora ? '11 из 12 (Пандора)' : `${filledSlotCount}/${formation.slots.length}`}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isActiveTurn && (
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                  isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
+                }`}
+              >
+                Ход
+              </span>
+            )}
+            {isStageWinner && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-400/25 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-amber-100">
+                <Sparkles className="h-3 w-3 text-amber-300" />
+                +7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 draft-tabular">
+        {/* Раздельные пилюли метрик без слипания OVR и Ср. GG */}
+        <div className="summary-team-header__metrics">
           <div
-            className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-500/15 px-2 py-1 text-xs font-extrabold text-amber-200"
-            title={`Максимально доступный тир на пик с учётом резерва: ${maxPickCost} PTS`}
+            className="summary-metric-pill border-amber-400/25 bg-amber-500/10"
+            title={`Потрачено ${spentBudget} из ${startingBudget} PTS (остаток ${remainingBudget}, макс. тир: ${maxPickCost} PTS)`}
           >
-            <Coins className="h-3.5 w-3.5 text-amber-300" />
-            <span>{player.budget} PTS</span>
+            <span className="summary-metric-pill__label">PTS</span>
+            <span className="summary-metric-pill__value text-amber-200">
+              {spentBudget}/{startingBudget}
+            </span>
+            <span className="text-[10px] font-semibold text-amber-200/70">
+              (ост. {remainingBudget})
+            </span>
           </div>
 
           <div
-            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-xs font-extrabold transition ${
+            className={`summary-metric-pill font-mono ${
               isPaused
                 ? 'border-amber-400/60 bg-amber-400/15 text-amber-100'
                 : timeExpired
-                  ? 'border-rose-500/80 bg-rose-600/35 text-rose-100'
+                  ? 'border-rose-500/75 bg-rose-600/30 text-rose-100'
                   : lowTime
-                    ? 'animate-pulse border-rose-400/80 bg-rose-500/30 text-rose-100 shadow-[0_0_12px_rgba(244,63,94,0.55)]'
-                    : 'border-white/15 bg-white/5 text-slate-100'
+                    ? 'border-rose-400/75 bg-rose-500/25 text-rose-100'
+                    : 'text-slate-100'
             }`}
             title={timeExpired ? 'Время вышло' : 'Оставшееся время'}
           >
-            <Clock className="h-3.5 w-3.5" />
-            <span>{formatClock(player.timeRemainingMs)}</span>
-            {isPaused && <span className="font-sans text-[10px] text-amber-200">ПАУЗА</span>}
+            <Clock className="h-3 w-3 shrink-0 opacity-85" />
+            <span className="summary-metric-pill__value">{formatClock(player.timeRemainingMs)}</span>
+            {isPaused && <span className="font-sans text-[9px] font-bold text-amber-200">ПАУЗА</span>}
           </div>
 
-          <div className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-extrabold">
-            <span className="text-slate-400">Химия:</span>
-            <span className={chemColor}>{chemTotal}</span>
-            <span className="text-slate-500">/ 33</span>
+          <div className="summary-metric-pill border-amber-400/20 bg-amber-500/[0.08]" title="Стоимость состава в монетах">
+            <Coins className="h-3 w-3 shrink-0 text-amber-300" />
+            <span className="summary-metric-pill__value font-mono text-amber-300">
+              {formatCompactCoins(totalCoinPrice)}
+            </span>
+          </div>
+
+          <div className="summary-metric-pill" title="Сыгранность по 11 игрокам (правила EA FC 27)">
+            <span className="summary-metric-pill__label">Химия</span>
+            <span className={`summary-metric-pill__value ${chemColor}`}>
+              {chemTotal}/33
+            </span>
             {previewChemDelta !== null && previewChemDelta !== undefined && previewChemDelta !== 0 && (
               <span
-                className={`ml-0.5 rounded px-1 py-[1px] text-[10px] font-black ${
+                className={`rounded px-1 text-[9px] font-black ${
                   previewChemDelta > 0
                     ? 'bg-emerald-500/25 text-emerald-300'
                     : 'bg-rose-500/25 text-rose-300'
@@ -417,24 +498,41 @@ export function TacticalPitch({
               </span>
             )}
           </div>
+
+          <div className="summary-metric-pill" title="Средний OVR стартового состава">
+            <span className="summary-metric-pill__label">OVR</span>
+            <span className="summary-metric-pill__value text-white">
+              {avgOvr ? avgOvr.toFixed(2) : '—'}
+            </span>
+          </div>
+
+          <div
+            className={`summary-metric-pill ${
+              leadsGg
+                ? 'border-amber-400/50 bg-amber-400/20 text-amber-100'
+                : 'border-white/10 text-slate-200'
+            }`}
+            title="Средний позиционный GG-рейтинг стартовых 11 игроков"
+          >
+            <span className={`summary-metric-pill__label ${leadsGg ? '!text-amber-200/90' : ''}`}>
+              Ср. GG
+            </span>
+            <span className={`summary-metric-pill__value ${leadsGg ? 'text-amber-200' : 'text-amber-100/90'}`}>
+              {gg !== null ? gg.toFixed(1) : '—'}
+            </span>
+          </div>
         </div>
       </div>
 
-      {/* Подсказка схемы, среднего рейтинга и GG */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400 draft-tabular">
-        <span>
-          Схема <strong className="text-slate-200">{formation.name}</strong> · OVR{' '}
-          <strong className="text-amber-300">
-            {player.optimalSquad.chemistry.averageOvr || '—'}
-          </strong>
-        </span>
-        <strong className="text-amber-200">Ср. GG {gg?.toFixed(1) ?? '—'}</strong>
-      </div>
-
-      {/* Тело: Футбольное поле + боковой слот 12-го игрока */}
-      <div className="grid grid-cols-[1fr_104px] gap-2.5 sm:grid-cols-[1fr_114px]">
-        <div className="relative h-[340px] overflow-hidden rounded-2xl border border-emerald-400/20 bg-gradient-to-b from-[#0b271c]/95 via-[#091f17]/95 to-[#071812]/95 shadow-inner sm:h-[370px]">
-          {pitchSvgMarkings}
+      {/* Тело: Адаптивное симметричное футбольное поле + узкий слот 12-го игрока */}
+      <div className="summary-pitch-body">
+        <div
+          className="summary-pitch-canvas"
+          style={pitchCanvasStyle}
+          data-pitch-canvas={side}
+          data-line-count={summaryLayout.lineCount}
+        >
+          <div className="summary-pitch-surface">{pitchSvgMarkings}</div>
 
           {pitchAssignments.map(({ slot, card }) => {
             const isRoundSlot = currentRoundSlotIds.includes(slot.slotId);
@@ -449,15 +547,20 @@ export function TacticalPitch({
             const chemVal = chemEntry?.chemistry ?? 0;
             const inPosVal =
               chemEntry?.inPosition ?? (card ? card.positions.includes(slot.position) : true);
+            const coord = summaryLayout.slots[slot.slotId] ?? { x: slot.x, y: slot.y };
 
             return (
               <div
                 key={slot.slotId}
+                data-pitch-slot={slot.slotId}
+                data-slot-pos={slot.position}
                 style={{
-                  left: `${slot.x}%`,
-                  top: `${slot.y}%`,
+                  left: `${coord.x}%`,
+                  top: `${coord.y}%`,
                 }}
-                className="absolute -translate-x-1/2 -translate-y-1/2"
+                className={`summary-pitch-slot ${
+                  card ? 'summary-pitch-slot--filled' : 'summary-pitch-slot--empty'
+                }`}
               >
                 {card ? (
                   <FutCard
@@ -483,7 +586,6 @@ export function TacticalPitch({
                     isRed={isRed}
                     isRoundSlot={isRoundSlot}
                     matchesHoveredPos={matchesHoveredPos}
-                    standard
                   />
                 )}
               </div>
@@ -491,19 +593,19 @@ export function TacticalPitch({
           })}
         </div>
 
-        {/* Боковой слот 12-го игрока */}
-        <div className="flex flex-col items-center justify-between rounded-2xl border border-amber-400/25 bg-slate-950/75 p-2 text-center">
+        {/* Узкая колонка 12-го слота / Ящика Пандоры */}
+        <div className="summary-bench-strip">
           <div className="w-full">
-            <span className="inline-flex items-center gap-1 text-[9px] font-extrabold uppercase tracking-wider text-amber-300">
-              <Sparkles className="h-3 w-3" />
-              12-й слот
+            <span className="inline-flex items-center justify-center gap-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-300">
+              <Sparkles className="h-2.5 w-2.5 shrink-0" />
+              12-й
             </span>
-            <p className="mt-0.5 text-[9px] leading-tight text-slate-400">
-              {showingBest11Of12 ? 'На скамейке ради макс. химии' : 'Ящик Пандоры'}
+            <p className="mt-0.5 text-[8.5px] leading-tight text-slate-400">
+              {showingBest11Of12 ? 'Запас' : 'Пандора'}
             </p>
           </div>
 
-          <div className="my-2 flex flex-col items-center justify-center">
+          <div className="summary-bench-card my-1">
             {sideSlotCard ? (
               <FutCard
                 card={sideSlotCard}
@@ -529,22 +631,22 @@ export function TacticalPitch({
                 onMouseLeave={() => onPitchCardLeave?.(sideSlotCard.id)}
               />
             ) : (
-              <div className="flex h-20 w-[78px] flex-col items-center justify-center rounded-xl border border-dashed border-amber-400/30 bg-amber-500/[0.04] px-1 text-[9px] text-slate-500">
-                <Sparkles className="mb-1 h-4 w-4 text-amber-400/40" />
+              <div className="flex h-16 w-full max-w-[66px] flex-col items-center justify-center rounded-xl border border-dashed border-amber-400/25 bg-amber-500/[0.04] px-1 text-[8.5px] text-slate-500">
+                <Sparkles className="mb-0.5 h-3.5 w-3.5 text-amber-400/40" />
                 <span>Пусто</span>
               </div>
             )}
           </div>
 
-          <div className="w-full rounded-lg border border-white/10 bg-white/[0.04] px-1.5 py-1 text-[9px] leading-tight">
+          <div className="w-full rounded-md border border-white/10 bg-white/[0.04] px-1 py-0.5 text-[8.5px] leading-tight">
             {showingBest11Of12 && benchedCard ? (
-              <span className="font-semibold text-amber-200">
+              <span className="block truncate font-semibold text-amber-200" title={benchedCard.name}>
                 {pandoraInStartingXi
-                  ? `Пандора в старте · запас: ${benchedCard.name.split(' ').slice(-1)[0]}`
-                  : `Запас: ${benchedCard.name.split(' ').slice(-1)[0]}`}
+                  ? `В старте`
+                  : benchedCard.name.split(' ').slice(-1)[0]}
               </span>
             ) : player.pandoraCard ? (
-              <span className="font-semibold text-emerald-300">Участвует в 11 из 12</span>
+              <span className="font-semibold text-emerald-300">11 из 12</span>
             ) : (
               <span className="text-slate-500">Не открыт</span>
             )}

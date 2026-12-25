@@ -5,12 +5,10 @@ import {
   Undo2,
   Check,
   CheckSquare,
-  Coins,
   Copy,
   Eye,
   History,
   Save,
-  Sparkles,
   Square,
   Trash2,
   Trophy,
@@ -32,6 +30,7 @@ import {
 } from '../utils/storage';
 import { CardHoverTooltip } from './CardHoverTooltip';
 import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
+import './DraftSummary.css';
 
 export interface MatchHistoryPanelProps {
   history: readonly MatchHistoryEntry[];
@@ -333,28 +332,41 @@ export function DraftSummary({
     return Number.isFinite(n) ? Math.max(0, Math.min(30, Math.round(n))) : 0;
   };
 
+  const redGg = useMemo(
+    () => averageGg(draft.players.RED.optimalSquad.startingAssignments),
+    [draft.players.RED.optimalSquad.startingAssignments],
+  );
+  const blueGg = useMemo(
+    () => averageGg(draft.players.BLUE.optimalSquad.startingAssignments),
+    [draft.players.BLUE.optimalSquad.startingAssignments],
+  );
+  const redLeadsGg = redGg !== null && blueGg !== null && redGg > blueGg;
+  const blueLeadsGg = redGg !== null && blueGg !== null && blueGg > redGg;
+
   return (
-    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top_left,_rgba(244,63,94,0.16),_transparent_42%),radial-gradient(ellipse_at_top_right,_rgba(56,189,248,0.16),_transparent_42%),#080c16] px-4 py-5 text-slate-100 sm:px-6">
-      <div className="mx-auto flex max-w-[1600px] flex-col gap-5">
-        {/* Верхняя шапка итогов */}
-        <header className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/10 bg-white/[0.04] px-5 py-4 backdrop-blur-xl">
-          <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-amber-400/40 bg-amber-500/20 text-amber-300">
-              <Trophy className="h-6 w-6" />
+    <div className="summary-root" data-testid="draft-summary-root">
+      <div className={`summary-shell ${activeTab === 'HISTORY' ? 'summary-shell--history' : ''}`}>
+        {/* СТРОКА 1: Компактная верхняя панель (~46px) */}
+        <header className="summary-topbar">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-amber-400/40 bg-amber-500/20 text-amber-300">
+              <Trophy className="h-4 w-4" />
             </div>
-            <div>
-              <p className="text-xs font-bold uppercase tracking-widest text-amber-300">
-                Драфт завершён · Финальные составы
-              </p>
-              <h1 className="text-xl font-extrabold text-white">
-                {redSummary.playerName} vs {blueSummary.playerName}
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-black uppercase tracking-wider text-amber-200">
+                Драфт завершён
+              </span>
+              <h1 className="truncate text-sm font-extrabold text-white xl:text-base">
+                <span className="text-rose-300">{redSummary.playerName}</span>
+                <span className="mx-1.5 text-slate-500">vs</span>
+                <span className="text-sky-300">{blueSummary.playerName}</span>
               </h1>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {isWatchSpectator && (
-              <span className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/40 bg-violet-500/20 px-3 py-2 text-xs font-bold text-violet-100">
+              <span className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-500/20 px-2.5 py-1.5 text-[11px] font-bold text-violet-100">
                 <Eye className="h-3.5 w-3.5 text-violet-300" />
                 НАБЛЮДАТЕЛЬ · 👁 {spectatorCount}
               </span>
@@ -372,43 +384,43 @@ export function DraftSummary({
                     // ignore
                   }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/15 px-3 py-2 text-xs font-bold text-violet-100 transition hover:bg-violet-500/25"
+                className="inline-flex items-center gap-1 rounded-lg border border-violet-400/35 bg-violet-500/15 px-2.5 py-1.5 text-[11px] font-bold text-violet-100 transition hover:bg-violet-500/25"
               >
                 {copiedWatchUrl ? (
                   <Check className="h-3.5 w-3.5 text-emerald-300" />
                 ) : (
                   <Copy className="h-3.5 w-3.5 text-violet-300" />
                 )}
-                👁 {spectatorCount} · {copiedWatchUrl ? 'Скопировано!' : 'Ссылка зрителям'}
+                👁 {spectatorCount} · {copiedWatchUrl ? 'Скопировано!' : 'Зрителям'}
               </button>
             )}
 
             {/* Вкладки Итоги <-> История матчей (H2H) */}
             {!isWatchSpectator && (
-              <div className="inline-flex rounded-xl border border-white/10 bg-slate-950/75 p-1">
+              <div className="inline-flex rounded-lg border border-white/10 bg-slate-950/75 p-0.5">
                 <button
                   type="button"
                   onClick={() => setActiveTab('SUMMARY')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
                     activeTab === 'SUMMARY'
                       ? 'bg-sky-500/25 text-white'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <Trophy className="h-3.5 w-3.5" />
-                  Итоги драфта
+                  <Trophy className="h-3 w-3" />
+                  Итоги
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab('HISTORY')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-bold transition ${
                     activeTab === 'HISTORY'
                       ? 'bg-amber-500/25 text-amber-100'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <History className="h-3.5 w-3.5" />
-                  История матчей ({history.length})
+                  <History className="h-3 w-3" />
+                  История ({history.length})
                 </button>
               </div>
             )}
@@ -416,147 +428,69 @@ export function DraftSummary({
             <button
               type="button"
               onClick={() => void handleCopyText()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3.5 py-2 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25"
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-bold text-sky-200 transition hover:bg-sky-500/25"
             >
-              {copiedText ? <Check className="h-4 w-4 text-emerald-300" /> : <Copy className="h-4 w-4" />}
-              {copiedText ? 'Скопировано!' : 'Скопировать составы текстом'}
+              {copiedText ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedText ? 'Скопировано!' : 'Копировать текстом'}
             </button>
 
             <button
               type="button"
               onClick={onInspectBoard}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-3 py-2 text-xs font-semibold text-slate-300 transition hover:bg-white/10"
+              className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:bg-white/10"
             >
               <Eye className="h-3.5 w-3.5" />
-              Доска драфта
+              Доска
             </button>
 
             {isHost && (draft.canUndo ?? draft.history.length > 0) && (
-              <button type="button" onClick={onUndo} title={draft.lastActionLabel}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-400/15 px-3 py-2 text-xs font-bold text-amber-100">
-                <Undo2 className="h-4 w-4" /> Откатить последний ход
+              <button
+                type="button"
+                onClick={onUndo}
+                title={draft.lastActionLabel}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-400/15 px-2.5 py-1.5 text-[11px] font-bold text-amber-100 transition hover:bg-amber-400/25"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                Откатить ход
               </button>
             )}
+
             {isHost && (
               <button
                 type="button"
                 onClick={onReturnToLobby}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-extrabold text-slate-950 transition hover:bg-emerald-400"
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-500 px-3 py-1.5 text-[11px] font-extrabold text-slate-950 transition hover:bg-emerald-400"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                {isOnline ? 'Новый драфт (в лобби)' : 'В меню'}
+                {isOnline ? 'Новый драфт' : 'В меню'}
               </button>
             )}
           </div>
         </header>
 
         {activeTab === 'HISTORY' ? (
-          <MatchHistoryPanel history={history} onDeleteEntry={onDeleteHistoryEntry} />
+          <div className="summary-history-scroll">
+            <MatchHistoryPanel history={history} onDeleteEntry={onDeleteHistoryEntry} />
+          </div>
         ) : (
           <>
-            {/* Сравнение показателей и бейдж +7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ */}
-            <section className="grid gap-4 md:grid-cols-2">
-              {[
-                { side: 'RED' as const, summary: redSummary },
-                { side: 'BLUE' as const, summary: blueSummary },
-              ].map(({ side, summary }) => {
-                const gg = averageGg(draft.players[side].optimalSquad.startingAssignments);
-                const rivalGg = averageGg(draft.players[side === 'RED' ? 'BLUE' : 'RED'].optimalSquad.startingAssignments);
-                const leads = gg !== null && rivalGg !== null && gg > rivalGg;
-                const isRed = side === 'RED';
-                const isWinner = stageWinnerSide === side;
-                return (
-                  <div
-                    key={side}
-                    className={`rounded-2xl border p-4 backdrop-blur-xl transition ${
-                      isWinner
-                        ? 'border-amber-400/75 bg-gradient-to-br from-amber-500/15 via-slate-900/90 to-slate-950/90 shadow-[0_0_32px_rgba(251,191,36,0.22)]'
-                        : isRed
-                          ? 'border-rose-500/35 bg-rose-500/[0.07]'
-                          : 'border-sky-500/35 bg-sky-500/[0.07]'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`h-3 w-3 rounded-full ${isRed ? 'bg-rose-500' : 'bg-sky-400'}`}
-                        />
-                        <h2 className="text-base font-extrabold text-white">{summary.playerName}</h2>
-                        <span className="rounded-lg border border-white/10 bg-black/30 px-2 py-0.5 text-[11px] font-bold text-slate-300">
-                          {summary.formationId}
-                        </span>
-                      </div>
-
-                      {isWinner && (
-                        <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300/70 bg-amber-400/25 px-3 py-1 text-xs font-black uppercase tracking-wider text-amber-100">
-                          <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-                          +7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                      <div className="rounded-xl border border-white/10 bg-slate-950/65 p-2.5">
-                        <p className="text-[10px] font-semibold uppercase text-slate-400">
-                          Потрачено PTS
-                        </p>
-                        <p className="mt-1 text-sm font-black text-amber-200">
-                          {summary.spentBudget}/{summary.startingBudget}
-                        </p>
-                        <p className="text-[10px] text-slate-400">
-                          {summary.budgetSpentPercent}% бюджета
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl border border-white/10 bg-slate-950/65 p-2.5">
-                        <p className="text-[10px] font-semibold uppercase text-slate-400">
-                          Цена в монетах
-                        </p>
-                        <p className="mt-1 inline-flex items-center gap-1 font-mono text-sm font-black text-amber-300">
-                          <Coins className="h-3.5 w-3.5" />
-                          {formatCoinsReadable(summary.totalCoinPrice)}
-                        </p>
-                        <p className="text-[10px] text-slate-400">всего состава</p>
-                      </div>
-
-                      <div className="rounded-xl border border-white/10 bg-slate-950/65 p-2.5">
-                        <p className="text-[10px] font-semibold uppercase text-slate-400">
-                          Сыгранность
-                        </p>
-                        <p className="mt-1 text-sm font-black text-emerald-300">
-                          {summary.totalChemistry} / 33
-                        </p>
-                        <p className="text-[10px] text-slate-400">
-                          по 11 игрокам
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl border border-white/10 bg-slate-950/65 p-2.5">
-                        <p className="text-[10px] font-semibold uppercase text-slate-400">
-                          Средний OVR
-                        </p>
-                        <p className="mt-1 text-sm font-black text-white">
-                          {summary.averageOvr}{' '}
-                          <span className={leads ? 'rounded bg-amber-400/20 px-1 text-amber-200' : 'text-slate-300'}>
-                            Ср. GG {gg?.toFixed(1) ?? '—'}
-                          </span>
-                        </p>
-                        <p className="text-[10px] text-slate-400">
-                          {summary.usedPandora ? '11 из 12 (Пандора)' : '11 игроков'}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </section>
-
-            {/* Два итоговых состава рядом (оптимальные 11 на поле + 12-й игрок сбоку) */}
-            <section className="grid gap-4 lg:grid-cols-2">
+            {/* СТРОКА 2: Два итоговых состава с объединёнными шапками и адаптивными полями */}
+            <section className="summary-pitches-grid" data-testid="summary-pitches">
               <TacticalPitch
+                layout="summary"
                 side="RED"
                 player={draft.players.RED}
                 formation={draft.players.RED.formation}
+                summaryMeta={{
+                  spentBudget: redSummary.spentBudget,
+                  startingBudget: redSummary.startingBudget,
+                  remainingBudget: redSummary.remainingBudget,
+                  totalCoinPrice: redSummary.totalCoinPrice,
+                  averageOvr: redSummary.averageOvr,
+                  usedPandora: redSummary.usedPandora,
+                  isStageWinner: stageWinnerSide === 'RED',
+                  leadsGg: redLeadsGg,
+                }}
                 currentRoundSlotIds={[]}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'RED'}
@@ -567,9 +501,20 @@ export function DraftSummary({
               />
 
               <TacticalPitch
+                layout="summary"
                 side="BLUE"
                 player={draft.players.BLUE}
                 formation={draft.players.BLUE.formation}
+                summaryMeta={{
+                  spentBudget: blueSummary.spentBudget,
+                  startingBudget: blueSummary.startingBudget,
+                  remainingBudget: blueSummary.remainingBudget,
+                  totalCoinPrice: blueSummary.totalCoinPrice,
+                  averageOvr: blueSummary.averageOvr,
+                  usedPandora: blueSummary.usedPandora,
+                  isStageWinner: stageWinnerSide === 'BLUE',
+                  leadsGg: blueLeadsGg,
+                }}
                 currentRoundSlotIds={[]}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'BLUE'}
@@ -593,26 +538,36 @@ export function DraftSummary({
               />
             )}
 
-            {/* Нижняя зона: Чек-лист сборки в EA FC 27 + Блок счёта 2 матчей */}
-            <section className="grid gap-4 lg:grid-cols-2">
+            {/* СТРОКА 3: Нижняя компактная панель (Чек-лист сборки + Результат 2 матчей H2H) */}
+            <section
+              className={`summary-bottom-grid ${!isWatchSpectator ? 'summary-bottom-grid--split' : ''}`}
+              data-testid="summary-bottom-panel"
+            >
               {/* Чек-лист сборки в EA FC 27 */}
-              <div className="rounded-2xl border border-white/10 bg-white/[0.04] p-5 backdrop-blur-xl">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-extrabold text-white">
+              <div className="summary-bottom-card">
+                <div className="flex shrink-0 items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h3 className="truncate text-xs font-extrabold text-white xl:text-sm">
                       Чек-лист сборки в EA FC 27
                     </h3>
-                    <p className="text-xs text-slate-400">
-                      Отмечайте купленных и выставленных игроков: {checkedCount} /{' '}
-                      {checklistItems.length}
-                    </p>
+                    <span className="shrink-0 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
+                      {checkedCount}/{checklistItems.length}
+                    </span>
+                    <div className="hidden h-1.5 w-20 overflow-hidden rounded-full bg-white/10 sm:block xl:w-28">
+                      <div
+                        style={{
+                          width: `${checklistItems.length > 0 ? Math.round((checkedCount / checklistItems.length) * 100) : 0}%`,
+                        }}
+                        className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-200"
+                      />
+                    </div>
                   </div>
 
-                  <div className="inline-flex rounded-xl border border-white/10 bg-slate-950/75 p-1">
+                  <div className="inline-flex shrink-0 rounded-lg border border-white/10 bg-slate-950/75 p-0.5">
                     <button
                       type="button"
                       onClick={() => setChecklistSide('RED')}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-bold ${
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
                         checklistSide === 'RED'
                           ? 'bg-rose-500/30 text-rose-100'
                           : 'text-slate-400 hover:text-white'
@@ -623,7 +578,7 @@ export function DraftSummary({
                     <button
                       type="button"
                       onClick={() => setChecklistSide('BLUE')}
-                      className={`rounded-lg px-2.5 py-1 text-xs font-bold ${
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
                         checklistSide === 'BLUE'
                           ? 'bg-sky-500/30 text-sky-100'
                           : 'text-slate-400 hover:text-white'
@@ -634,74 +589,74 @@ export function DraftSummary({
                   </div>
                 </div>
 
-                {/* Прогресс-бар */}
-                <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/10">
+                <div className="summary-checklist-scroll mt-1.5 pr-0.5">
                   <div
-                    style={{
-                      width: `${checklistItems.length > 0 ? Math.round((checkedCount / checklistItems.length) * 100) : 0}%`,
-                    }}
-                    className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-200"
-                  />
-                </div>
-
-                <div className="mt-3 grid gap-1.5 sm:grid-cols-2">
-                  {checklistItems.map((item) => {
-                    const checked = Boolean(checkedCardIds[item.key]);
-                    return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        onClick={() =>
-                          setCheckedCardIds((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
-                        }
-                        className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition ${
-                          checked
-                            ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
-                            : 'border-white/10 bg-slate-950/60 text-slate-200 hover:bg-white/10'
-                        }`}
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          {checked ? (
-                            <CheckSquare className="h-4 w-4 shrink-0 text-emerald-400" />
-                          ) : (
-                            <Square className="h-4 w-4 shrink-0 text-slate-500" />
-                          )}
-                          <div className="min-w-0">
-                            <p
-                              className={`truncate font-bold ${checked ? 'line-through opacity-75' : ''}`}
-                            >
-                              {item.card.name}
-                            </p>
-                            <p className="truncate text-[10px] text-slate-400">
-                              {item.slotLabel} · {item.card.ovr} OVR · {item.card.clubName}
-                            </p>
+                    className={`grid content-start gap-1.5 ${
+                      isWatchSpectator
+                        ? 'grid-cols-2 sm:grid-cols-4 xl:grid-cols-6'
+                        : 'grid-cols-2 sm:grid-cols-3 xl:grid-cols-4'
+                    }`}
+                  >
+                    {checklistItems.map((item) => {
+                      const checked = Boolean(checkedCardIds[item.key]);
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() =>
+                            setCheckedCardIds((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                          }
+                          className={`flex min-h-[36px] items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition xl:min-h-[40px] ${
+                            checked
+                              ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                              : 'border-white/10 bg-slate-950/60 text-slate-200 hover:bg-white/10'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {checked ? (
+                              <CheckSquare className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            ) : (
+                              <Square className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            )}
+                            <div className="min-w-0">
+                              <p
+                                className={`truncate text-[11px] font-bold leading-tight ${
+                                  checked ? 'line-through opacity-75' : ''
+                                }`}
+                              >
+                                {item.card.name}
+                              </p>
+                              <p className="truncate text-[9.5px] leading-tight text-slate-400">
+                                {item.slotLabel} · {item.card.ovr} · {item.card.clubName}
+                              </p>
+                            </div>
                           </div>
-                        </div>
-                        <span className="shrink-0 font-mono text-[10px] font-bold text-amber-300">
-                          {formatCoinsReadable(item.card.coinPrice)}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span className="shrink-0 font-mono text-[10px] font-bold text-amber-300">
+                            {formatCoinsReadable(item.card.coinPrice)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
               {/* Блок счёта 2 матчей и сохранения в H2H */}
               {!isWatchSpectator && (
-              <div className="flex flex-col justify-between rounded-2xl border border-white/10 bg-white/[0.04] p-5 backdrop-blur-xl">
-                <div>
-                  <h3 className="text-sm font-extrabold text-white">
-                    Результат 2 матчей в EA FC 27 и запись в H2H
-                  </h3>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    Введите счёт обоих матчей (дома и в гостях). Победитель по сумме получает
-                    бонус <strong className="text-amber-300">+7 PTS</strong> на следующую стадию!
-                  </p>
+                <div className="summary-bottom-card justify-between gap-1.5">
+                  <div className="flex shrink-0 items-center justify-between gap-2">
+                    <h3 className="truncate text-xs font-extrabold text-white xl:text-sm">
+                      Результат 2 матчей в EA FC 27 и запись в H2H
+                    </h3>
+                    <span className="shrink-0 rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                      Победителю +7 PTS
+                    </span>
+                  </div>
 
-                  <div className="mt-4 space-y-3">
-                    {/* Матч 1 */}
-                    <div className="grid grid-cols-[90px_1fr_auto_1fr] items-center gap-2 rounded-xl border border-white/10 bg-slate-950/65 px-3.5 py-2.5">
-                      <span className="text-xs font-bold text-slate-300">Матч 1</span>
+                  {/* Матч 1 и Матч 2 в компактный 2-колоночный ряд */}
+                  <div className="grid shrink-0 grid-cols-2 gap-2">
+                    <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2 py-1.5">
+                      <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 1</span>
                       <input
                         type="number"
                         min={0}
@@ -709,9 +664,10 @@ export function DraftSummary({
                         value={m1Red}
                         onChange={(e) => setM1Red(parseGoal(e.target.value))}
                         aria-label="Голы Красного в Матче 1"
-                        className="w-full rounded-lg border border-rose-500/40 bg-slate-900 py-1.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
+                        title={redSummary.playerName}
+                        className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
                       />
-                      <span className="font-mono font-bold text-slate-500">:</span>
+                      <span className="font-mono text-xs font-bold text-slate-500">:</span>
                       <input
                         type="number"
                         min={0}
@@ -719,13 +675,13 @@ export function DraftSummary({
                         value={m1Blue}
                         onChange={(e) => setM1Blue(parseGoal(e.target.value))}
                         aria-label="Голы Синего в Матче 1"
-                        className="w-full rounded-lg border border-sky-500/40 bg-slate-900 py-1.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
+                        title={blueSummary.playerName}
+                        className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
                       />
                     </div>
 
-                    {/* Матч 2 */}
-                    <div className="grid grid-cols-[90px_1fr_auto_1fr] items-center gap-2 rounded-xl border border-white/10 bg-slate-950/65 px-3.5 py-2.5">
-                      <span className="text-xs font-bold text-slate-300">Матч 2</span>
+                    <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2 py-1.5">
+                      <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 2</span>
                       <input
                         type="number"
                         min={0}
@@ -733,9 +689,10 @@ export function DraftSummary({
                         value={m2Red}
                         onChange={(e) => setM2Red(parseGoal(e.target.value))}
                         aria-label="Голы Красного в Матче 2"
-                        className="w-full rounded-lg border border-rose-500/40 bg-slate-900 py-1.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
+                        title={redSummary.playerName}
+                        className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
                       />
-                      <span className="font-mono font-bold text-slate-500">:</span>
+                      <span className="font-mono text-xs font-bold text-slate-500">:</span>
                       <input
                         type="number"
                         min={0}
@@ -743,59 +700,63 @@ export function DraftSummary({
                         value={m2Blue}
                         onChange={(e) => setM2Blue(parseGoal(e.target.value))}
                         aria-label="Голы Синего в Матче 2"
-                        className="w-full rounded-lg border border-sky-500/40 bg-slate-900 py-1.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
+                        title={blueSummary.playerName}
+                        className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
                       />
                     </div>
+                  </div>
 
-                    {/* Итог по сумме 2 матчей */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3">
-                      <span className="text-xs font-bold text-amber-100">
-                        Сумма 2 матчей:{' '}
-                        <span className="ml-1 font-mono text-base font-black text-white">
-                          {legs.totalRedGoals} : {legs.totalBlueGoals}
-                        </span>
+                  {/* Итог по сумме 2 матчей */}
+                  <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1.5">
+                    <span className="text-[11px] font-bold text-amber-100">
+                      Сумма 2 матчей:{' '}
+                      <span className="ml-1 font-mono text-sm font-black">
+                        <span className="text-rose-300">{legs.totalRedGoals}</span>
+                        <span className="mx-1 text-slate-400">:</span>
+                        <span className="text-sky-300">{legs.totalBlueGoals}</span>
                       </span>
+                    </span>
 
-                      <span className="text-xs font-extrabold text-amber-200">
-                        {stageWinnerSide === 'RED'
-                          ? `🏆 ${redSummary.playerName} (+7 PTS)`
-                          : stageWinnerSide === 'BLUE'
-                            ? `🏆 ${blueSummary.playerName} (+7 PTS)`
-                            : 'Ничья (введите счёт для определения победителя)'}
-                      </span>
-                    </div>
+                    <span className="truncate text-[11px] font-extrabold text-amber-200">
+                      {stageWinnerSide === 'RED'
+                        ? `🏆 ${redSummary.playerName} (+7 PTS)`
+                        : stageWinnerSide === 'BLUE'
+                          ? `🏆 ${blueSummary.playerName} (+7 PTS)`
+                          : 'Ничья (введите счёт)'}
+                    </span>
+                  </div>
+
+                  {/* Кнопки сохранения и перехода в таблицу H2H */}
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveResult}
+                      data-testid="summary-save-h2h"
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300"
+                    >
+                      {savedNotice ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" />
+                          Сохранено в историю!
+                        </>
+                      ) : (
+                        <>
+                          <Save className="h-3.5 w-3.5" />
+                          Сохранить результат в историю
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('HISTORY')}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-bold text-slate-200 transition hover:bg-white/10"
+                    >
+                      <History className="h-3.5 w-3.5" />
+                      Таблица H2H
+                    </button>
                   </div>
                 </div>
-
-                <div className="mt-4 flex flex-wrap items-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={handleSaveResult}
-                    className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-amber-400 px-4 py-2.5 text-sm font-extrabold text-slate-950 transition hover:bg-amber-300"
-                  >
-                    {savedNotice ? (
-                      <>
-                        <Check className="h-4 w-4" />
-                        Сохранено в историю!
-                      </>
-                    ) : (
-                      <>
-                        <Save className="h-4 w-4" />
-                        Сохранить результат в историю
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('HISTORY')}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-xs font-bold text-slate-200 transition hover:bg-white/10"
-                  >
-                    <History className="h-4 w-4" />
-                    Таблица H2H
-                  </button>
-                </div>
-              </div>
               )}
             </section>
           </>
