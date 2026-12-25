@@ -28,6 +28,8 @@ function createRound1PickState(mode: TimeoutDebuffMode, redTimeMs = 2000, redBud
       initialControlMode: 'PLAYERS',
       timeoutDebuffMode: mode,
       startingBudget: 100,
+      // A=BLUE, B=RED -> по новому turnOrder после 4 банов шаг 5 = B:PICK (RED), шаг 6 = A:PICK (BLUE)
+      firstTurnSide: 'BLUE',
     },
     pack,
     seed: 7070,
@@ -328,7 +330,24 @@ describe('Настраиваемый дебафф при истечении та
       if (r.ok) cur = r.state;
     }
 
-    // Как только после 4 банов наступил PICK RED (у которого 00:00), дебафф opponent_picks включается автоматически!
+    // По новому turnOrder (A=RED, B=BLUE): после 4 банов шаг 5 = BLUE:PICK (у BLUE таймер не истёк — дебаффа нет),
+    // затем на шаге 6 = RED:PICK (у которого 00:00) дебафф opponent_picks включается автоматически!
+    expect(cur.currentTurn?.type).toBe('PICK');
+    expect(cur.currentTurn?.side).toBe('BLUE');
+    expect(cur.timeoutDebuff).toBeNull();
+
+    const blueGk = cur.rounds[0]!.cards.find(
+      (c) => isGoalkeeperCard(c) && !cur.rounds[0]!.bannedCardIds.includes(c.id),
+    )!;
+    const bluePickRes = applyDraftAction(
+      cur,
+      { type: 'PICK_CARD', cardId: blueGk.id },
+      { isHost: false, actorSide: 'BLUE' },
+    );
+    expect(bluePickRes.ok).toBe(true);
+    if (!bluePickRes.ok) return;
+    cur = bluePickRes.state;
+
     expect(cur.currentTurn?.type).toBe('PICK');
     expect(cur.currentTurn?.side).toBe('RED');
     expect(cur.timeoutDebuff).toEqual({

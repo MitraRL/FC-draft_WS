@@ -255,8 +255,11 @@ function nextDeterministicRandom(rngState: number): { value: number; nextState: 
 }
 
 /**
- * Формирует ленту ходов для одного раунда:
- * 2+2 бана -> 1+1 пик (в раунде 1 строго GK) -> 1+1 бан -> добор оставшихся пиков.
+ * Формирует ленту ходов для одного раунда по утверждённой системе пиков и банов:
+ * - 2 пика (10 ходов): A:BAN, B:BAN, A:BAN, B:BAN, B:PICK, A:PICK, B:BAN, A:BAN, A:PICK, B:PICK
+ * - 3 пика (12 ходов): A:BAN, B:BAN, A:BAN, B:BAN, B:PICK, A:PICK, B:BAN, A:BAN, A:PICK, B:PICK, A:PICK, B:PICK
+ * - 4 пика (14 ходов): A:BAN, B:BAN, A:BAN, B:BAN, B:PICK, A:PICK, B:BAN, A:BAN, A:PICK, B:PICK, A:PICK, B:PICK, A:PICK, B:PICK
+ * В каждом раунде ровно 3 бана на сторону (2 до первых пиков + 1 в середине).
  */
 export function buildRoundTurnTape(
   roundIndex: number,
@@ -284,31 +287,26 @@ export function buildRoundTurnTape(
     });
   };
 
-  // Фаза 1: 2+2 бана (чередование 1-1-1-1)
+  // Фаза 1: 2+2 стартовых бана (A, B, A, B)
   pushStep('BAN', 'BAN_PHASE_1', first);
   pushStep('BAN', 'BAN_PHASE_1', second);
   pushStep('BAN', 'BAN_PHASE_1', first);
   pushStep('BAN', 'BAN_PHASE_1', second);
 
-  // Фаза 2: 1+1 пик (в раунде 1 первый пик строго вратарь GK)
+  // Фаза 2: 1+1 первых пиков (B, затем A; в раунде 1 первый пик строго вратарь GK)
   const firstPickReq = roundDef.requireGkFirstPick ? 'GK' : undefined;
-  pushStep('PICK', 'PICK_PHASE_1', first, firstPickReq);
   pushStep('PICK', 'PICK_PHASE_1', second, firstPickReq);
+  pushStep('PICK', 'PICK_PHASE_1', first, firstPickReq);
 
-  // Фаза 3: 1+1 промежуточный бан
+  // Фаза 3: 1+1 промежуточный бан (B, затем A)
   pushStep('BAN', 'BAN_PHASE_2', second);
   pushStep('BAN', 'BAN_PHASE_2', first);
 
-  // Фаза 4: добор оставшихся пиков раунда (змейкой для баланса очерёдности)
+  // Фаза 4: оставшиеся пики раунда (A, затем B для каждого оставшегося пика)
   const remainingPicksPerPlayer = Math.max(0, slotsPerPlayer - 1);
   for (let p = 0; p < remainingPicksPerPlayer; p += 1) {
-    if (p % 2 === 0) {
-      pushStep('PICK', 'PICK_PHASE_2', second);
-      pushStep('PICK', 'PICK_PHASE_2', first);
-    } else {
-      pushStep('PICK', 'PICK_PHASE_2', first);
-      pushStep('PICK', 'PICK_PHASE_2', second);
-    }
+    pushStep('PICK', 'PICK_PHASE_2', first);
+    pushStep('PICK', 'PICK_PHASE_2', second);
   }
 
   return steps;

@@ -54,9 +54,23 @@ describe('Гарант 2 ЛЗ + 2 ПЗ + 1 случайная в раздаче 
       expect(fullbackRound.cards).toHaveLength(30);
       expect(new Set(fullbackRound.cards.map((c) => c.basePlayerId)).size).toBe(30);
 
-      // Проверяем монотонность позиционного GG по всем 30 картам раунда
-      const ggs = fullbackRound.cards.map((c) => c.effectiveGgr ?? c.ggRating ?? -1);
-      expect(ggs).toEqual([...ggs].sort((a, b) => b - a));
+      // Проверяем межтировую монотонность позиционного GG (min тира i >= max тира i+1)
+      // и убывание позиционного GG внутри сгруппированных блоков [LB..., RB...] в каждом тире
+      const scoreOf = (c: DraftCard) => c.effectiveGgr ?? c.ggRating ?? -1;
+      for (let ti = 0; ti < TIER_COSTS.length; ti += 1) {
+        const tCards = fullbackRound.cards.filter((c) => c.tierCost === TIER_COSTS[ti]);
+        const lbBlock = tCards.filter((c) => c.effectiveGgrPosition === 'LB');
+        const rbBlock = tCards.filter((c) => c.effectiveGgrPosition === 'RB');
+        expect(tCards).toEqual([...lbBlock, ...rbBlock]);
+        expect(lbBlock.map(scoreOf)).toEqual([...lbBlock.map(scoreOf)].sort((a, b) => b - a));
+        expect(rbBlock.map(scoreOf)).toEqual([...rbBlock.map(scoreOf)].sort((a, b) => b - a));
+        if (ti < TIER_COSTS.length - 1) {
+          const nextTCards = fullbackRound.cards.filter((c) => c.tierCost === TIER_COSTS[ti + 1]);
+          expect(Math.min(...tCards.map(scoreOf))).toBeGreaterThanOrEqual(
+            Math.max(...nextTCards.map(scoreOf)),
+          );
+        }
+      }
 
       for (const tier of TIER_COSTS) {
         const tierCards = fullbackRound.cards.filter((c) => c.tierCost === tier);

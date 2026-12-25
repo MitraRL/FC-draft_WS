@@ -194,7 +194,8 @@ describe('draftEngine — анти-софтлок бюджета, дублика
         formationId: '4-2-1-3',
         startingBudget: 15, // 11 пустых слотов -> макс. цена пика = 15 - (11 - 1) = 5 PTS!
         pandoraCost: 7, // 15 - 7 = 8 < 11 -> Пандора заблокирована анти-софтлоком!
-        firstTurnSide: 'RED',
+        // A=BLUE, B=RED -> по новому turnOrder после 4 банов первым пикает B (RED)
+        firstTurnSide: 'BLUE',
       },
       seed: 202,
     });
@@ -347,14 +348,14 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       state = applyDraftAction(state, { type: 'BAN_CARD', cardId: card.id }, HOST_ONLY_ACTOR).state;
     }
 
-    // Ход RED (PICK GK). Открываем Ящик Пандоры: RED получает courtois_dup как 12-го игрока,
-    // ход пика остаётся у RED!
+    // По новому turnOrder (A=RED, B=BLUE): шаг 5 = BLUE (PICK GK).
+    // Открываем Ящик Пандоры: BLUE получает courtois_dup как 12-го игрока, ход пика остаётся у BLUE!
     const pandoraRes = applyDraftAction(state, { type: 'OPEN_PANDORA' }, HOST_ONLY_ACTOR);
     expect(pandoraRes.ok).toBe(true);
     state = pandoraRes.state;
-    expect(state.players.RED.pandoraCard?.basePlayerId).toBe('courtois_dup');
-    expect(state.players.RED.budget).toBe(93);
-    expect(state.currentTurn?.side).toBe('RED');
+    expect(state.players.BLUE.pandoraCard?.basePlayerId).toBe('courtois_dup');
+    expect(state.players.BLUE.budget).toBe(93);
+    expect(state.currentTurn?.side).toBe('BLUE');
     expect(state.currentTurn?.type).toBe('PICK');
 
     // Повторное открытие Пандоры тем же игроком запрещено
@@ -364,7 +365,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       expect(secondPandora.error).toBe('PANDORA_ALREADY_USED');
     }
 
-    // Попытка RED пикнуть boardSameGk с тем же basePlayerId, что уже в Пандоре -> DUPLICATE_BASE_PLAYER!
+    // Попытка BLUE пикнуть boardSameGk с тем же basePlayerId, что уже в Пандоре -> DUPLICATE_BASE_PLAYER!
     const dupWithPandora = applyDraftAction(
       state,
       { type: 'PICK_CARD', cardId: boardSameGk.id },
@@ -375,7 +376,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       expect(dupWithPandora.error).toBe('DUPLICATE_BASE_PLAYER');
     }
 
-    // RED и BLUE пикают других вратарей, проходят 1+1 промежуточный бан
+    // BLUE и RED пикают других вратарей, проходят 1+1 промежуточный бан (BLUE -> RED)
     const cleanGks = state.rounds[0]!.cards.filter(
       (c) =>
         c.positions.includes('GK') &&
@@ -385,7 +386,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
     state = applyDraftAction(state, { type: 'PICK_CARD', cardId: cleanGks[0]!.id }, HOST_ONLY_ACTOR).state;
     state = applyDraftAction(state, { type: 'PICK_CARD', cardId: cleanGks[1]!.id }, HOST_ONLY_ACTOR).state;
 
-    // 1+1 бан
+    // 1+1 промежуточный бан (BLUE, RED)
     const banPool = state.rounds[0]!.cards.filter(
       (c) =>
         !state.rounds[0]!.bannedCardIds.includes(c.id) &&
@@ -396,19 +397,19 @@ describe('draftEngine — анти-софтлок бюджета, дублика
     state = applyDraftAction(state, { type: 'BAN_CARD', cardId: banPool[0]!.id }, HOST_ONLY_ACTOR).state;
     state = applyDraftAction(state, { type: 'BAN_CARD', cardId: banPool[1]!.id }, HOST_ONLY_ACTOR).state;
 
-    // Добор пиков: BLUE (1-й CB), RED (1-й CB = dupCardA), RED (2-й CB -> попытка взять dupCardB!)
+    // Добор пиков по новому turnOrder: A:PICK (RED = dupCardA) -> B:PICK (BLUE = blueCb) -> A:PICK (RED пытается dupCardB!)
+    expect(state.currentTurn?.side).toBe('RED');
+    const pickDupA = applyDraftAction(state, { type: 'PICK_CARD', cardId: dupCardA.id }, HOST_ONLY_ACTOR);
+    expect(pickDupA.ok).toBe(true);
+    state = pickDupA.state;
+
     expect(state.currentTurn?.side).toBe('BLUE');
     const blueCb = banPool.find(
       (c) => c.positions.includes('CB') && c.id !== banPool[0]!.id && c.id !== banPool[1]!.id,
     )!;
     state = applyDraftAction(state, { type: 'PICK_CARD', cardId: blueCb.id }, HOST_ONLY_ACTOR).state;
 
-    expect(state.currentTurn?.side).toBe('RED');
-    const pickDupA = applyDraftAction(state, { type: 'PICK_CARD', cardId: dupCardA.id }, HOST_ONLY_ACTOR);
-    expect(pickDupA.ok).toBe(true);
-    state = pickDupA.state;
-
-    // В змейке следующий ход снова RED (второй CB)
+    // Следующий ход — A:PICK (RED, второй CB): попытка взять dupCardB с тем же basePlayerId отклоняется!
     expect(state.currentTurn?.side).toBe('RED');
     const pickDupB = applyDraftAction(state, { type: 'PICK_CARD', cardId: dupCardB.id }, HOST_ONLY_ACTOR);
     expect(pickDupB.ok).toBe(false);
@@ -423,7 +424,8 @@ describe('draftEngine — анти-софтлок бюджета, дублика
         formationId: '4-2-1-3',
         startingBudget: 100,
         initialTimerSeconds: 5,
-        firstTurnSide: 'RED',
+        // A=BLUE, B=RED -> по новому turnOrder после 4 банов шаг 5 = B:PICK (RED), шаг 6 = A:PICK (BLUE)
+        firstTurnSide: 'BLUE',
       },
       seed: 404,
     });
@@ -660,8 +662,8 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       HOST_ONLY_ACTOR,
     ).state;
 
-    // Теперь фаза добора CB (ход BLUE, у которого слот GK уже занят): попытка взять ещё одного GK должна быть заблокирована!
-    expect(state.currentTurn?.side).toBe('BLUE');
+    // Теперь фаза добора CB (шаг 9 = A:PICK = RED, у которого слот GK уже занят): попытка взять ещё одного GK должна быть заблокирована!
+    expect(state.currentTurn?.side).toBe('RED');
     expect(state.currentTurn?.type).toBe('PICK');
     const secondGkAttempt = applyDraftAction(
       state,

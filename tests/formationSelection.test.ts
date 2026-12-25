@@ -78,10 +78,10 @@ describe('Выбор тактической схемы (4-2-3-1, 4-4-2, 3-5-2, 4
       expect(isFullbackRoundPositions(round.positions)).toBe(false);
       expect(round.cards).toHaveLength(30);
     }
-    // Проверяем наличие 3 CB, 2 CDM, LM/CAM/RM и 2 ST
-    expect(pack352.rounds[0]!.positions).toEqual(['GK', 'CB', 'CB']);
-    expect(pack352.rounds[1]!.positions).toEqual(['CB', 'CDM', 'CDM']);
-    expect(pack352.rounds[2]!.positions).toEqual(['LM', 'CAM', 'RM']);
+    // Проверяем структуру 3-5-2: Р1 GK+3CB, Р2 LM+RM, Р3 2CDM+CAM, Р4 2ST
+    expect(pack352.rounds[0]!.positions).toEqual(['GK', 'CB', 'CB', 'CB']);
+    expect(pack352.rounds[1]!.positions).toEqual(['LM', 'RM']);
+    expect(pack352.rounds[2]!.positions).toEqual(['CDM', 'CDM', 'CAM']);
     expect(pack352.rounds[3]!.positions).toEqual(['ST', 'ST']);
 
     // В 4-4-2 — 5 раундов, Р2 = LB+RB (гарант крайков активен), Р4 = LM+RM, Р5 = 2 ST
@@ -92,13 +92,13 @@ describe('Выбор тактической схемы (4-2-3-1, 4-4-2, 3-5-2, 4
     expect(pack442.rounds[3]!.positions).toEqual(['LM', 'RM']);
     expect(pack442.rounds[4]!.positions).toEqual(['ST', 'ST']);
 
-    // В 4-2-3-1 — 5 раундов, Р2 = LB+RB, Р4 = 2 CAM, Р5 = CAM+ST
+    // В 4-2-3-1 — 4 раунда: Р1 GK+2CB, Р2 LB+RB, Р3 2CDM+CAM, Р4 LM+ST+RM
     const pack4231 = generateDraftPack('4-2-3-1', { seed: 4231 }, realCards);
     expect(pack4231.formationId).toBe('4-2-3-1');
-    expect(pack4231.rounds).toHaveLength(5);
+    expect(pack4231.rounds).toHaveLength(4);
     expect(isFullbackRoundPositions(pack4231.rounds[1]!.positions)).toBe(true);
-    expect(pack4231.rounds[3]!.positions).toEqual(['CAM', 'CAM']);
-    expect(pack4231.rounds[4]!.positions).toEqual(['CAM', 'ST']);
+    expect(pack4231.rounds[2]!.positions).toEqual(['CDM', 'CDM', 'CAM']);
+    expect(pack4231.rounds[3]!.positions).toEqual(['LM', 'ST', 'RM']);
   });
 
   it('сохраняет индивидуальные разные схемы (Красный 4-4-2, Синий 3-5-2), но сбрасывает при явном выборе общей схемы', () => {

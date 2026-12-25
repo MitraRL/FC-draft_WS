@@ -21,12 +21,16 @@ export function EventTape({
   orientation = 'horizontal',
 }: EventTapeProps) {
   const isHorizontal = orientation === 'horizontal';
+  // Для 14-ходового раунда (4 пика, например GK + 3 CB в 3-5-2) слегка уплотняем плитки на 1366px без переноса строки
+  const isDenseHorizontal = isHorizontal && steps.length >= 13;
 
   return (
     <div
       className={
         isHorizontal
-          ? 'inline-flex items-center rounded-xl border border-white/15 bg-slate-950/75 px-2 py-1 backdrop-blur-xl'
+          ? `inline-flex items-center rounded-xl border border-white/15 bg-slate-950/75 py-1 backdrop-blur-xl ${
+              isDenseHorizontal ? 'px-1.5' : 'px-2'
+            }`
           : 'flex flex-col items-center justify-center gap-1 rounded-2xl border border-white/10 bg-slate-950/75 px-1.5 py-1.5 backdrop-blur-xl'
       }
       aria-label="Шкала очерёдности ходов раунда"
@@ -38,7 +42,9 @@ export function EventTape({
       <div
         className={
           isHorizontal
-            ? 'flex items-center gap-1 xl:gap-1.5'
+            ? isDenseHorizontal
+              ? 'flex items-center gap-1 2xl:gap-1.5'
+              : 'flex items-center gap-1 xl:gap-1.5'
             : 'flex flex-col items-center gap-1'
         }
       >
@@ -73,14 +79,28 @@ export function EventTape({
               title={tooltip}
               className={`relative flex items-center justify-center rounded-lg font-black transition-all ${
                 isHorizontal
-                  ? 'h-[30px] w-[30px] xl:h-[32px] xl:w-[34px] 2xl:h-[34px] 2xl:w-[38px]'
+                  ? isDenseHorizontal
+                    ? 'h-[28px] w-[26px] xl:h-[31px] xl:w-[30px] 2xl:h-[34px] 2xl:w-[35px]'
+                    : 'h-[30px] w-[30px] xl:h-[32px] xl:w-[34px] 2xl:h-[34px] 2xl:w-[38px]'
                   : 'h-[26px] w-[26px]'
               } ${tileClasses}`}
             >
               {isBan ? (
-                <X className="h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]" />
+                <X
+                  className={
+                    isDenseHorizontal
+                      ? 'h-[14px] w-[14px] stroke-[2.8] xl:h-[16px] xl:w-[16px] 2xl:h-[17px] 2xl:w-[17px]'
+                      : 'h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]'
+                  }
+                />
               ) : (
-                <Check className="h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]" />
+                <Check
+                  className={
+                    isDenseHorizontal
+                      ? 'h-[14px] w-[14px] stroke-[2.8] xl:h-[16px] xl:w-[16px] 2xl:h-[17px] 2xl:w-[17px]'
+                      : 'h-[15px] w-[15px] stroke-[2.8] xl:h-[17px] xl:w-[17px] 2xl:h-[18px] 2xl:w-[18px]'
+                  }
+                />
               )}
               {step.requiredPosition === 'GK' && (
                 <span className="pointer-events-none absolute -bottom-1 -right-1 rounded bg-amber-400 px-[3px] py-[0.5px] text-[7px] font-black leading-none tracking-tight text-slate-950 shadow-sm">

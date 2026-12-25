@@ -57,20 +57,21 @@ describe('SettingsStudio & Гандикапы / Индивидуальные с�
     expect(state.players.RED.formation.id).toBe('4-2-1-3');
     expect(state.players.BLUE.formation.id).toBe('4-4-2');
 
-    // Проходим 4 бана до фазы пика RED
+    // Проходим 4 бана до фазы пика (по новому turnOrder при A=RED, B=BLUE шаг 5 = BLUE:PICK)
     for (let i = 0; i < 4; i += 1) {
       const card = state.rounds[0]!.cards[25 + i]!;
       state = applyDraftAction(state, { type: 'BAN_CARD', cardId: card.id }, HOST).state;
     }
 
-    // Истекаем таймер RED до 00:00
+    // Истекаем таймер активной стороны (BLUE) до 00:00
+    expect(state.currentTurn?.side).toBe('BLUE');
     state = applyDraftAction(state, { type: 'TICK_TIMER', deltaMs: 2000 }, HOST).state;
-    expect(state.players.RED.timeRemainingMs).toBe(0);
+    expect(state.players.BLUE.timeRemainingMs).toBe(0);
 
     // Поскольку lockPandoraOnTimeout === false, Ящик Пандоры остаётся доступным даже на 00:00
     const pandoraRes = applyDraftAction(state, { type: 'OPEN_PANDORA' }, HOST);
     expect(pandoraRes.ok).toBe(true);
-    expect(pandoraRes.state.players.RED.pandoraUsed).toBe(true);
+    expect(pandoraRes.state.players.BLUE.pandoraUsed).toBe(true);
   });
 
   it('фильтрует генератор пака по minOvr / maxOvr / maxCoinPrice и выполняет экспорт/импорт пака JSON', () => {

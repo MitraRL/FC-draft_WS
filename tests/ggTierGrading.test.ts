@@ -28,13 +28,28 @@ it('добирает недостающих игроков при пустых �
     for (let i = 0; i < TIER_COSTS.length; i += 1) {
       const tierCards = round.cards.filter(card => card.tierCost === TIER_COSTS[i]);
       expect(tierCards).toHaveLength(5);
-      // Внутри каждого тира вратари идут первыми (отсортированы по GG), затем полевые (отсортированы по GG)
+      // Внутри каждого тира вратари идут первыми (отсортированы по GG), а полевые сгруппированы по ролям
+      // и отсортированы по убыванию позиционного GG внутри каждой роли
       const gks = tierCards.filter(card => card.positions.includes('GK'));
       const outfield = tierCards.filter(card => !card.positions.includes('GK'));
       const scoreOf = (c: DraftCard) => c.effectiveGgr ?? c.ggRating!;
       expect(tierCards.slice(0, gks.length)).toEqual(gks);
       expect(gks.map(scoreOf)).toEqual([...gks.map(scoreOf)].sort((a, b) => b - a));
-      expect(outfield.map(scoreOf)).toEqual([...outfield.map(scoreOf)].sort((a, b) => b - a));
+      const seenRoles: string[] = [];
+      let prevRole: string | undefined;
+      let prevRoleScore = Infinity;
+      for (const card of outfield) {
+        const role = card.effectiveGgrPosition ?? card.positions[0]!;
+        if (role !== prevRole) {
+          expect(seenRoles).not.toContain(role);
+          seenRoles.push(role);
+          prevRole = role;
+          prevRoleScore = scoreOf(card);
+        } else {
+          expect(scoreOf(card)).toBeLessThanOrEqual(prevRoleScore);
+          prevRoleScore = scoreOf(card);
+        }
+      }
       if (i < TIER_COSTS.length - 1) {
         const nextTierCards = round.cards.filter(card => card.tierCost === TIER_COSTS[i + 1]);
         expect(Math.min(...tierCards.map(scoreOf))).toBeGreaterThanOrEqual(

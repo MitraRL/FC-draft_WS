@@ -560,11 +560,24 @@ export function generateFullbackTierPick(
   return picked;
 }
 
-/** Вычисляет целевое распределение 5 карт одного тира по позициям раунда */
-function buildTierPositionTargets(
+/** Проверяет, что раунд состоит из атаки с флангами LW + ST + RW */
+export function isWingAttackRoundPositions(roundPositions: readonly Position[]): boolean {
+  const unique = new Set(roundPositions);
+  return unique.size === 3 && unique.has('ST') && unique.has('LW') && unique.has('RW');
+}
+
+/** Проверяет, что раунд состоит из атаки с широкими флангами LM + ST + RM (4-2-3-1) */
+export function isWideAttackRoundPositions(roundPositions: readonly Position[]): boolean {
+  const unique = new Set(roundPositions);
+  return unique.size === 3 && unique.has('ST') && unique.has('LM') && unique.has('RM');
+}
+
+/** Вычисляет целевое сгруппированное распределение 5 карт одного тира по строгим квотам раунда */
+export function buildTierPositionTargets(
   roundPositions: readonly Position[],
   tierIndex: number,
   rng: () => number,
+  formationId?: FormationId,
 ): Position[] {
   const counts = new Map<Position, number>();
   for (const pos of roundPositions) {
@@ -577,21 +590,43 @@ function buildTierPositionTargets(
     return Array.from({ length: CARDS_PER_TIER }, () => onlyPos);
   }
 
-  // Особая пропорция для раунда GK + CB + CB: всегда 2 GK и 3 CB в каждом тире
+  // Раунд обороны (GK + 2 CB или GK + 3 CB): строго 2 GK + 3 CB в каждом ряду (вратари первыми)
   if (uniquePositions.includes('GK') && uniquePositions.includes('CB') && uniquePositions.length === 2) {
     return ['GK', 'GK', 'CB', 'CB', 'CB'];
   }
 
-  // Жёсткий гарант для раунда крайних защитников (ЛЗ + ПЗ): 2 ЛЗ + 2 ПЗ + 1 случайная (ЛЗ или ПЗ)
+  // Раунд крайних защитников (LB + RB): 2 LB + 2 RB + 1 случайная (LB/RB), сгруппировано
   if (isFullbackRoundPositions(roundPositions)) {
-    const fifthSide: Position = rng() < 0.5 ? 'LB' : 'RB';
-    return ['LB', 'LB', 'RB', 'RB', fifthSide];
+    return rng() < 0.5 ? ['LB', 'LB', 'LB', 'RB', 'RB'] : ['LB', 'LB', 'RB', 'RB', 'RB'];
   }
 
-  // Жёсткий гарант для раунда крайних полузащитников (LM + RM): 2 LM + 2 RM + 1 случайная
+  // Раунд фланговых полузащитников (LM + RM): 2 LM + 2 RM + 1 случайная (LM/RM), сгруппировано
   if (isWideMidfieldRoundPositions(roundPositions)) {
-    const fifthSide: Position = rng() < 0.5 ? 'LM' : 'RM';
-    return ['LM', 'LM', 'RM', 'RM', fifthSide];
+    return rng() < 0.5 ? ['LM', 'LM', 'LM', 'RM', 'RM'] : ['LM', 'LM', 'RM', 'RM', 'RM'];
+  }
+
+  // Раунд полузащиты 4-3-3 (4) (2 CM + CAM): строго 2 CAM + 3 CM в каждом ряду
+  if (uniquePositions.length === 2 && uniquePositions.includes('CM') && uniquePositions.includes('CAM')) {
+    return ['CAM', 'CAM', 'CM', 'CM', 'CM'];
+  }
+
+  // Раунд полузащиты с опорниками и ЦАП (2 CDM + CAM):
+  // - 4-2-1-3: 2 CAM + 3 CDM
+  // - 3-5-2 и 4-2-3-1: 3 CDM + 2 CAM
+  if (uniquePositions.length === 2 && uniquePositions.includes('CDM') && uniquePositions.includes('CAM')) {
+    return formationId === '4-2-1-3'
+      ? ['CAM', 'CAM', 'CDM', 'CDM', 'CDM']
+      : ['CDM', 'CDM', 'CDM', 'CAM', 'CAM'];
+  }
+
+  // Раунд атаки 4-3-3 (4) и 4-2-1-3 (LW + ST + RW): 2 ST + 1 LW + 1 RW + 1 случайная (LW или RW)
+  if (isWingAttackRoundPositions(roundPositions)) {
+    return rng() < 0.5 ? ['ST', 'ST', 'LW', 'LW', 'RW'] : ['ST', 'ST', 'LW', 'RW', 'RW'];
+  }
+
+  // Раунд атаки 4-2-3-1 (LM + ST + RM): 2 ST + 1 LM + 1 RM + 1 случайная (LM или RM)
+  if (isWideAttackRoundPositions(roundPositions)) {
+    return rng() < 0.5 ? ['ST', 'ST', 'LM', 'LM', 'RM'] : ['ST', 'ST', 'LM', 'RM', 'RM'];
   }
 
   const targets: Position[] = [];
@@ -781,9 +816,13 @@ export function generateDraftPack(
     const roundDef = formation.rounds[roundIdx]!;
     const extraPositions = secondaryPositionsByRound[roundIdx] ?? [];
     const mergedPositions: Position[] = [...roundDef.positions, ...extraPositions];
+    const uniqueRoundPositions = Array.from(new Set(mergedPositions));
     const isFullbackRound = isFullbackRoundPositions(mergedPositions);
     const isWideMidRound = !isFullbackRound && isWideMidfieldRoundPositions(mergedPositions);
     const isFlankRound = isFullbackRound || isWideMidRound;
+    const isWingAttackRound = !isFlankRound && isWingAttackRoundPositions(mergedPositions);
+    const isWideAttackRound = !isFlankRound && isWideAttackRoundPositions(mergedPositions);
+    const isQuotaRound = uniqueRoundPositions.length > 1;
     const flankLeft: Position = isWideMidRound ? 'LM' : 'LB';
     const flankRight: Position = isWideMidRound ? 'RM' : 'RB';
     const isLeftFlank = (card: DraftCard): boolean =>
@@ -798,12 +837,15 @@ export function generateDraftPack(
     const roundUsedBaseIds = new Set<string>();
     let specialCount = 0;
     let prevTierMinGg: number | null = null;
+    const prevTierMinGgByRole = new Map<Position, number>();
 
     for (let tierIdx = 0; tierIdx < TIER_COSTS.length; tierIdx += 1) {
       const tier = TIER_COSTS[tierIdx]!;
-      const targetPositions = buildTierPositionTargets(mergedPositions, tierIdx, rng);
+      const targetPositions = buildTierPositionTargets(mergedPositions, tierIdx, rng, formation.id);
+      const remainingTiersAfter = TIER_COSTS.length - 1 - tierIdx;
+
+      // Резервируем квоту на оставшиеся тиры для парных флангов (LB/RB, LM/RM, LW/RW)
       if (isFlankRound && targetPositions.length === CARDS_PER_TIER) {
-        const remainingTiersAfter = TIER_COSTS.length - 1 - tierIdx;
         const minNeededPerSide = remainingTiersAfter * 2 + 2;
         const freeLeftCount = new Set(
           activePool
@@ -815,30 +857,60 @@ export function generateDraftPack(
             .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && isRightFlank(c))
             .map((c) => c.basePlayerId),
         ).size;
-        const fifth = targetPositions[CARDS_PER_TIER - 1];
-        if (fifth === flankLeft && freeLeftCount <= minNeededPerSide && freeRightCount > minNeededPerSide) {
-          targetPositions[CARDS_PER_TIER - 1] = flankRight;
-        } else if (fifth === flankRight && freeRightCount <= minNeededPerSide && freeLeftCount > minNeededPerSide) {
-          targetPositions[CARDS_PER_TIER - 1] = flankLeft;
+        const leftCountInTier = targetPositions.filter((p) => p === flankLeft).length;
+        if (leftCountInTier === 3 && freeLeftCount <= minNeededPerSide && freeRightCount > minNeededPerSide) {
+          targetPositions.splice(0, targetPositions.length, flankLeft, flankLeft, flankRight, flankRight, flankRight);
+        } else if (leftCountInTier === 2 && freeRightCount <= minNeededPerSide && freeLeftCount > minNeededPerSide) {
+          targetPositions.splice(0, targetPositions.length, flankLeft, flankLeft, flankLeft, flankRight, flankRight);
+        }
+      } else if ((isWingAttackRound || isWideAttackRound) && targetPositions.length === CARDS_PER_TIER) {
+        const wingL: Position = isWingAttackRound ? 'LW' : 'LM';
+        const wingR: Position = isWingAttackRound ? 'RW' : 'RM';
+        const minNeededPerWing = remainingTiersAfter + 1;
+        const freeL = new Set(
+          activePool
+            .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && c.positions.includes(wingL))
+            .map((c) => c.basePlayerId),
+        ).size;
+        const freeR = new Set(
+          activePool
+            .filter((c) => !roundUsedBaseIds.has(c.basePlayerId) && c.positions.includes(wingR))
+            .map((c) => c.basePlayerId),
+        ).size;
+        const lCountInTier = targetPositions.filter((p) => p === wingL).length;
+        if (lCountInTier === 2 && freeL <= minNeededPerWing && freeR > minNeededPerWing) {
+          targetPositions.splice(0, targetPositions.length, 'ST', 'ST', wingL, wingR, wingR);
+        } else if (lCountInTier === 1 && freeR <= minNeededPerWing && freeL > minNeededPerWing) {
+          targetPositions.splice(0, targetPositions.length, 'ST', 'ST', wingL, wingL, wingR);
         }
       }
-      const tierCards: DraftCard[] = [];
+
+      // Канонический порядок групп ролей внутри ряда (для единообразной группировки на стриме)
+      const roleDisplayOrder: Position[] = [];
+      for (const pos of targetPositions) {
+        if (!roleDisplayOrder.includes(pos)) roleDisplayOrder.push(pos);
+      }
+
+      const tierEntries: Array<{ assignedRole: Position; card: DraftCard }> = [];
 
       for (const targetPos of targetPositions) {
-        // В фланговом раунде (2 LB + 2 RB или 2 LM + 2 RM) слот оценивается строго по своей стороне [targetPos];
-        // в обычных раундах — по позиционному рейтингу целевой позиции [targetPos] при отборе и по mergedPositions при ранжировании.
-        const slotEvalPositions: readonly Position[] = isFlankRound ? [targetPos] : mergedPositions;
+        // Строго попозиционная оценка под конкретную квоту [targetPos]
+        const slotEvalPositions: readonly Position[] = [targetPos];
         const cardPosGg = (card: DraftCard): number =>
           getCardEffectiveGgr(card, slotEvalPositions) ?? -1;
 
-        const matchesPositionTarget = (card: DraftCard, strictFlankSide: boolean): boolean => {
+        const matchesPositionTarget = (card: DraftCard, strictRole: boolean): boolean => {
           if (isFlankRound && (targetPos === flankLeft || targetPos === flankRight)) {
-            if (strictFlankSide) {
+            if (strictRole) {
               return getPrimaryFlank(card) === targetPos;
             }
             return targetPos === flankLeft ? isLeftFlank(card) : isRightFlank(card);
           }
-          return card.positions.includes(targetPos);
+          if (!card.positions.includes(targetPos)) return false;
+          if (!strictRole) return true;
+          // При strictRole предпочитаем карты, для которых targetPos — первая среди ролей текущего раунда
+          const primaryAmongRound = card.positions.find((p) => uniqueRoundPositions.includes(p));
+          return primaryAmongRound === targetPos;
         };
 
         const pickCandidate = (
@@ -847,12 +919,12 @@ export function generateDraftPack(
           requireGlobalUnused: boolean,
           forbidRoundDuplicateBase: boolean,
           special?: boolean,
-          strictFlankSide = isFlankRound,
-          maxGg: number | null = isFlankRound && useGg ? prevTierMinGg : null,
+          strictRole = isQuotaRound,
+          maxGg: number | null = useGg ? prevTierMinGg : null,
         ): DraftCard | undefined => {
           const candidates = pool.filter((card) => {
             if (card.ovr < HARD_MIN_OVR) return false;
-            if (!matchesPositionTarget(card, strictFlankSide)) return false;
+            if (!matchesPositionTarget(card, strictRole)) return false;
             if (maxGg !== null && cardPosGg(card) > maxGg) return false;
             if (requireExactTier && (positionTierMap?.get(targetPos)?.get(card.id) ?? card.tierCost) !== tier) return false;
             if (roundUsedCardIds.has(card.id)) return false;
@@ -866,49 +938,74 @@ export function generateDraftPack(
 
           if (useGg) return pickWeightedCard(candidates, rng, recentSessions);
           const withImg = candidates.filter((card) => Boolean(card.imageUrl));
-          let bucket = withImg.length > 0 ? withImg : candidates;
+          const bucket = withImg.length > 0 ? withImg : candidates;
 
           return pickWeightedCard(bucket, rng, recentSessions);
         };
 
-        const pickWithFallbackSide = (
+        const rolePrevMinGg = prevTierMinGgByRole.get(targetPos) ?? null;
+
+        const pickWithFallbackRole = (
           pool: readonly DraftCard[],
           requireExactTier: boolean,
           requireGlobalUnused: boolean,
           forbidRoundDuplicateBase: boolean,
           special?: boolean,
+          maxGg: number | null = useGg ? prevTierMinGg : null,
         ): DraftCard | undefined =>
-          pickCandidate(pool, requireExactTier, requireGlobalUnused, forbidRoundDuplicateBase, special, isFlankRound) ??
-          (isFlankRound
-            ? pickCandidate(pool, requireExactTier, requireGlobalUnused, forbidRoundDuplicateBase, special, false)
+          pickCandidate(pool, requireExactTier, requireGlobalUnused, forbidRoundDuplicateBase, special, isQuotaRound, maxGg) ??
+          (isQuotaRound
+            ? pickCandidate(pool, requireExactTier, requireGlobalUnused, forbidRoundDuplicateBase, special, false, maxGg)
             : undefined);
 
         const wantSpecial = prioritizeSpecials ? specialCount < specialQuota : undefined;
         let selected =
-          pickWithFallbackSide(activePool, true, true, true, wantSpecial) ??
-          pickWithFallbackSide(activePool, true, false, true, wantSpecial) ??
-          (!useGg ? pickWithFallbackSide(activePool, false, true, true, wantSpecial) : undefined) ??
-          (!useGg ? pickWithFallbackSide(activePool, false, false, true, wantSpecial) : undefined) ??
-          pickWithFallbackSide(activePool, true, true, true) ??
-          pickWithFallbackSide(activePool, true, false, true);
+          pickWithFallbackRole(activePool, true, true, true, wantSpecial) ??
+          pickWithFallbackRole(activePool, true, false, true, wantSpecial) ??
+          (!useGg ? pickWithFallbackRole(activePool, false, true, true, wantSpecial) : undefined) ??
+          (!useGg ? pickWithFallbackRole(activePool, false, false, true, wantSpecial) : undefined) ??
+          pickWithFallbackRole(activePool, true, true, true) ??
+          pickWithFallbackRole(activePool, true, false, true);
+
+        // Если глобальный порог prevTierMinGg (от другой роли в узком пуле, например CB < min GK)
+        // отсёк весь точный тир роли targetPos — разрешаем точный тир по порогу самой роли targetPos
+        if (
+          !selected &&
+          useGg &&
+          rolePrevMinGg !== null &&
+          prevTierMinGg !== null &&
+          rolePrevMinGg > prevTierMinGg
+        ) {
+          selected =
+            pickWithFallbackRole(activePool, true, true, true, wantSpecial, rolePrevMinGg) ??
+            pickWithFallbackRole(activePool, true, false, true, wantSpecial, rolePrevMinGg) ??
+            pickWithFallbackRole(activePool, true, true, true, undefined, rolePrevMinGg) ??
+            pickWithFallbackRole(activePool, true, false, true, undefined, rolePrevMinGg);
+        }
+
+        // Если в точном тире нет свободных карт этой позиции — берём ближайший тир той же позиции
+        // (сначала <= prevTierMinGg, затем <= rolePrevMinGg, затем без потолка)
         if (!selected && useGg) {
-          const pickNearestGg = (strictSide: boolean, respectMaxGg: boolean): DraftCard | undefined => {
+          const pickNearestGg = (strictRole: boolean, maxGgCap: number | null): DraftCard | undefined => {
             const candidates = activePool.filter(
               (card) =>
-                matchesPositionTarget(card, strictSide) &&
+                matchesPositionTarget(card, strictRole) &&
                 !roundUsedBaseIds.has(card.basePlayerId) &&
-                (!respectMaxGg || prevTierMinGg === null || cardPosGg(card) <= prevTierMinGg),
+                (maxGgCap === null || cardPosGg(card) <= maxGgCap),
             );
             if (candidates.length === 0) return undefined;
             const positionTiers = positionTierMap!.get(targetPos);
             const gap = (card: DraftCard) =>
               TIER_COSTS.indexOf(positionTiers?.get(card.id) ?? card.tierCost) - tierIdx;
             const thresholds = grading.thresholds;
+            const upperBound = tierIdx > 0 ? thresholds[tierIdx - 1] : undefined;
+            const lowerBound = tierIdx < thresholds.length ? thresholds[tierIdx] : undefined;
             const distance = (card: DraftCard) => {
               const eff = cardPosGg(card);
-              if (grading.mode === 'THRESHOLDS' && eff > 0) {
-                const boundary = thresholds[gap(card) < 0 ? tierIdx - 1 : tierIdx];
-                if (boundary !== undefined) return Math.abs(eff - boundary);
+              if (grading.mode === 'THRESHOLDS' && eff > 0 && !leagueFilterActive) {
+                if (lowerBound !== undefined && eff < lowerBound) return lowerBound - eff;
+                if (upperBound !== undefined && eff > upperBound) return eff - upperBound;
+                return 0;
               }
               return Math.abs(gap(card));
             };
@@ -920,11 +1017,17 @@ export function generateDraftPack(
             return candidates[0];
           };
           selected =
-            pickNearestGg(isFlankRound, true) ??
-            (isFlankRound ? pickNearestGg(false, true) : undefined) ??
-            (isFlankRound && prevTierMinGg !== null ? pickNearestGg(true, false) : undefined) ??
-            (isFlankRound && prevTierMinGg !== null ? pickNearestGg(false, false) : undefined);
+            pickNearestGg(isQuotaRound, prevTierMinGg) ??
+            (isQuotaRound ? pickNearestGg(false, prevTierMinGg) : undefined) ??
+            (rolePrevMinGg !== null && prevTierMinGg !== null && rolePrevMinGg > prevTierMinGg
+              ? (pickNearestGg(isQuotaRound, rolePrevMinGg) ??
+                  (isQuotaRound ? pickNearestGg(false, rolePrevMinGg) : undefined))
+              : undefined) ??
+            (prevTierMinGg !== null ? pickNearestGg(isQuotaRound, null) : undefined) ??
+            (isQuotaRound && prevTierMinGg !== null ? pickNearestGg(false, null) : undefined);
         }
+
+        // Безопасный фоллбэк только если сама позиция targetPos в узком пуле полностью исчерпана
         if (!selected && useGg) {
           const available = activePool.filter((card) => !roundUsedBaseIds.has(card.basePlayerId));
           const compatible = available.filter((card) =>
@@ -935,24 +1038,25 @@ export function generateDraftPack(
           if (compatible.length === 0) {
             throw new Error('В раунде меньше 30 доступных игроков подходящих позиций.');
           }
+          const evalFallback = (card: DraftCard) => getCardEffectiveGgr(card, mergedPositions) ?? -1;
           const capped =
-            isFlankRound && prevTierMinGg !== null
-              ? compatible.filter((card) => cardPosGg(card) <= prevTierMinGg!)
+            prevTierMinGg !== null
+              ? compatible.filter((card) => evalFallback(card) <= prevTierMinGg!)
               : compatible;
           selected = pickWeightedCard(capped.length > 0 ? capped : compatible, rng, recentSessions);
         }
         if (!selected && activePool !== baseSource) {
-          selected = pickWithFallbackSide(baseSource, true, true, true);
+          selected = pickWithFallbackRole(baseSource, true, true, true);
         }
 
         if (!selected) {
-          selected = pickWithFallbackSide(activePool, false, true, true);
+          selected = pickWithFallbackRole(activePool, false, true, true);
         }
         if (!selected && activePool !== baseSource) {
-          selected = pickWithFallbackSide(baseSource, false, true, true);
+          selected = pickWithFallbackRole(baseSource, false, true, true);
         }
         if (!selected) {
-          selected = pickWithFallbackSide(activePool, false, false, true);
+          selected = pickWithFallbackRole(activePool, false, false, true);
         }
         if (!selected && isFlankRound) {
           const anyFlank = activePool.filter(
@@ -986,48 +1090,57 @@ export function generateDraftPack(
                 alreadyUsed,
               )
             : selected;
-        // Фиксируем на карте точный позиционный GGR для текущего раунда / флангового слота
-        const finalCard = useGg ? stampCardEffectiveGgr(placedCard, slotEvalPositions) : placedCard;
 
-        tierCards.push(finalCard);
+        // Фиксируем на карте точный позиционный GGR под конкретную квоту (или позиции раунда при фоллбэке)
+        const matchedExactQuota = selected.positions.includes(targetPos);
+        const stampPositions: readonly Position[] = matchedExactQuota ? [targetPos] : mergedPositions;
+        const finalCard = useGg ? stampCardEffectiveGgr(placedCard, stampPositions) : placedCard;
+        const effectiveRole: Position = matchedExactQuota
+          ? targetPos
+          : (selected.positions.find((p) => roleDisplayOrder.includes(p)) ?? targetPos);
+
+        tierEntries.push({ assignedRole: effectiveRole, card: finalCard });
         if (finalCard.cardType !== 'STANDARD') specialCount++;
         roundUsedCardIds.add(finalCard.id);
         roundUsedBaseIds.add(finalCard.basePlayerId);
         globallyUsedCardIds.add(finalCard.id);
       }
 
-      if (isFlankRound && useGg) {
-        tierCards.sort(
-          (a, b) =>
-            (b.effectiveGgr ?? b.ggRating ?? -1) - (a.effectiveGgr ?? a.ggRating ?? -1) ||
-            b.ovr - a.ovr ||
-            a.id.localeCompare(b.id),
+      // Группируем 5 карт ряда единообразно по ролям (внутри роли — по убыванию позиционного GG)
+      tierEntries.sort((a, b) => {
+        const rankA = roleDisplayOrder.indexOf(a.assignedRole);
+        const rankB = roleDisplayOrder.indexOf(b.assignedRole);
+        if (rankA !== rankB) return rankA - rankB;
+        return (
+          (b.card.effectiveGgr ?? b.card.ggRating ?? -1) -
+            (a.card.effectiveGgr ?? a.card.ggRating ?? -1) ||
+          b.card.ovr - a.card.ovr ||
+          a.card.id.localeCompare(b.card.id)
         );
+      });
+
+      const tierCards = tierEntries.map((entry) => entry.card);
+      if (useGg) {
         const finiteGgs = tierCards
           .map((c) => c.effectiveGgr ?? c.ggRating)
           .filter((gg): gg is number => typeof gg === 'number' && Number.isFinite(gg));
         if (finiteGgs.length > 0) {
           prevTierMinGg = Math.min(...finiteGgs);
         }
+        for (const entry of tierEntries) {
+          const gg = entry.card.effectiveGgr ?? entry.card.ggRating;
+          if (typeof gg === 'number' && Number.isFinite(gg)) {
+            const prev = prevTierMinGgByRole.get(entry.assignedRole);
+            prevTierMinGgByRole.set(
+              entry.assignedRole,
+              prev === undefined ? gg : Math.min(prev, gg),
+            );
+          }
+        }
       }
       roundCards.push(...tierCards);
     }
 
-    if (useGg && !isFlankRound) {
-      roundCards.sort(
-        (a, b) =>
-          (b.effectiveGgr ?? getCardEffectiveGgr(b, mergedPositions) ?? -1) -
-            (a.effectiveGgr ?? getCardEffectiveGgr(a, mergedPositions) ?? -1) ||
-          b.ovr - a.ovr ||
-          a.id.localeCompare(b.id),
-      );
-      for (let index = 0; index < roundCards.length; index += 1) {
-        roundCards[index] = {
-          ...roundCards[index]!,
-          tierCost: TIER_COSTS[Math.floor(index / CARDS_PER_TIER)]!,
-        };
-      }
-    }
     const orderedRoundCards = sortRoundCardsByTierGoalkeepersFirst(roundCards);
     rounds.push({
       roundNumber: roundDef.roundNumber,
