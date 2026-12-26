@@ -2006,7 +2006,7 @@ export function useDraftSession(
           actorSide:
             current.status === 'FORMATION_VETO'
               ? (current.formationVeto?.currentTurnSide ?? 'RED')
-              : (current.currentTurn?.side ?? 'RED'),
+              : (getEffectiveTurnChooserSide(current) ?? 'RED'),
         };
         const applyOptions =
           current.status === 'FORMATION_VETO'

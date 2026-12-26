@@ -13,6 +13,7 @@ import {
   DEFAULT_DRAFT_SETTINGS,
   applyDraftAction,
   canOpenPandora,
+  resolvePickAccess,
   createInitialDraftState,
   getOppositeSide,
   normalizeDraftFormationSettings,
@@ -133,11 +134,12 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
       : Math.max(0, Math.min(draft.currentRoundIndex, draft.rounds.length - 1));
 
   const now = Date.now();
+  const frozen = Boolean(resolvePickAccess(draft)?.forcedOpponentPickReason);
   const calcRem = (side: PlayerSide): number => {
     const base = Math.max(0, Math.round(draft.players[side].timeRemainingMs));
     if (
       draft.status !== 'IN_PROGRESS' ||
-      draft.isPaused ||
+      draft.isPaused || frozen ||
       draft.currentTurn?.side !== side ||
       typeof draft.clockAtMs !== 'number'
     ) {
@@ -152,7 +154,7 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
   const isVeto = draft.status === 'FORMATION_VETO';
   const turnSide = isVeto ? null : (draft.currentTurn?.side ?? null);
   const turnEndsAt =
-    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide
+    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide && !frozen
       ? now + pausedRemainingMs[turnSide]
       : null;
 

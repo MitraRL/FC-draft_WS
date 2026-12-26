@@ -12,7 +12,8 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
   const dir = fs.mkdtempSync(path.join(root, 'online-render-'));
   try {
     const css = await postcss([tailwind()]).process(fs.readFileSync('src/index.css', 'utf8'), { from: 'src/index.css' });
-    fs.writeFileSync(path.join(dir, 'style.css'), css.css + fs.readFileSync('src/components/FormationVetoStage.css', 'utf8'));
+    const styles = ['styles/broadcastWebcams.css', 'components/FutCard.css', 'components/DraftStage.css', 'components/FormationVetoStage.css'];
+    fs.writeFileSync(path.join(dir, 'style.css'), css.css + styles.map(file => fs.readFileSync('src/' + file, 'utf8')).join('\n'));
     fs.writeFileSync(path.join(dir, 'bus.js'), `
       const channels = new Set();
       export const events = [];
@@ -50,6 +51,7 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
         import { createRoot } from 'react-dom/client';
         import { flushSync } from 'react-dom';
         import { LobbyScreen } from './src/components/LobbyScreen';
+        import { DraftStage } from './src/components/DraftStage';
         import { FormationVetoStage } from './src/components/FormationVetoStage';
         import { applyDraftAction, createInitialDraftState, DEFAULT_DRAFT_SETTINGS } from './shared/engine/draftEngine';
         import { buildPublicDraftSnapshot, hydratePublicSnapshotToRoomSnapshot } from './shared/publicSnapshot';
@@ -192,6 +194,42 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
           root.unmount();
           return { size, webcams, rows, errors, width: innerWidth, height: innerHeight };
         }
+        function measurePick() {
+          const pack = generateDraftPack('3-5-2', { seed: 777 }, window.cards);
+          const state = createInitialDraftState({ settings: { ...settings, formationId: '3-5-2', formationSelectionMode: 'fixed' }, pack, seed: 777 });
+          const round = state.rounds[3];
+          state.currentRoundIndex = 3;
+          state.currentStepIndex = 9;
+          state.currentTurn = round.turnTape[9];
+          state.players.RED.budget = 2;
+          round.bannedCardIds = round.cards.filter(c => c.tierCost === 1).map(c => c.id);
+          const snapshot = buildPublicDraftSnapshot(state, { roomId: 'VETO1234', hostNow: Date.now() });
+          const draft = hydratePublicSnapshotToRoomSnapshot(snapshot).draft;
+          const root = createRoot(document.body);
+          const views = [];
+          for (const side of ['BLUE', 'RED', 'WATCH', 'HOST']) {
+            const session = { draft: { ...draft, controlMode: side === 'HOST' ? 'HOST_ONLY' : 'PLAYERS' },
+              canActNow: side === 'BLUE' || side === 'HOST', isHost: side === 'HOST',
+              isWatchSpectator: side === 'WATCH', appMode: 'ONLINE', identity: { side, role: 'GUEST' },
+              dispatchDraftAction() {}, clearError() {} };
+            flushSync(() => root.render(<DraftStage session={session} onOpenSettings={() => {}}/>));
+            const status = document.querySelector('header [role="status"]');
+            const board = document.querySelector('.draft-board-panel');
+            const header = document.querySelector('header');
+            const active = board.querySelectorAll('[data-card-size="board"][aria-disabled="false"]').length;
+            const tape = header.querySelector('[aria-label="Шкала очерёдности ходов раунда"]');
+            const bounds = status.getBoundingClientRect();
+            const fits = bounds.right <= tape.getBoundingClientRect().left &&
+              tape.getBoundingClientRect().right <= header.lastElementChild.getBoundingClientRect().left &&
+              status.scrollWidth <= status.clientWidth && status.scrollHeight <= status.clientHeight &&
+              board.getBoundingClientRect().bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth &&
+              document.documentElement.scrollHeight <= innerHeight;
+            views.push({ side, text: status.textContent, active, fits, width: innerWidth, height: innerHeight });
+          }
+          root.unmount();
+          return views;
+        }
+        window.measurePick = measurePick;
         window.run = run;
         window.runSession = runSession;
         window.measure = measure;
@@ -215,9 +253,11 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
         await window.webContents.executeJavaScript('window.cards = (' + cards + ').cards; true');
         result.session = await window.webContents.executeJavaScript('window.runSession()');
         result.layouts = [];
+        result.picks = [];
         for (const [width, height] of [[1366, 768], [1920, 1080]]) {
           window.setContentSize(width, height);
           await new Promise(resolve => setTimeout(resolve, 150));
+          result.picks.push(...await window.webContents.executeJavaScript('window.measurePick()'));
           for (const size of [5, 7, 9]) for (const webcams of [false, true]) {
             result.layouts.push(await window.webContents.executeJavaScript('window.measure(' + size + ',' + webcams + ')'));
           }
@@ -230,7 +270,14 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
       { encoding: 'utf8', timeout: 22000, windowsHide: true });
     expect(result.status, result.stderr).toBe(0);
     console.info(result.stdout.trim());
-    const { clicked, counts, vetoVisible, layouts, session } = JSON.parse(result.stdout.trim());
+    const { clicked, counts, vetoVisible, layouts, session, picks } = JSON.parse(result.stdout.trim());
+    expect(picks).toHaveLength(8);
+    for (const view of picks) {
+      expect(view.fits, JSON.stringify(view)).toBe(true);
+      // Наблюдатель может открыть карточку для просмотра, но не отправить пик.
+      expect(view.active, JSON.stringify(view)).toBe(view.side === 'WATCH' ? 30 : view.side === 'RED' ? 0 : 25);
+      expect(view.text).toContain(view.side === 'BLUE' ? 'ТВОЙ ХОД' : view.side === 'RED' ? 'СОПЕРНИК ВЫБИРАЕТ' : 'СИНИЙ ПИКАЕТ');
+    }
     expect(session.accepted).toBe(1);
     expect(session.rejection).toContain('Красный');
     expect(layouts).toHaveLength(12);

@@ -938,19 +938,38 @@ export function canActorPerformVetoAction(
   return { allowed: true };
 }
 
-/** Возвращает сторону, имеющую право клика на текущем ходе (с учётом дебаффа opponent_picks) */
-export function getEffectiveTurnChooserSide(
-  state: Pick<DraftState, 'currentTurn' | 'timeoutDebuff'>,
-): PlayerSide | null {
-  if (!state.currentTurn) return null;
-  if (
-    state.currentTurn.type === 'PICK' &&
-    state.timeoutDebuff?.type === 'opponent_picks' &&
-    state.timeoutDebuff.victimSide === state.currentTurn.side
-  ) {
-    return state.timeoutDebuff.chooserSide;
-  }
-  return state.currentTurn.side;
+/** Рассчитываем право выбора заново после каждого изменения доски, включая Undo/Redo. */
+export function resolvePickAccess(state: DraftState) {
+  const turn = state.currentTurn;
+  if (state.status !== 'IN_PROGRESS' || turn?.type !== 'PICK') return null;
+  const targetSide = turn.side;
+  const remainingBudget = state.players[targetSide].budget;
+  const round = state.rounds[state.currentRoundIndex]!;
+  // Сначала проверяем состав и слот: недоступный ВРТ не должен скрывать нехватку PTS.
+  const availableCards = round.cards.filter(card => isStructurallyPickable(state, round, card, targetSide));
+  const minAvailableCost = availableCards.length ? Math.min(...availableCards.map(card => card.tierCost)) : null;
+  const reserveCap = getMaxAllowedPickCost(state, targetSide);
+  const forcedOpponentPickReason = minAvailableCost !== null && remainingBudget < minAvailableCost
+    ? 'insufficient_budget' as const
+    : state.timeoutDebuff?.type === 'opponent_picks' && state.timeoutDebuff.victimSide === targetSide
+      ? 'timeout' as const
+      : null;
+  const actingSide = forcedOpponentPickReason ? getOppositeSide(targetSide) : targetSide;
+  const maxAllowedPickCost = forcedOpponentPickReason === 'insufficient_budget'
+    ? null
+    : Math.max(reserveCap, minAvailableCost ?? 0);
+  const debuff = state.timeoutDebuff;
+  const onlyCostOne = debuff?.type === 'only_cost_1' && debuff.victimSide === targetSide ||
+    !debuff && state.players[targetSide].timeRemainingMs <= 0 && (state.settings.timeoutDebuffMode ?? 'only_cost_1') === 'only_cost_1';
+  const timeoutCap = onlyCostOne && maxAllowedPickCost !== null
+    ? Math.max(debuff?.effectiveMaxCost ?? 1, minAvailableCost ?? 0)
+    : null;
+  return { targetSide, actingSide, remainingBudget, availableCards, minAvailableCost,
+    maxAllowedPickCost, forcedOpponentPickReason, timeoutCap };
+}
+
+export function getEffectiveTurnChooserSide(state: DraftState): PlayerSide | null {
+  return resolvePickAccess(state)?.actingSide ?? state.currentTurn?.side ?? null;
 }
 
 function fail(state: DraftState, error: DraftErrorCode, message: string): DraftActionResult {
@@ -989,8 +1008,12 @@ export function canActorPerformTurnAction(
     return { allowed: true };
   }
 
-  const expectedChooserSide = getEffectiveTurnChooserSide(state);
+  const access = resolvePickAccess(state);
+  const expectedChooserSide = access?.actingSide ?? state.currentTurn.side;
   if (actor.actorSide !== expectedChooserSide) {
+    if (access?.forcedOpponentPickReason === 'insufficient_budget' && actor.actorSide === access.targetSide) {
+      return { allowed: false, reason: 'WRONG_TURN_SIDE', message: 'Не хватает PTS: игрока для вас выбирает соперник.' };
+    }
     if (
       state.timeoutDebuff?.type === 'opponent_picks' &&
       actor.actorSide === state.timeoutDebuff.victimSide
@@ -1070,6 +1093,7 @@ export function getMaxAllowedPickCost(
 export function getCardPickability(
   state: DraftState,
   cardId: string,
+  access = resolvePickAccess(state),
 ): {
   allowed: boolean;
   reason?: DraftErrorCode;
@@ -1150,15 +1174,9 @@ export function getCardPickability(
     };
   }
 
-  const timeoutMode: TimeoutDebuffMode = state.settings.timeoutDebuffMode ?? 'only_cost_1';
-  const activeDebuff = state.timeoutDebuff;
-  const isOnlyCostOneActive =
-    activeDebuff?.type === 'only_cost_1' && activeDebuff.victimSide === side
-      ? true
-      : !activeDebuff && player.timeRemainingMs <= 0 && timeoutMode === 'only_cost_1';
-  const onlyCostOneLimit = activeDebuff?.type === 'only_cost_1' ? (activeDebuff.effectiveMaxCost ?? 1) : 1;
-
-  if (isOnlyCostOneActive && card.tierCost > onlyCostOneLimit) {
+  const maxAllowedCost = access?.maxAllowedPickCost ?? null;
+  const onlyCostOneLimit = access?.timeoutCap ?? null;
+  if (onlyCostOneLimit !== null && card.tierCost > onlyCostOneLimit) {
     return {
       allowed: false,
       reason: 'TIMER_EXPIRED_ONLY_1PT',
@@ -1166,8 +1184,7 @@ export function getCardPickability(
     };
   }
 
-  const maxAllowedCost = getMaxAllowedPickCost(state, side);
-  if (card.tierCost > maxAllowedCost) {
+  if (maxAllowedCost !== null && card.tierCost > maxAllowedCost) {
     const remainingAfter = getRemainingPicksAfterCurrent(state, side);
     return {
       allowed: false,
@@ -1379,13 +1396,12 @@ function appendLog(
   ];
 }
 
-/** Проверяет, подходит ли карта как доступный пик для жертвы (игнорируя ограничение only_cost_1, чтобы найти замену) */
-function isStructurallyPickableForVictim(
+/** Проверка доступности без цены и таймера для расчёта минимальной стоимости пика. */
+function isStructurallyPickable(
   state: DraftState,
   round: DraftRoundState,
   card: DraftCard,
   victimSide: PlayerSide,
-  maxAllowedBudget: number,
 ): boolean {
   if (!isMarketEligibleCard(card, state.settings.excludeUntradeableCards !== false)) return false;
   if (round.bannedCardIds.includes(card.id) || Boolean(round.pickedCardIds[card.id])) return false;
@@ -1404,7 +1420,7 @@ function isStructurallyPickableForVictim(
     ? emptyRoundSlots.filter((slot) => slot.position === 'GK')
     : emptyRoundSlots.filter((slot) => slot.position !== 'GK');
   if (roleCompatible.length === 0) return false;
-  return card.tierCost <= maxAllowedBudget;
+  return true;
 }
 
 /**
@@ -1437,7 +1453,8 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
 
   const mode: TimeoutDebuffMode = state.settings.timeoutDebuffMode ?? 'only_cost_1';
   const round = state.rounds[state.currentRoundIndex]!;
-  const maxAllowedBudget = getMaxAllowedPickCost(state, victimSide);
+  const access = resolvePickAccess(state)!;
+  if (access.forcedOpponentPickReason === 'insufficient_budget') return state;
 
   if (mode === 'opponent_picks') {
     const chooserSide = getOppositeSide(victimSide);
@@ -1464,9 +1481,7 @@ function activateTimeoutDebuffIfNeeded(state: DraftState): DraftState {
   let updatedRounds = state.rounds;
   let effectiveMaxCost = 1;
 
-  const pickableCards = round.cards.filter((card) =>
-    isStructurallyPickableForVictim(state, round, card, victimSide, maxAllowedBudget),
-  );
+  const pickableCards = access.availableCards;
   const hasOnePtCard = pickableCards.some((card) => card.tierCost <= 1);
 
   if (!hasOnePtCard) {
@@ -1555,12 +1570,9 @@ function commitPickIntoSlot(
   slotId: string,
 ): DraftActionResult {
   const side = state.currentTurn!.side;
-  const activeDebuff = state.timeoutDebuff;
-  const isOpponentPick =
-    activeDebuff?.type === 'opponent_picks' && activeDebuff.victimSide === side;
-  const chooserName = isOpponentPick
-    ? state.players[activeDebuff.chooserSide].name
-    : state.players[side].name;
+  const access = resolvePickAccess(state)!;
+  const isOpponentPick = access.actingSide !== side;
+  const chooserName = state.players[access.actingSide].name;
 
   const snapshot = createSnapshot(
     state,
@@ -1573,7 +1585,7 @@ function commitPickIntoSlot(
   round.pickedCardIds[card.id] = side;
 
   const currentPlayer = clonePlayerState(state.players[side]);
-  currentPlayer.budget -= card.tierCost;
+  currentPlayer.budget = Math.max(0, currentPlayer.budget - card.tierCost);
   currentPlayer.slots[slotId] = card;
 
   // Умная авто-расстановка по умолчанию (до ручных свапов):
@@ -1611,9 +1623,9 @@ function commitPickIntoSlot(
     round.roundNumber,
     'PICK_CARD',
     isOpponentPick
-      ? `${chooserName} выбрал ${card.name} (${card.tierCost} PTS) для ${updatedPlayer.name} на слот ${slotLabel} (дебафф таймера)`
+      ? `${chooserName} выбрал ${card.name} (${card.tierCost} PTS) для ${updatedPlayer.name} на слот ${slotLabel} (${access.forcedOpponentPickReason === 'insufficient_budget' ? 'не хватает PTS' : 'дебафф таймера'})`
       : `${updatedPlayer.name} выбрал ${card.name} (${card.tierCost} PTS) на слот ${slotLabel}`,
-    isOpponentPick ? activeDebuff.chooserSide : side,
+    access.actingSide,
   );
 
   const baseNextState: DraftState = {
@@ -1658,7 +1670,8 @@ export function applyDraftAction(
   const result = reduceDraftAction(current, action, actor, now, applyOptions);
   if (!result.ok) return { ...result, state };
   const next = result.state;
-  if (action.type === 'UNDO' && next.status === 'IN_PROGRESS' && next.currentTurn && !next.timeoutDebuff) {
+  if (action.type === 'UNDO' && next.status === 'IN_PROGRESS' && next.currentTurn &&
+    !next.timeoutDebuff && !resolvePickAccess(next)?.forcedOpponentPickReason) {
     const side = next.currentTurn.side;
     next.players[side].timeRemainingMs = Math.round(next.settings.initialTimerSeconds * 1000);
   }
@@ -1927,6 +1940,7 @@ function reduceDraftAction(
       if (state.status !== 'IN_PROGRESS' || state.isPaused || !state.currentTurn) {
         return { ok: true, state };
       }
+      if (resolvePickAccess(state)?.forcedOpponentPickReason) return { ok: true, state };
       const deltaMs = Math.max(0, action.deltaMs ?? 1000);
       const activeSide = state.currentTurn.side;
       const activePlayer = state.players[activeSide];

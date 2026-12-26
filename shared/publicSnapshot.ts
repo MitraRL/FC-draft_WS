@@ -5,6 +5,7 @@ import {
   computePlayerSquadChemistry,
   DEFAULT_DRAFT_SETTINGS,
   getOppositeSide,
+  resolvePickAccess,
 } from './engine/draftEngine';
 import { formatLeaguePoolLabel, isLeagueFilterActive } from './engine/leagueFilter';
 import {
@@ -137,6 +138,8 @@ export interface PublicActiveDraftSnapshot {
   currentRoundIndex: number;
   currentStepIndex: number;
   currentTurn: TurnStep | null;
+  actingSide?: PlayerSide | null;
+  forcedOpponentPickReason?: 'insufficient_budget' | 'timeout' | null;
   turnEndsAt: number | null;
   pausedRemainingMs: Record<PlayerSide, number>;
   rounds: PublicRoundSnapshot[];
@@ -408,11 +411,12 @@ function computeAuthoritativeRemainingMs(
   draft: DraftState,
   side: PlayerSide,
   hostNow: number,
+  frozen: boolean,
 ): number {
   const base = Math.max(0, Math.round(draft.players[side].timeRemainingMs));
   if (
     draft.status !== 'IN_PROGRESS' ||
-    draft.isPaused ||
+    draft.isPaused || frozen ||
     draft.currentTurn?.side !== side ||
     typeof draft.clockAtMs !== 'number'
   ) {
@@ -560,8 +564,10 @@ export function buildPublicDraftSnapshot(
       ? Math.max(0, draft.rounds.length - 1)
       : Math.max(0, Math.min(draft.currentRoundIndex, draft.rounds.length - 1));
 
-  const redRemaining = computeAuthoritativeRemainingMs(draft, 'RED', hostNow);
-  const blueRemaining = computeAuthoritativeRemainingMs(draft, 'BLUE', hostNow);
+  const access = resolvePickAccess(draft);
+  const frozen = Boolean(access?.forcedOpponentPickReason);
+  const redRemaining = computeAuthoritativeRemainingMs(draft, 'RED', hostNow, frozen);
+  const blueRemaining = computeAuthoritativeRemainingMs(draft, 'BLUE', hostNow, frozen);
   const pausedRemainingMs: Record<PlayerSide, number> = {
     RED: redRemaining,
     BLUE: blueRemaining,
@@ -569,7 +575,7 @@ export function buildPublicDraftSnapshot(
 
   const turnSide = draft.currentTurn?.side ?? null;
   const turnEndsAt =
-    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide && !draft.timeoutDebuff
+    draft.status === 'IN_PROGRESS' && !draft.isPaused && turnSide && !draft.timeoutDebuff && !frozen
       ? hostNow + pausedRemainingMs[turnSide]
       : null;
 
@@ -646,6 +652,8 @@ export function buildPublicDraftSnapshot(
     currentRoundIndex: draft.currentRoundIndex,
     currentStepIndex: draft.currentStepIndex,
     currentTurn: isFormationVeto ? null : draft.currentTurn ? { ...draft.currentTurn } : null,
+    actingSide: access?.actingSide ?? turnSide,
+    forcedOpponentPickReason: access?.forcedOpponentPickReason ?? null,
     turnEndsAt,
     pausedRemainingMs,
     rounds: serializedRounds,

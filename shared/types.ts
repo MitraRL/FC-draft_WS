@@ -935,7 +935,7 @@ export interface DraftState extends DraftStateSnapshot {
 export interface ActionActor {
   /** Истинно для хоста/ведущего */
   isHost: boolean;
-  /** Сторона игрока (в режиме PLAYERS должна совпадать с currentTurn.side) */
+  /** Сторона отправителя. В PLAYERS проверяется по праву выбора, которое может перейти сопернику. */
   actorSide?: PlayerSide;
 }
 
