@@ -193,6 +193,8 @@ export interface DraftSessionController {
   invitePinFromUrl: string;
   watchCodeFromUrl: string;
   isBusy: boolean;
+  commandPending?: boolean;
+  requestSync?: () => void;
 
   isHost: boolean;
   isWatchSpectator: boolean;
@@ -304,6 +306,8 @@ export function useDraftSession(
     !isElectron && (parsedCloudUrl.role === 'spectator' || Boolean(watchCodeFromUrl)),
   );
 
+  const [commandPending, setCommandPending] = useState(false);
+  const requestSync = useCallback(() => cloudClientRef.current?.requestSync(), []);
   const [identity, setIdentity] = useState<SessionIdentity | null>(null);
   const [lobby, setLobby] = useState<LobbyState | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -706,6 +710,7 @@ export function useDraftSession(
       setErrorMessage(null);
       setIsBusy(true);
       setConnectionStatus('CONNECTING');
+      setCommandPending(false);
 
       const normalizedRoomId = options.roomId.trim().toUpperCase();
       const clientId = getOrCreateClientId();
@@ -733,6 +738,7 @@ export function useDraftSession(
         setAppMode('ONLINE');
       }
 
+      let lastReceivedRevision = -1;
       const transport = new CloudClientTransport({
         config: cfg,
         roomId: normalizedRoomId,
@@ -762,6 +768,11 @@ export function useDraftSession(
               prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
             );
           },
+          onPending: (pending, error) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
+            setCommandPending(pending);
+            if (pending || error) setErrorMessage(error ?? null);
+          },
           onSnapshot: (publicSnap, clockOffsetMs) => {
             if (cloudConnectSeqRef.current !== connectSeq) return;
             clockOffsetRef.current = clockOffsetMs;
@@ -783,7 +794,10 @@ export function useDraftSession(
               return;
             }
 
-            setErrorMessage(null);
+            if (publicSnap.stateVersion !== lastReceivedRevision) {
+              setErrorMessage(null);
+              lastReceivedRevision = publicSnap.stateVersion;
+            }
             setIsBusy(false);
             setConnectionStatus('CONNECTED');
 
@@ -804,6 +818,7 @@ export function useDraftSession(
             // Если гость ещё не ввёл ник (cloudJoinPending активен), не переводим его на экран лобби до ввода ника
             if (options.role === 'player' && !identityRef.current) {
               setLobby(roomSnap.lobby);
+              setDraft(roomSnap.draft);
               return;
             }
 
@@ -848,7 +863,7 @@ export function useDraftSession(
       return false;
     }
 
-    const clientId = getOrCreateClientId();
+    const clientId = cloudClientRef.current?.playerClientId ?? getOrCreateClientId();
     const guestSide = lobbyRef.current ? getOppositeSide(lobbyRef.current.hostSide) : 'BLUE';
     const nextIdentity: SessionIdentity = {
       clientId,
@@ -1296,6 +1311,7 @@ export function useDraftSession(
               const guestSide = getOppositeSide(rt.lobbyState.hostSide);
               const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
               if (existingGuest) {
+                if (existingGuest.clientId !== clientId && rt.lobbyState.phase === 'LOBBY') existingGuest.ready = false;
                 existingGuest.clientId = clientId;
                 existingGuest.name = name;
                 existingGuest.side = guestSide;
@@ -1329,22 +1345,22 @@ export function useDraftSession(
             },
             onPlayerReady: ({ clientId, ready }) => {
               const rt = cloudHostRef.current;
-              if (!rt || rt.lobbyState.phase !== 'LOBBY') return;
+              if (!rt || rt.lobbyState.phase !== 'LOBBY') return 'Лобби уже закрыто.';
               const guest = rt.lobbyState.participants.find(
                 (p) => p.role === 'GUEST' && p.clientId === clientId,
               );
-              if (!guest) return;
+              if (!guest) return 'Гость не зарегистрирован. Повторите вход.';
               guest.ready = ready;
               guest.connected = true;
               commitCloudHostUpdate(true, false);
             },
             onPlayerAction: ({ clientId, action }) => {
               const rt = cloudHostRef.current;
-              if (!rt || rt.lobbyState.phase !== 'DRAFTING' || !rt.draftState) return;
+              if (!rt || rt.lobbyState.phase !== 'DRAFTING' || !rt.draftState) return 'Матч ещё не начался.';
               const guest = rt.lobbyState.participants.find(
                 (p) => p.role === 'GUEST' && p.clientId === clientId,
               );
-              if (!guest) return;
+              if (!guest) return 'Гость не зарегистрирован. Повторите вход.';
               const hadRoundsBefore = rt.draftState.rounds.length > 0;
               const applyOptions =
                 rt.draftState.status === 'FORMATION_VETO'
@@ -1364,7 +1380,7 @@ export function useDraftSession(
                 Date.now(),
                 applyOptions,
               );
-              if (!res.ok) return;
+              if (!res.ok) return res.message;
               if (!hadRoundsBefore && res.state.rounds.length > 0) {
                 rememberDraftSession({
                   formationId: res.state.formation.id,
@@ -1804,6 +1820,7 @@ export function useDraftSession(
     async (customPack?: GeneratedDraftPack | null, sourceCards?: readonly DraftCard[]) => {
       if (cloudHostRef.current) {
         const rt = cloudHostRef.current;
+        if (rt.lobbyState.phase !== 'LOBBY') return;
         if (sourceCards && sourceCards.length > 0) {
           rt.sourceCards = sourceCards;
         }
@@ -1975,7 +1992,6 @@ export function useDraftSession(
           return { ok: false, error: 'UNAUTHORIZED_ACTION', message: msg };
         }
         cloudClientRef.current.sendPlayerAction(action as GuestAllowedDraftAction);
-        setErrorMessage(null);
         return { ok: true };
       }
 
@@ -2090,7 +2106,7 @@ export function useDraftSession(
       void dispatchDraftAction({ type: 'START_DRAFT_AFTER_VETO' });
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [dispatchDraftAction, draft, isHost]);
+  }, [dispatchDraftAction, draft?.id, draft?.status, draft?.formationVeto?.selectedFormationId, draft?.formationVeto?.completedAtMs, isHost]);
 
   const spectatorCount = lobby?.spectatorCount ?? publicRoomMeta?.spectatorCount ?? 0;
   const isSpectatorNow = useMemo(() => {
@@ -2149,6 +2165,8 @@ export function useDraftSession(
     invitePinFromUrl,
     watchCodeFromUrl,
     isBusy,
+    commandPending,
+    requestSync,
     isHost,
     isWatchSpectator,
     spectatorCount,

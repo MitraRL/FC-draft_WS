@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -372,6 +372,36 @@ export function LobbyScreen({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const lobby = session.lobby;
+  const autoStarting = useRef(false);
+  const [startError, setStartError] = useState('');
+  const autoStart = session.isHost && session.phase === 'LOBBY' && lobby?.transportMode === 'CLOUD' &&
+    lobby.controlMode === 'PLAYERS' && ['HOST', 'GUEST'].every(role =>
+      lobby.participants.some(player => player.role === role && player.connected && player.ready));
+
+  useEffect(() => {
+    if (!autoStart || !lobby) {
+      autoStarting.current = false;
+      return;
+    }
+    if (autoStarting.current) return;
+    const filter = normalizeLeagueFilter(lobby.settings.leagueFilter ?? studioLeagueFilter, cardDatabase);
+    const pace = normalizePaceFilter(lobby.settings.paceFilter ?? studioPaceFilter);
+    const veto = lobby.settings.formationSelectionMode === 'veto';
+    const evaluation = evaluateLeaguePool(cardDatabase, filter, {
+      formationOrVeto: veto ? 'veto' : lobby.formationId,
+      excludeUntradeableCards: lobby.settings.excludeUntradeableCards, paceFilter: pace,
+    });
+    if (evaluation.status === 'insufficient') return;
+    autoStarting.current = true;
+    setStartError('');
+    try {
+      const pack = veto ? null : resolvePackForFormation(lobby.formationId, true, true,
+        !lobby.settings.useIndividualFormations, filter, pace);
+      void session.startOnlineDraft(pack, cardDatabase).catch(error => setStartError(String(error)));
+    } catch (error) {
+      setStartError(String(error));
+    }
+  }, [autoStart, lobby, cardDatabase, studioLeagueFilter, studioPaceFilter, session.startOnlineDraft]);
 
   // При появлении адресов выбираем первый приоритетный (Radmin VPN -> LAN -> localhost)
   useEffect(() => {
@@ -1567,6 +1597,7 @@ export function LobbyScreen({
             </div>
           </section>
 
+          {session.isHost ? <>
           {/* Фильтр пула по лигам и Кумирам */}
           <LeagueFilterPanel
             cards={cardDatabase}
@@ -1603,6 +1634,19 @@ export function LobbyScreen({
             }
           />
 
+          </> : (
+            <div className="flex flex-wrap gap-3 text-xs text-slate-300">
+              <span>{lobby.settings.poolLabel ?? 'Все лиги'}</span>
+              <span>{lobby.settings.paceLabel}</span>
+              {lobby.transportMode === 'CLOUD' && (
+                <button className="rounded-lg border border-sky-400/40 px-3 py-1 text-sky-200"
+                  onClick={session.requestSync}>
+                  {session.connectionStatus === 'CONNECTED' ? 'Подключено' : 'Переподключение'} · фаза: lobby · ↻ Синхронизировать
+                </button>
+              )}
+            </div>
+          )}
+          {startError && <p role="alert" className="text-sm text-rose-300">{startError}</p>}
           {/* Нижняя панель Готов / Начать драфт */}
           <footer className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/10 bg-white/[0.05] px-6 py-4 backdrop-blur-xl">
             <div className="text-xs text-slate-300">
@@ -1613,7 +1657,7 @@ export function LobbyScreen({
                 </span>
               ) : bothReady ? (
                 <span className="font-semibold text-emerald-300">
-                  Оба игрока готовы! Хост может начинать драфт.
+                  {autoStart ? 'Оба игрока готовы. Запускаем матч…' : 'Оба игрока готовы! Хост может начинать драфт.'}
                 </span>
               ) : lobby.controlMode === 'HOST_ONLY' && hostParticipant?.ready ? (
                 <span className="font-semibold text-amber-200">
@@ -1621,7 +1665,7 @@ export function LobbyScreen({
                 </span>
               ) : (
                 <span>
-                  Нажмите «Готов» на обеих сторонах, после чего хост запустит партию.
+                  {lobby.transportMode === 'CLOUD' ? 'Матч начнётся, когда оба игрока нажмут «Готов».' : 'Нажмите «Готов» на обеих сторонах, после чего хост запустит партию.'}
                 </span>
               )}
             </div>
@@ -1629,6 +1673,7 @@ export function LobbyScreen({
             <div className="flex flex-wrap items-center gap-3">
               <button
                 type="button"
+                disabled={session.commandPending}
                 onClick={() => void session.toggleReady()}
                 className={`inline-flex items-center gap-2 rounded-xl border px-5 py-2.5 text-sm font-bold transition ${
                   session.myParticipant?.ready
@@ -1637,7 +1682,7 @@ export function LobbyScreen({
                 }`}
               >
                 <CheckCircle2 className="h-4 w-4" />
-                {session.myParticipant?.ready ? 'Готов ✓' : 'Готов'}
+                {session.commandPending ? 'Подтверждение…' : session.myParticipant?.ready ? 'Готов ✓' : 'Готов'}
               </button>
 
               {session.isHost && (

@@ -552,8 +552,8 @@ export interface CloudHostTransportCallbacks {
   buildSnapshot: (hostNow: number) => PublicDraftSnapshot;
   onPresenceChanged: (summary: CloudPresenceSummary) => void;
   onPlayerJoin: (payload: CloudPlayerJoinMessage) => void;
-  onPlayerReady: (payload: CloudPlayerReadyMessage) => void;
-  onPlayerAction: (payload: { clientId: string; action: GuestAllowedDraftAction }) => void;
+  onPlayerReady: (payload: CloudPlayerReadyMessage) => string | void;
+  onPlayerAction: (payload: { clientId: string; action: GuestAllowedDraftAction }) => string | void;
   onStatusChanged?: (status: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR', error?: string) => void;
 }
 
@@ -570,6 +570,7 @@ export class CloudHostTransport {
   private readonly callbacks: CloudHostTransportCallbacks;
   private readonly syncResponder: ReturnType<typeof createDebouncedSyncResponder>;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastPublishedVersion = -1;
   private snapshotCache: {
     stateVersion: number;
     spectatorCount: number;
@@ -620,23 +621,22 @@ export class CloudHostTransport {
         const auth = authorizeCloudPlayerJoin(payload, this.playerPin);
         if (!auth.ok) return;
         this.callbacks.onPlayerJoin(auth.payload);
+        void this.channel.send({ type: 'broadcast', event: 'player_joined',
+          payload: { clientId: auth.payload.clientId } });
       })
       .on('broadcast', { event: 'player_ready' }, ({ payload }) => {
         const auth = authorizeCloudPlayerReady(payload, this.playerPin);
-        if (!auth.ok) return;
-        this.callbacks.onPlayerReady(auth.payload);
+        this.handleCommand(payload, 'READY', () => auth.ok ? this.callbacks.onPlayerReady(auth.payload) : auth.error);
       })
       .on('broadcast', { event: 'player_action' }, ({ payload }) => {
         const auth = authorizeCloudPlayerAction(payload, this.playerPin);
-        if (!auth.ok) return;
-        this.callbacks.onPlayerAction({
-          clientId: auth.payload.clientId,
-          action: auth.payload.action,
-        });
+        this.handleCommand(payload, auth.ok ? auth.payload.action.type : 'ACTION', () =>
+          auth.ok ? this.callbacks.onPlayerAction(auth.payload) : auth.error);
       });
 
     this.callbacks.onStatusChanged?.('CONNECTING');
     this.channel.subscribe(async (status, err) => {
+      console.info('[OnlineSync] channel status', status);
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
         this.callbacks.onStatusChanged?.('CONNECTED');
@@ -662,6 +662,25 @@ export class CloudHostTransport {
         this.subscribed = false;
       }
     });
+  }
+
+  private handleCommand(payload: unknown, type: string, apply: () => string | void) {
+    console.info('[OnlineSync] recv action', type);
+    let error: string | void;
+    try {
+      error = apply();
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : 'Ошибка обработки команды';
+    }
+    const request = payload as { clientId?: string; actionId?: string } | null;
+    if (error) {
+      console.warn('[OnlineSync] reject', type, error);
+      this.broadcastSnapshot(true);
+    }
+    if (request?.actionId && this.subscribed) {
+      void this.channel.send({ type: 'broadcast', event: 'action_result',
+        payload: { clientId: request.clientId, actionId: request.actionId, error: error ?? null } });
+    }
   }
 
   private startHeartbeat(): void {
@@ -703,11 +722,16 @@ export class CloudHostTransport {
     }
 
     if (this.subscribed) {
+      if (this.lastPublishedVersion !== snapshotToSend.stateVersion) {
+        this.lastPublishedVersion = snapshotToSend.stateVersion;
+        console.info('[OnlineSync] publish snapshot', snapshotToSend.draft?.status ?? snapshotToSend.phase,
+          snapshotToSend.stateVersion, new TextEncoder().encode(JSON.stringify(snapshotToSend)).length);
+      }
       void this.channel.send({
         type: 'broadcast',
         event: 'state_snapshot',
         payload: { snapshot: snapshotToSend },
-      });
+      }).catch(() => console.warn('[OnlineSync] snapshot send failed', snapshotToSend.stateVersion));
     }
     return snapshotToSend;
   }
@@ -744,6 +768,7 @@ export class CloudHostTransport {
 
 export interface CloudClientTransportCallbacks {
   onSnapshot: (snapshot: PublicDraftSnapshot, clockOffsetMs: number) => void;
+  onPending?: (pending: boolean, error?: string) => void;
   onToast?: (toast: PublicEventToast) => void;
   onPresenceChanged?: (summary: CloudPresenceSummary) => void;
   onRoomClosed: (reason: string) => void;
@@ -768,6 +793,14 @@ export class CloudClientTransport {
   private hostMissingTimer: ReturnType<typeof setTimeout> | null = null;
   private syncRetryAttempts = 0;
   private receivedSnapshot = false;
+  private lastVersion = -1;
+  private lastHostNow = 0;
+  private lastSnapshotAt = 0;
+  private recoveryTimer?: ReturnType<typeof setInterval>;
+  private pending?: { actionId: string; timer: ReturnType<typeof setTimeout>; version: number };
+  private waitingForPhase = true;
+  private guestRegistered = false;
+  private commandSequence = 0;
   private subscribed = false;
   private disconnected = false;
 
@@ -811,10 +844,30 @@ export class CloudClientTransport {
       .on('presence', { event: 'sync' }, emitPresence)
       .on('presence', { event: 'join' }, emitPresence)
       .on('presence', { event: 'leave' }, emitPresence)
+      .on('broadcast', { event: 'action_result' }, ({ payload }) => {
+        if (payload?.clientId !== this.clientId || payload?.actionId !== this.pending?.actionId) return;
+        if (payload.error) {
+          this.clearPending(String(payload.error));
+          this.requestSync();
+        }
+      })
+      .on('broadcast', { event: 'player_joined' }, ({ payload }) => {
+        if (payload?.clientId === this.clientId) this.guestRegistered = true;
+      })
       .on('broadcast', { event: 'state_snapshot' }, ({ payload }) => {
         if (this.disconnected) return;
         const snap = (payload as { snapshot?: PublicDraftSnapshot } | undefined)?.snapshot;
         if (!snap || snap.version !== 1) return;
+        if (snap.stateVersion < this.lastVersion ||
+          (snap.stateVersion === this.lastVersion && snap.hostNow < this.lastHostNow)) return;
+        if (snap.stateVersion !== this.lastVersion) {
+          console.info('[OnlineSync] recv snapshot', snap.draft?.status ?? snap.phase, snap.stateVersion);
+        }
+        this.lastVersion = snap.stateVersion;
+        this.lastHostNow = snap.hostNow;
+        this.lastSnapshotAt = Date.now();
+        this.waitingForPhase = snap.phase === 'LOBBY' || snap.draft?.status === 'FORMATION_VETO';
+        if (this.pending && snap.stateVersion > this.pending.version) this.clearPending();
         this.receivedSnapshot = true;
         this.syncRetryAttempts = 0;
         if (this.hostMissingTimer !== null) {
@@ -841,6 +894,7 @@ export class CloudClientTransport {
 
     this.callbacks.onStatusChanged('CONNECTING');
     this.channel.subscribe(async (status, err) => {
+      console.info('[OnlineSync] channel status', status);
       if (this.disconnected) return;
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
@@ -860,11 +914,16 @@ export class CloudClientTransport {
         }
 
         if (this.disconnected) return;
-        if (this.role === 'player' && this.playerName) {
-          this.sendPlayerJoin(this.playerName);
-        }
+        this.guestRegistered = false;
         this.scheduleRequestSync();
         this.scheduleHostPresenceCheck();
+        clearInterval(this.recoveryTimer);
+        this.recoveryTimer = setInterval(() => {
+          if (this.role === 'player' && this.playerName && !this.guestRegistered) {
+            this.sendPlayerJoin(this.playerName);
+          }
+          if (this.waitingForPhase && Date.now() - this.lastSnapshotAt >= 3000) this.requestSync();
+        }, 3000);
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         this.subscribed = false;
         this.callbacks.onStatusChanged(
@@ -882,6 +941,42 @@ export class CloudClientTransport {
     });
   }
 
+  public get playerClientId() { return this.clientId; }
+
+  public requestSync(): void {
+    if (!this.subscribed || this.disconnected) return;
+    if (this.role === 'player' && this.playerName && !this.guestRegistered) this.sendPlayerJoin(this.playerName);
+    void this.channel.send({ type: 'broadcast', event: 'request_sync',
+      payload: { role: this.role, lastVersion: this.lastVersion } });
+  }
+
+  private clearPending(error?: string) {
+    if (!this.pending) return;
+    clearTimeout(this.pending.timer);
+    this.pending = undefined;
+    this.callbacks.onPending?.(false, error);
+  }
+
+  private sendCommand(event: 'player_ready' | 'player_action', body: { ready: boolean } | { action: GuestAllowedDraftAction }) {
+    if (this.role !== 'player' || !this.pin || this.pending) return;
+    if (!this.subscribed) {
+      this.callbacks.onPending?.(false, 'Нет связи с комнатой. Повторите после подключения.');
+      return;
+    }
+    const actionId = this.clientId + ':' + (++this.commandSequence);
+    const timeout = event === 'player_ready' ? 2000 : 2800;
+    this.pending = { actionId, version: this.lastVersion, timer: setTimeout(() => {
+      this.clearPending('Нет подтверждения от хоста. Запрошена синхронизация.');
+      this.requestSync();
+    }, timeout) };
+    this.callbacks.onPending?.(true);
+    console.info('[OnlineSync] send action', 'action' in body ? body.action.type : 'READY');
+    void this.channel.send({ type: 'broadcast', event,
+      payload: { pin: this.pin, clientId: this.clientId, actionId, ...body } }).catch(() => {
+      if (this.pending?.actionId === actionId) this.clearPending('Ошибка отправки команды.');
+    });
+  }
+
   private scheduleRequestSync(): void {
     if (this.disconnected) return;
     if (this.jitterTimer !== null) {
@@ -891,11 +986,7 @@ export class CloudClientTransport {
     this.jitterTimer = setTimeout(() => {
       this.jitterTimer = null;
       if (!this.subscribed || this.disconnected) return;
-      void this.channel.send({
-        type: 'broadcast',
-        event: 'request_sync',
-        payload: { role: this.role } satisfies CloudRequestSyncMessage,
-      });
+      this.requestSync();
     }, delay);
   }
 
@@ -945,33 +1036,17 @@ export class CloudClientTransport {
   }
 
   public sendPlayerReady(ready: boolean): void {
-    if (this.role !== 'player' || !this.pin || !this.subscribed) return;
-    void this.channel.send({
-      type: 'broadcast',
-      event: 'player_ready',
-      payload: {
-        pin: this.pin,
-        clientId: this.clientId,
-        ready,
-      } satisfies CloudPlayerReadyMessage,
-    });
+    this.sendCommand('player_ready', { ready });
   }
 
   public sendPlayerAction(action: GuestAllowedDraftAction): void {
-    if (this.role !== 'player' || !this.pin || !this.subscribed) return;
-    void this.channel.send({
-      type: 'broadcast',
-      event: 'player_action',
-      payload: {
-        pin: this.pin,
-        clientId: this.clientId,
-        action,
-      } satisfies CloudPlayerActionMessage,
-    });
+    this.sendCommand('player_action', { action });
   }
 
   public async disconnect(): Promise<void> {
     this.disconnected = true;
+    clearInterval(this.recoveryTimer);
+    this.clearPending();
     if (this.jitterTimer !== null) {
       clearTimeout(this.jitterTimer);
       this.jitterTimer = null;

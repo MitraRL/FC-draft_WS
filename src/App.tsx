@@ -1117,7 +1117,8 @@ export function App() {
     [persistAll],
   );
 
-  const isDrafting = session.phase === 'DRAFTING' && Boolean(session.draft);
+  const isDrafting = Boolean(session.draft) && (session.phase === 'DRAFTING' ||
+    (session.appMode === 'ONLINE' && !session.cloudJoinPending));
   const studioActiveSettings = isDrafting && session.draft ? session.draft.settings : studioSettings;
   const studioActivePack: GeneratedDraftPack =
     isDrafting && session.draft

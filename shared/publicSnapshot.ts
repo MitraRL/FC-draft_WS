@@ -745,7 +745,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
     : [];
 
   const lobby: LobbyState = {
-    phase: snapshot.phase === 'DRAFTING' ? 'DRAFTING' : 'LOBBY',
+    phase: snapshot.draft ? 'DRAFTING' : 'LOBBY',
     roomPin: '',
     spectatorCount: Math.max(0, Math.floor(snapshot.spectatorCount ?? 0)),
     transportMode: 'CLOUD',
@@ -920,7 +920,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
     d.formationVeto && Array.isArray(d.formationVeto.pool)
       ? {
           pool: d.formationVeto.pool.filter(
-            (id): id is FormationId => typeof id === 'string' && id in FORMATIONS,
+            (id): id is FormationId => typeof id === 'string' && Object.hasOwn(FORMATIONS, id),
           ),
           bans: Array.isArray(d.formationVeto.bans)
             ? d.formationVeto.bans
@@ -928,14 +928,14 @@ export function hydratePublicSnapshotToRoomSnapshot(
                   (b) =>
                     b &&
                     typeof b.formationId === 'string' &&
-                    b.formationId in FORMATIONS &&
+                    Object.hasOwn(FORMATIONS, b.formationId) &&
                     (b.by === 'RED' || b.by === 'BLUE'),
                 )
                 .map((b) => ({ formationId: b.formationId, by: b.by }))
             : [],
           currentTurnSide: d.formationVeto.currentTurnSide === 'BLUE' ? 'BLUE' : 'RED',
           selectedFormationId:
-            d.formationVeto.selectedFormationId && d.formationVeto.selectedFormationId in FORMATIONS
+            d.formationVeto.selectedFormationId && Object.hasOwn(FORMATIONS, d.formationVeto.selectedFormationId)
               ? d.formationVeto.selectedFormationId
               : null,
           completedAtMs:

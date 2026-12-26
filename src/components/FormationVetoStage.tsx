@@ -288,7 +288,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
 
   const handleBanFormation = useCallback(
     (formationId: FormationId) => {
-      if (!session.canActNow || isCompleted || bansByFormation.has(formationId)) {
+      if (session.commandPending || !session.canActNow || isCompleted || bansByFormation.has(formationId)) {
         return;
       }
       void session.dispatchDraftAction({ type: 'BAN_FORMATION', formationId });
@@ -672,6 +672,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               )
             )}
 
+            {session.errorMessage && <div role="alert" className="text-center text-xs text-rose-200">{session.errorMessage}</div>}
             {/* Сетка карточек схем */}
             <div className="veto-cards-rows">
               {cardRows.map((rowIds, rowIdx) => (
@@ -687,7 +688,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                     const banInfo = bansByFormation.get(formationId);
                     const isBanned = Boolean(banInfo);
                     const isWinner = winnerId === formationId;
-                    const canClickCard = Boolean(!isBanned && !isCompleted && session.canActNow);
+                    const canClickCard = Boolean(!isBanned && !isCompleted && session.canActNow && !session.commandPending);
 
                     const cardStateClass = isWinner
                       ? 'veto-card--winner'
