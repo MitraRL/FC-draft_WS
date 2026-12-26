@@ -13,16 +13,15 @@
   font-variant-numeric: tabular-nums;
 }
 
-@media (min-width: 1024px) {
-  .veto-broadcast-root {
-    height: 100dvh;
-    max-height: 100dvh;
-    overflow: hidden;
-  }
+.veto-broadcast-root {
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
 }
 
 .veto-broadcast-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   gap: 8px;
   height: 100%;
@@ -33,6 +32,7 @@
 .veto-main-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 10px;
   min-height: 0;
   height: 100%;
@@ -118,15 +118,17 @@
   gap: clamp(8px, 1.1dvh, 14px);
   width: 100%;
   max-width: 1740px;
+  min-width: 0;
   flex: 1 1 0;
   min-height: 0;
 }
 
 .veto-cards-row {
-  display: flex;
-  justify-content: center;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
-  gap: clamp(8px, 1vw, 16px);
+  min-width: 0;
+  gap: clamp(10px, 0.8vw, 12px);
   width: 100%;
   flex: 1 1 0;
   min-height: 0;
@@ -147,7 +149,7 @@
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  max-width: 318px;
+  container-type: inline-size;
   border-radius: 18px;
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: linear-gradient(180deg, rgba(16, 24, 44, 0.9) 0%, rgba(9, 14, 28, 0.94) 100%);
@@ -163,8 +165,41 @@
     filter 220ms ease;
 }
 
-.veto-cards-row--multi .veto-card {
-  max-width: 280px;
+.veto-cards-row--multi {
+  width: calc(100% - (100% + clamp(10px, 0.8vw, 12px)) / 5);
+  align-self: center;
+}
+
+.veto-cards-row--multi:first-child {
+  width: 100%;
+}
+
+.veto-cards-row--multi:has(> :nth-child(3):last-child) {
+  width: calc(100% - (100% + clamp(10px, 0.8vw, 12px)) / 4);
+}
+
+.veto-card-name {
+  font-size: clamp(12px, 9cqw, 24px);
+  white-space: nowrap;
+}
+
+.veto-card-action > div {
+  padding-inline: 3px;
+  font-size: clamp(9px, 6cqw, 12px);
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+@container (max-width: 175px) {
+  .veto-card-name + span {
+    font-size: 9px;
+    padding-inline: 3px;
+    letter-spacing: 0;
+  }
+  .veto-card-action > div {
+    gap: 2px;
+    font-size: 9px;
+  }
 }
 
 .veto-card--clickable {
@@ -209,7 +244,7 @@
 
 .veto-card--winner {
   cursor: default;
-  transform: translateY(-4px) scale(1.03);
+  transform: translateY(-4px);
   z-index: 10;
   border-color: rgba(52, 211, 153, 0.92);
   background: linear-gradient(180deg, rgba(16, 185, 129, 0.22) 0%, rgba(12, 20, 38, 0.96) 55%);

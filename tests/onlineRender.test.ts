@@ -3,12 +3,47 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { buildSync } from 'esbuild';
 import { expect, it } from 'vitest';
+import postcss from 'postcss';
+import tailwind from 'tailwindcss';
 
-it.skipIf(process.platform !== 'win32')('Chromium: ограниченное число обновлений лобби и вето у гостя', () => {
+it.skipIf(process.platform !== 'win32')('Chromium: ограниченное число обновлений лобби и вето у гостя', async () => {
   const root = path.resolve('.tmp');
   fs.mkdirSync(root, { recursive: true });
   const dir = fs.mkdtempSync(path.join(root, 'online-render-'));
   try {
+    const css = await postcss([tailwind()]).process(fs.readFileSync('src/index.css', 'utf8'), { from: 'src/index.css' });
+    fs.writeFileSync(path.join(dir, 'style.css'), css.css + fs.readFileSync('src/components/FormationVetoStage.css', 'utf8'));
+    fs.writeFileSync(path.join(dir, 'bus.js'), `
+      const channels = new Set();
+      export const events = [];
+      export function createClient() {
+        return {
+          realtime: { disconnect() {} },
+          removeChannel: async channel => channels.delete(channel),
+          channel: (name, config) => {
+            const listeners = new Map();
+            const channel = {
+              name, listeners,
+              on(kind, filter, callback) { listeners.set(filter.event, callback); return this; },
+              subscribe(callback) { queueMicrotask(() => callback('SUBSCRIBED')); },
+              track: async () => 'ok', untrack: async () => 'ok', presenceState: () => ({}),
+              async send(message) {
+                if (!config.config.broadcast.ack) throw Error('Нет подтверждения Supabase');
+                const wire = JSON.stringify(message);
+                if (new TextEncoder().encode(wire).length >= 50000) throw Error('Слишком большой пакет');
+                events.push(JSON.parse(wire));
+                for (const other of channels) {
+                  if (other !== channel && other.name === name) other.listeners.get(message.event)?.(JSON.parse(wire));
+                }
+                return 'ok';
+              }
+            };
+            channels.add(channel);
+            return channel;
+          }
+        };
+      }
+    `);
     const bundle = buildSync({
       stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
         import React, { Profiler } from 'react';
@@ -18,6 +53,9 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
         import { FormationVetoStage } from './src/components/FormationVetoStage';
         import { applyDraftAction, createInitialDraftState, DEFAULT_DRAFT_SETTINGS } from './shared/engine/draftEngine';
         import { buildPublicDraftSnapshot, hydratePublicSnapshotToRoomSnapshot } from './shared/publicSnapshot';
+        import { useDraftSession } from './src/hooks/useDraftSession';
+        import { FORMATIONS } from './shared/formations';
+        import { events } from '@supabase/supabase-js';
         const settings = { ...DEFAULT_DRAFT_SETTINGS, appMode: 'ONLINE', formationSelectionMode: 'veto',
           formationVetoPoolSize: 5, formationVetoFirstBan: 'BLUE' };
         const participants = [
@@ -72,22 +110,118 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
           root.unmount();
           return { clicked, counts, vetoVisible };
         }
+        const config = { publicWebUrl: 'https://example.org/', supabaseUrl: 'https://example.supabase.co',
+          supabaseAnonKey: 'test-key-placeholder-12345' };
+        const sessions = {};
+        import { generateDraftPack } from './shared/data/mockCards';
+        function Session({ role }) {
+          const session = useDraftSession(config);
+          sessions[role] = session;
+          if (role === 'host') {
+            if (session.phase !== 'LOBBY') return null;
+            return <LobbyScreen session={session} studioSettings={settings} cardDatabase={window.cards} draftPack={window.pack}
+              historyCount={0} onOpenSettings={() => {}} onOpenHistory={() => {}}/>;
+          }
+          if (!session.draft) return null;
+          return <FormationVetoStage session={session}/>;
+        }
+        async function waitFor(ready, description) {
+          for (let n = 0; n < 100; n++) {
+            if (ready()) return;
+            await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          throw Error(description + ' ' + sessions.guest.errorMessage);
+        }
+        async function runSession() {
+          window.pack = generateDraftPack('4-4-2', {}, window.cards);
+          const root = createRoot(document.body);
+          flushSync(() => root.render(<><Session role="host"/><Session role="guest"/></>));
+          const host = () => sessions.host;
+          const guest = () => sessions.guest;
+          await host().createOnlineRoom({ hostName: 'МИТРА', hostSide: 'RED', formationId: '4-4-2',
+            controlMode: 'PLAYERS', settings });
+          await waitFor(() => host().lobby?.cloudLinks, 'Хост');
+          sessionStorage.clear();
+          await guest().joinOnlineRoom({ inviteUrl: host().lobby.cloudLinks.playerUrl, playerName: 'фав' });
+          await waitFor(() => guest().myParticipant?.connected, 'Вход');
+          await host().toggleReady();
+          await guest().toggleReady();
+          await waitFor(() => host().opponentParticipant?.ready && host().draft?.status === 'FORMATION_VETO', 'Автостарт');
+          await waitFor(() => guest().canActNow && document.querySelector('[data-formation-id="4-4-2"]'), 'Ход гостя');
+          document.querySelector('[data-formation-id="4-4-2"]').click();
+          await waitFor(() => guest().draft?.formationVeto?.bans.length === 1, 'Бан');
+          const snap = events.filter(m => m.event === 'state_snapshot').at(-1).payload.snapshot;
+          const ack = events.filter(m => m.event === 'ACTION_ACK').at(-1).payload;
+          if (!snap.lastActionId || snap.lastActionId !== ack.actionId || snap.draft.formationVeto.currentTurnSide !== 'RED')
+            throw Error('Нет подтверждения бана');
+          await guest().dispatchDraftAction({ type: 'BAN_FORMATION', formationId: '4-4-2' });
+          await waitFor(() => guest().errorMessage && !guest().commandPending, 'Отклонение');
+          const rejection = events.find(m => m.event === 'ACTION_REJECT')?.payload.error;
+          const before = events.length;
+          guest().requestSync();
+          await waitFor(() => events.slice(before).some(m => m.event === 'state_snapshot' &&
+            m.payload.snapshot.stateVersion === snap.stateVersion), 'Повторный снапшот');
+          root.unmount();
+          return { rejection, accepted: snap.draft.formationVeto.bans.length };
+        }
+        function measure(size, webcams) {
+          const state = createInitialDraftState({ settings, seed: 777 });
+          const pool = state.formationVeto.pool;
+          while (pool.length < size) {
+            const id = 'fixture-' + pool.length;
+            FORMATIONS[id] = { ...FORMATIONS[pool[0]], id, name: '4-3-3 (4)' };
+            pool.push(id);
+          }
+          localStorage.setItem('fc27_draft_obs_webcams', webcams ? '1' : '0');
+          const root = createRoot(document.body);
+          const session = { draft: state, canActNow: true, isHost: false, appMode: 'ONLINE',
+            identity: { side: 'BLUE', role: 'GUEST' }, dispatchDraftAction() {} };
+          flushSync(() => root.render(<FormationVetoStage session={session}/>));
+          if (document.querySelectorAll('.veto-side-col').length !== (webcams ? 2 : 0)) throw Error('OBS');
+          const cards = Array.from(document.querySelectorAll('.veto-card'));
+          const errors = [];
+          if (document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight) errors.push('viewport');
+          for (const card of cards) {
+            const rect = card.getBoundingClientRect();
+            if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight ||
+              card.scrollWidth > card.clientWidth || card.scrollHeight > card.clientHeight ||
+              card.querySelector('.veto-card-action > div').scrollWidth > card.querySelector('.veto-card-action > div').clientWidth)
+              errors.push([rect.x, rect.y, rect.width, rect.height, card.scrollWidth, card.clientWidth]);
+          }
+          const rows = Array.from(document.querySelectorAll('.veto-cards-row'), row => row.children.length);
+          root.unmount();
+          return { size, webcams, rows, errors, width: innerWidth, height: innerHeight };
+        }
         window.run = run;
+        window.runSession = runSession;
+        window.measure = measure;
       ` },
       bundle: true, write: false, platform: 'browser', format: 'iife', loader: { '.css': 'empty' },
       define: { 'import.meta.env': JSON.stringify({ BASE_URL: './' }) },
-      alias: { '@shared': path.resolve('shared'), '@src': path.resolve('src') },
+      alias: { '@supabase/supabase-js': path.join(dir, 'bus.js'), '@shared': path.resolve('shared'), '@src': path.resolve('src') },
     });
     fs.writeFileSync(path.join(dir, 'test.js'), bundle.outputFiles[0]!.contents);
-    fs.writeFileSync(path.join(dir, 'index.html'), '<body><script src="test.js"></script></body>');
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><link rel="stylesheet" href="style.css"><body><script src="test.js"></script></body>');
     fs.writeFileSync(path.join(dir, 'main.cjs'), `
       const { app, BrowserWindow } = require('electron');
+      const databasePath = require('node:path').resolve('public/data/fc27_cards_db.json');
       app.setPath('userData', __dirname);
       app.whenReady().then(async () => {
         const window = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false } });
-        window.webContents.on('console-message', (_, level, text) => { if (level >= 2) console.error(text); });
+        window.webContents.on('console-message', event => { if (event.level === 'error') console.error(event.message); });
         await window.loadFile('index.html');
         const result = await window.webContents.executeJavaScript('window.run()');
+        const cards = require('node:fs').readFileSync(databasePath, 'utf8');
+        await window.webContents.executeJavaScript('window.cards = (' + cards + ').cards; true');
+        result.session = await window.webContents.executeJavaScript('window.runSession()');
+        result.layouts = [];
+        for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+          window.setContentSize(width, height);
+          await new Promise(resolve => setTimeout(resolve, 150));
+          for (const size of [5, 7, 9]) for (const webcams of [false, true]) {
+            result.layouts.push(await window.webContents.executeJavaScript('window.measure(' + size + ',' + webcams + ')'));
+          }
+        }
         console.log(JSON.stringify(result));
         app.exit(0);
       }).catch(error => { console.error(error); app.exit(1); });
@@ -96,7 +230,15 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
       { encoding: 'utf8', timeout: 22000, windowsHide: true });
     expect(result.status, result.stderr).toBe(0);
     console.info(result.stdout.trim());
-    const { clicked, counts, vetoVisible } = JSON.parse(result.stdout.trim());
+    const { clicked, counts, vetoVisible, layouts, session } = JSON.parse(result.stdout.trim());
+    expect(session.accepted).toBe(1);
+    expect(session.rejection).toContain('Красный');
+    expect(layouts).toHaveLength(12);
+    expect(new Set(layouts.map((layout: { width: number; height: number }) => layout.width + 'x' + layout.height))).toEqual(new Set(['1366x768', '1920x1080']));
+    for (const layout of layouts) {
+      expect(layout.errors, JSON.stringify(layout)).toEqual([]);
+      expect(layout.rows).toEqual(layout.size === 5 ? [5] : layout.size === 7 ? [4, 3] : [5, 4]);
+    }
     expect(clicked).toBe(true);
     expect(vetoVisible).toBe(true);
     expect(counts.lobby).toBeGreaterThanOrEqual(3);

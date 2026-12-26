@@ -157,6 +157,7 @@ export interface PublicDraftSnapshot {
   roomId: string;
   phase: 'LOBBY' | 'DRAFTING';
   stateVersion: number;
+  lastActionId?: string;
   hostNow: number;
   spectatorCount: number;
   lastEventToast: PublicEventToast | null;

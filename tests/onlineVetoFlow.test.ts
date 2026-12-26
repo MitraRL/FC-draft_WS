@@ -8,6 +8,7 @@ import type { DraftState, PlayerSide, RoomSnapshot } from '../shared/types';
 const bus = vi.hoisted(() => ({
   listeners: new Map<string, Set<(payload: unknown) => void>>(),
   drop: '',
+  loseReply: false,
 }));
 vi.mock('@supabase/supabase-js', () => ({
   createClient: () => ({
@@ -25,6 +26,7 @@ vi.mock('@supabase/supabase-js', () => ({
         subscribe(callback: (status: string) => void) { callback('SUBSCRIBED'); },
         track: async () => {}, untrack: async () => {}, presenceState: () => ({}),
         async send(message: { event: string; payload: unknown }) {
+          if (bus.loseReply && ['state_snapshot', 'ACTION_ACK'].includes(message.event)) return 'ok';
           if (bus.drop === message.event) { bus.drop = ''; return 'ok'; }
           for (const listener of bus.listeners.get(message.event) ?? []) {
             if (listener !== own.get(message.event)) listener(JSON.parse(JSON.stringify({ payload: message.payload })));
@@ -96,6 +98,9 @@ it.each(['RED', 'BLUE'] as const)('облачное лобби, вето, отк
     bus.drop = 'player_ready';
     client.sendPlayerReady(true);
     expect(pending).toBe(true);
+    bus.drop = 'player_ready';
+    publish();
+    expect(pending).toBe(true);
     await vi.advanceTimersByTimeAsync(2151);
     expect(pending).toBe(false);
     client.sendPlayerReady(true);
@@ -132,9 +137,21 @@ it.each(['RED', 'BLUE'] as const)('облачное лобби, вето, отк
     expect(guest?.draft?.formationVeto?.bans).toHaveLength(2);
     applyHost({ type: 'UNDO' });
     expect(spectator?.draft?.formationVeto?.bans).toHaveLength(1);
+    bus.drop = 'player_action';
     client.sendPlayerAction({ type: 'BAN_FORMATION', formationId: pool[1]! });
+    expect(pending).toBe(true);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(pending).toBe(false);
+    expect(state.formationVeto!.bans).toHaveLength(2);
     applyHost({ type: 'BAN_FORMATION', formationId: pool[2]! });
+    bus.loseReply = true;
     client.sendPlayerAction({ type: 'BAN_FORMATION', formationId: pool[3]! });
+    expect(pending).toBe(true);
+    expect(state.formationVeto!.bans).toHaveLength(4);
+    bus.loseReply = false;
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(pending).toBe(false);
+    expect(state.formationVeto!.bans).toHaveLength(4);
     expect(guest?.draft?.formationVeto?.selectedFormationId).toBe(pool[4]);
     expect(spectator?.draft?.formationVeto?.selectedFormationId).toBe(pool[4]);
     await vi.advanceTimersByTimeAsync(1800);
@@ -158,6 +175,7 @@ it.each(['RED', 'BLUE'] as const)('облачное лобби, вето, отк
     }
     expect(guest?.draft?.status).toBe('FINISHED');
   } finally {
+    bus.loseReply = false;
     await watch.disconnect();
     await client.disconnect();
     await host.closeRoom();

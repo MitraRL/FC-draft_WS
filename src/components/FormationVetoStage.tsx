@@ -296,15 +296,13 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
     [bansByFormation, isCompleted, session],
   );
 
-  // Раскладка карточек схем: 1 ряд до 5 карт без вебок, 2 сбалансированных ряда при >5 карт или при включённых вебках
   const cardRows = useMemo(() => {
-    const useTwoRows = veto.pool.length > 5 || (obsWebcams && veto.pool.length >= 5);
-    if (!useTwoRows) {
+    if (veto.pool.length <= 5) {
       return [veto.pool];
     }
     const splitAt = Math.ceil(veto.pool.length / 2);
     return [veto.pool.slice(0, splitAt), veto.pool.slice(splitAt)];
-  }, [obsWebcams, veto.pool]);
+  }, [veto.pool]);
 
   const canUndoNow = Boolean(session.isHost && (draft.canUndo || draft.history.length > 0));
   const isMyTurnOnline =
@@ -678,6 +676,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               {cardRows.map((rowIds, rowIdx) => (
                 <div
                   key={rowIdx}
+                  style={{ gridTemplateColumns: 'repeat(' + rowIds.length + ', minmax(0, 1fr))' }}
                   className={`veto-cards-row ${
                     cardRows.length === 1 ? 'veto-cards-row--single' : 'veto-cards-row--multi'
                   }`}
@@ -710,7 +709,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                       >
                         {/* Заголовок карточки схемы */}
                         <div className="flex shrink-0 items-center justify-between gap-2">
-                          <h2 className="truncate text-lg font-black tracking-tight text-white xl:text-2xl">
+                          <h2 className="veto-card-name font-black tracking-tight text-white">
                             {preset.name}
                           </h2>
                           <span className="shrink-0 rounded-lg border border-white/15 bg-white/[0.06] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-300">
@@ -753,7 +752,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                         </p>
 
                         {/* Статус / кнопка действия внизу карточки */}
-                        <div className="mt-2 shrink-0">
+                        <div className="veto-card-action mt-2 shrink-0">
                           {isWinner ? (
                             <div className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300/70 bg-emerald-400/25 px-2.5 py-1.5 text-xs font-black uppercase tracking-wider text-emerald-100">
                               <Check className="h-4 w-4 text-emerald-300" strokeWidth={3} />
@@ -783,7 +782,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                             </div>
                           ) : (
                             <div className="flex items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                              {session.isWatchSpectator ? 'В пуле' : 'Ожидание соперника'}
+                              {session.commandPending ? 'Подтверждение…' : session.isWatchSpectator ? 'В пуле' : 'Ожидание соперника'}
                             </div>
                           )}
                         </div>
