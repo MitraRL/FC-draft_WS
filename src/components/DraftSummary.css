@@ -1,6 +1,9 @@
+@import '../styles/broadcastWebcams.css';
+
 /* ============================================================================
  * EA FC 27 Fantasy Draft — Full-Width 100dvh Summary Screen (zero page scroll)
- * Strict 3-row CSS Grid: Compact Header | Dual Symmetric Pitches | Checklist + H2H
+ * Strict 3-row CSS Grid: Compact Header | Dual Symmetric Pitches (+ OBS Webcams)
+ * | Collapsible Checklist + H2H Bar
  * ============================================================================ */
 
 .summary-root {
@@ -33,19 +36,47 @@
   padding: 6px 10px;
 }
 
-.summary-shell--history {
+.summary-shell--history,
+.summary-shell--no-bottom {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
 @media (min-width: 1024px) {
   .summary-shell {
-    grid-template-rows: auto minmax(0, 1fr) clamp(178px, 23.2dvh, 224px);
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(176px, 22.8dvh, 222px);
     gap: clamp(6px, 0.65dvh, 8px);
     padding: 6px 10px 8px;
   }
 
-  .summary-shell--history {
-    grid-template-rows: auto minmax(0, 1fr);
+  /* При включённых вебках отступы и высота шапки 1:1 совпадают с DraftStage (0.00px сдвига OBS) */
+  .summary-shell--webcams {
+    padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
+    gap: var(--obs-shell-gap);
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(144px, 19.2dvh, 186px);
+  }
+
+  /* Ведущий / локальный режим без чек-листа — компактная полоса H2H во всю ширину */
+  .summary-shell--presenter-only {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(114px, 14.8dvh, 142px);
+  }
+
+  .summary-shell--webcams.summary-shell--presenter-only {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(106px, 14.2dvh, 132px);
+  }
+
+  /* Свёрнутая нижняя панель — тонкая 34px полоска, вся остальная высота уходит полям;
+     верхний край Row 2 (и координаты вебок OBS) при этом не сдвигаются ни на 1px */
+  .summary-shell.summary-shell--bottom-collapsed,
+  .summary-shell.summary-shell--webcams.summary-shell--bottom-collapsed {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) 34px;
+  }
+
+  /* Наблюдатель (?watch=) или вкладка Истории: 2 строки на всю высоту */
+  .summary-shell.summary-shell--history,
+  .summary-shell.summary-shell--no-bottom,
+  .summary-shell.summary-shell--webcams.summary-shell--history,
+  .summary-shell.summary-shell--webcams.summary-shell--no-bottom {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr);
   }
 }
 
@@ -56,15 +87,22 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 44px;
-  padding: 6px 12px;
-  border-radius: 14px;
+  min-height: var(--obs-header-h);
+  padding: 4px 10px;
+  border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(12, 18, 34, 0.78);
+  background: rgba(12, 18, 34, 0.88);
   backdrop-filter: blur(18px);
 }
 
-/* ==================== ROW 2: DUAL SQUADS + PITCHES ==================== */
+@media (min-width: 1024px) {
+  .summary-topbar {
+    height: var(--obs-header-h);
+    flex-wrap: nowrap;
+  }
+}
+
+/* ==================== ROW 2: DUAL SQUADS + PITCHES (+ OBS WEBCAMS) ==================== */
 .summary-pitches-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -89,7 +127,7 @@
   height: 100%;
   padding: 6px 8px 8px;
   border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: var(--obs-col-border) solid rgba(255, 255, 255, 0.09);
   background: rgba(12, 18, 34, 0.72);
   backdrop-filter: blur(18px);
   overflow: visible;
@@ -99,6 +137,13 @@
 @media (min-width: 1024px) {
   .summary-team-card {
     min-height: 0;
+  }
+
+  /* В режиме OBS-вебок внутренние поля и рамка колонки 1:1 совпадают с .draft-player-col */
+  .summary-shell--webcams .summary-team-card {
+    padding: var(--obs-col-pad);
+    gap: clamp(4px, 0.5dvh, 6px);
+    border-radius: 14px;
   }
 }
 
@@ -120,6 +165,35 @@
     0 0 28px -6px rgba(251, 191, 36, 0.28);
 }
 
+/* Верхняя строка команды при включённых OBS-вебках: вебка на точно своих координатах + блок статистики рядом */
+.summary-team-webcam-row {
+  flex-shrink: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.summary-webcam-box {
+  align-self: start;
+  width: 100%;
+}
+
+@media (min-width: 1024px) {
+  .summary-team-webcam-row--red {
+    grid-template-columns: var(--obs-webcam-outer-w) minmax(0, 1fr);
+  }
+
+  .summary-team-webcam-row--blue {
+    grid-template-columns: minmax(0, 1fr) var(--obs-webcam-outer-w);
+  }
+
+  .summary-webcam-box {
+    width: var(--obs-webcam-outer-w);
+  }
+}
+
 /* Единая компактная шапка состава (~48-54px) без дублирования */
 .summary-team-header {
   flex-shrink: 0;
@@ -130,6 +204,23 @@
   border-radius: 11px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(6, 10, 20, 0.78);
+  min-width: 0;
+}
+
+@media (min-width: 1024px) {
+  .summary-team-header--beside-webcam {
+    height: calc(var(--obs-webcam-h) + var(--obs-webcam-border) * 2);
+    max-height: calc(var(--obs-webcam-h) + var(--obs-webcam-border) * 2);
+    justify-content: space-between;
+    padding: 7px 8px;
+    overflow: hidden;
+  }
+
+  .summary-team-header--beside-webcam .summary-team-header__top {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
 }
 
 .summary-team-header__top {
@@ -145,6 +236,20 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+}
+
+@media (min-width: 1024px) {
+  .summary-team-header__metrics--grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .summary-team-header__metrics--grid .summary-metric-pill {
+    justify-content: center;
+    padding: 3px 5px;
+    overflow: hidden;
+  }
 }
 
 .summary-metric-pill {
@@ -196,7 +301,7 @@
   /* Полный визуальный аспект карты FutCard[size="pitch"] со щитом и ромбами химии = 1.48 */
   --summary-card-w-by-h: calc((100cqh * var(--summary-row-step) - var(--summary-row-gap)) / 1.48);
   --summary-card-w-by-w: calc((100cqw - 24px) / var(--summary-max-cols) - 10px);
-  --summary-card-w: clamp(40px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 104px);
+  --summary-card-w: clamp(32px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 104px);
 }
 
 @media (min-width: 1024px) {
@@ -310,7 +415,7 @@
   max-width: none;
 }
 
-/* ==================== ROW 3: BOTTOM CHECKLIST + 2-LEG H2H ==================== */
+/* ==================== ROW 3: COLLAPSIBLE CHECKLIST + 2-LEG H2H ==================== */
 .summary-bottom-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -323,6 +428,10 @@
   .summary-bottom-grid--split {
     grid-template-columns: minmax(0, 1.32fr) minmax(0, 0.92fr);
     gap: clamp(8px, 0.65vw, 12px);
+  }
+
+  .summary-bottom-grid--single {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -338,6 +447,34 @@
   background: rgba(12, 18, 34, 0.76);
   backdrop-filter: blur(18px);
   overflow: hidden;
+}
+
+.summary-shell--webcams .summary-bottom-card {
+  padding: 6px 10px;
+}
+
+/* Тонкая свёрнутая нижняя полоска (~34px) */
+.summary-bottom-collapsed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(12, 18, 34, 0.84);
+  backdrop-filter: blur(18px);
+  color: #e2e8f0;
+  transition: border-color 150ms ease, background-color 150ms ease;
+  cursor: pointer;
+}
+
+.summary-bottom-collapsed:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.92);
 }
 
 /* Скролл разрешён ТОЛЬКО внутри сетки чек-листа при нехватке высоты */

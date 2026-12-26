@@ -535,7 +535,7 @@ export function computeSummaryPitchCardSize(
   const rowGap = Math.max(6, Math.min(10, pitchHeight * 0.014));
   const widthByHeight = (pitchHeight * layout.rowStep - rowGap) / SUMMARY_PITCH_CARD_ASPECT;
   const widthByWidth = (pitchWidth - 24) / Math.max(1, layout.maxCols) - 10;
-  const width = Math.max(40, Math.min(104, Math.min(widthByHeight, widthByWidth)));
+  const width = Math.max(32, Math.min(104, Math.min(widthByHeight, widthByWidth)));
   const height = width * SUMMARY_PITCH_CARD_ASPECT;
   return { width, height };
 }

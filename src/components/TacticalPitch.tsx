@@ -2,7 +2,7 @@ import { averageGg } from '@shared/engine/averageGg';
 import { isCardInSlotPosition } from '@shared/engine/chemistryEngine';
 import { getSummaryPitchLayout } from '@shared/formations';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeftRight, Clock, Coins, Sparkles } from 'lucide-react';
+import { ArrowLeftRight, Clock, Coins, Sparkles, Video } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
   CardChemistryBreakdown,
@@ -143,6 +143,8 @@ export interface TacticalPitchProps {
   isMySide: boolean;
   /** 'summary' / 'standard' используется в DraftSummary; 'broadcast' — полновысотное мини-поле в 3-колоночном DraftStage */
   layout?: 'standard' | 'summary' | 'broadcast';
+  /** Показывать слот OBS-вебки в тех же координатах, что в DraftStage (только для layout="summary") */
+  showObsWebcam?: boolean;
   /** Объединённая сводка метрик команды для компактной шапки на экране итогов */
   summaryMeta?: SummaryPitchHeaderMeta;
   /** Карта линков при наведении на кандидата на доске (cardId -> типы линков) */
@@ -172,6 +174,7 @@ export function TacticalPitch({
   isActiveTurn,
   isMySide,
   layout = 'standard',
+  showObsWebcam = false,
   summaryMeta,
   highlightedLinks,
   hoveredCard,
@@ -456,137 +459,208 @@ export function TacticalPitch({
     '--summary-max-cols': summaryLayout.maxCols,
   } as CSSProperties;
 
+  const teamHeader = (
+    <div
+      className={`summary-team-header ${
+        showObsWebcam ? 'summary-team-header--beside-webcam' : ''
+      }`}
+    >
+      <div className="summary-team-header__top">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+              isRed
+                ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.9)]'
+                : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
+            }`}
+          />
+          <h2 className="truncate text-sm font-extrabold text-white">{player.name}</h2>
+          <span className="shrink-0 rounded-md border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
+            {formation.name}
+          </span>
+          {isMySide && (
+            <span className="shrink-0 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
+              Вы
+            </span>
+          )}
+          <span className="hidden shrink-0 text-[10px] font-medium text-slate-400 sm:inline">
+            {usedPandora ? '11 из 12 (Пандора)' : `${filledSlotCount}/${formation.slots.length}`}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isActiveTurn && (
+            <span
+              className={`rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase ${
+                isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
+              }`}
+            >
+              Ход
+            </span>
+          )}
+          {isStageWinner && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-400/25 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-amber-100">
+              <Sparkles className="h-3 w-3 shrink-0 text-amber-300" />
+              <span className="truncate">+7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ</span>
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Раздельные пилюли метрик без слипания OVR и Ср. GG */}
+      <div
+        className={`summary-team-header__metrics ${
+          showObsWebcam ? 'summary-team-header__metrics--grid' : ''
+        }`}
+      >
+        <div
+          className="summary-metric-pill border-amber-400/25 bg-amber-500/10"
+          title={`Потрачено ${spentBudget} из ${startingBudget} PTS (остаток ${remainingBudget}, макс. тир: ${maxPickCost} PTS)`}
+        >
+          <span className="summary-metric-pill__label">PTS</span>
+          <span className="summary-metric-pill__value text-amber-200">
+            {spentBudget}/{startingBudget}
+          </span>
+          <span className="text-[10px] font-semibold text-amber-200/70">
+            (ост. {remainingBudget})
+          </span>
+        </div>
+
+        <div
+          className={`summary-metric-pill font-mono ${
+            isPaused
+              ? 'border-amber-400/60 bg-amber-400/15 text-amber-100'
+              : timeExpired
+                ? 'border-rose-500/75 bg-rose-600/30 text-rose-100'
+                : lowTime
+                  ? 'border-rose-400/75 bg-rose-500/25 text-rose-100'
+                  : 'text-slate-100'
+          }`}
+          title={timeExpired ? 'Время вышло' : 'Оставшееся время'}
+        >
+          <Clock className="h-3 w-3 shrink-0 opacity-85" />
+          <span className="summary-metric-pill__value">{formatClock(player.timeRemainingMs)}</span>
+          {isPaused && <span className="font-sans text-[9px] font-bold text-amber-200">ПАУЗА</span>}
+        </div>
+
+        <div className="summary-metric-pill border-amber-400/20 bg-amber-500/[0.08]" title="Стоимость состава в монетах">
+          <Coins className="h-3 w-3 shrink-0 text-amber-300" />
+          <span className="summary-metric-pill__value font-mono text-amber-300">
+            {formatCompactCoins(totalCoinPrice)}
+          </span>
+        </div>
+
+        <div className="summary-metric-pill" title="Сыгранность по 11 игрокам (правила EA FC 27)">
+          <span className="summary-metric-pill__label">Химия</span>
+          <span className={`summary-metric-pill__value ${chemColor}`}>
+            {chemTotal}/33
+          </span>
+          {previewChemDelta !== null && previewChemDelta !== undefined && previewChemDelta !== 0 && (
+            <span
+              className={`rounded px-1 text-[9px] font-black ${
+                previewChemDelta > 0
+                  ? 'bg-emerald-500/25 text-emerald-300'
+                  : 'bg-rose-500/25 text-rose-300'
+              }`}
+            >
+              {previewChemDelta > 0 ? `+${previewChemDelta}` : previewChemDelta}
+            </span>
+          )}
+        </div>
+
+        <div className="summary-metric-pill" title="Средний OVR стартового состава">
+          <span className="summary-metric-pill__label">OVR</span>
+          <span className="summary-metric-pill__value text-white">
+            {avgOvr ? avgOvr.toFixed(2) : '—'}
+          </span>
+        </div>
+
+        <div
+          className={`summary-metric-pill ${
+            leadsGg
+              ? 'border-amber-400/50 bg-amber-400/20 text-amber-100'
+              : 'border-white/10 text-slate-200'
+          }`}
+          title="Средний позиционный GG-рейтинг стартовых 11 игроков"
+        >
+          <span className={`summary-metric-pill__label ${leadsGg ? '!text-amber-200/90' : ''}`}>
+            Ср. GG
+          </span>
+          <span className={`summary-metric-pill__value ${leadsGg ? 'text-amber-200' : 'text-amber-100/90'}`}>
+            {gg !== null ? gg.toFixed(1) : '—'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+
+  const obsWebcamBox = showObsWebcam ? (
+    <div
+      className={`summary-webcam-box draft-webcam-block ${
+        isRed ? 'border-rose-400/35' : 'border-sky-400/35'
+      }`}
+      data-summary-webcam-box={side}
+    >
+      <div className="draft-webcam-frame" data-summary-webcam={side}>
+        {/* Уголки-ориентиры для наложения камеры в OBS (1:1 как в DraftStage) */}
+        <span
+          className={`pointer-events-none absolute left-2.5 top-2.5 h-3 w-3 border-l-2 border-t-2 ${
+            isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+          }`}
+        />
+        <span
+          className={`pointer-events-none absolute right-2.5 top-2.5 h-3 w-3 border-r-2 border-t-2 ${
+            isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+          }`}
+        />
+        <span
+          className={`pointer-events-none absolute bottom-2.5 left-2.5 h-3 w-3 border-b-2 border-l-2 ${
+            isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+          }`}
+        />
+        <span
+          className={`pointer-events-none absolute bottom-2.5 right-2.5 h-3 w-3 border-b-2 border-r-2 ${
+            isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+          }`}
+        />
+
+        <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
+          <Video className="h-6 w-6 opacity-40" />
+          <span className="mt-1 text-[10px] font-bold uppercase tracking-widest opacity-50">
+            OBS CAM · 16:9
+          </span>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <section
       data-summary-side={side}
       data-formation-id={formation.id}
       className={`summary-team-card ${cardThemeClass}`}
     >
-      {/* Единая компактная шапка состава без дублирования */}
-      <div className="summary-team-header">
-        <div className="summary-team-header__top">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                isRed
-                  ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.9)]'
-                  : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
-              }`}
-            />
-            <h2 className="truncate text-sm font-extrabold text-white">{player.name}</h2>
-            <span className="shrink-0 rounded-md border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
-              {formation.name}
-            </span>
-            {isMySide && (
-              <span className="shrink-0 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
-                Вы
-              </span>
-            )}
-            <span className="hidden shrink-0 text-[10px] font-medium text-slate-400 sm:inline">
-              {usedPandora ? '11 из 12 (Пандора)' : `${filledSlotCount}/${formation.slots.length}`}
-            </span>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-1.5">
-            {isActiveTurn && (
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase ${
-                  isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
-                }`}
-              >
-                Ход
-              </span>
-            )}
-            {isStageWinner && (
-              <span className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-400/25 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-amber-100">
-                <Sparkles className="h-3 w-3 text-amber-300" />
-                +7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ
-              </span>
-            )}
-          </div>
+      {showObsWebcam ? (
+        <div
+          className={`summary-team-webcam-row ${
+            isRed ? 'summary-team-webcam-row--red' : 'summary-team-webcam-row--blue'
+          }`}
+        >
+          {isRed ? (
+            <>
+              {obsWebcamBox}
+              {teamHeader}
+            </>
+          ) : (
+            <>
+              {teamHeader}
+              {obsWebcamBox}
+            </>
+          )}
         </div>
-
-        {/* Раздельные пилюли метрик без слипания OVR и Ср. GG */}
-        <div className="summary-team-header__metrics">
-          <div
-            className="summary-metric-pill border-amber-400/25 bg-amber-500/10"
-            title={`Потрачено ${spentBudget} из ${startingBudget} PTS (остаток ${remainingBudget}, макс. тир: ${maxPickCost} PTS)`}
-          >
-            <span className="summary-metric-pill__label">PTS</span>
-            <span className="summary-metric-pill__value text-amber-200">
-              {spentBudget}/{startingBudget}
-            </span>
-            <span className="text-[10px] font-semibold text-amber-200/70">
-              (ост. {remainingBudget})
-            </span>
-          </div>
-
-          <div
-            className={`summary-metric-pill font-mono ${
-              isPaused
-                ? 'border-amber-400/60 bg-amber-400/15 text-amber-100'
-                : timeExpired
-                  ? 'border-rose-500/75 bg-rose-600/30 text-rose-100'
-                  : lowTime
-                    ? 'border-rose-400/75 bg-rose-500/25 text-rose-100'
-                    : 'text-slate-100'
-            }`}
-            title={timeExpired ? 'Время вышло' : 'Оставшееся время'}
-          >
-            <Clock className="h-3 w-3 shrink-0 opacity-85" />
-            <span className="summary-metric-pill__value">{formatClock(player.timeRemainingMs)}</span>
-            {isPaused && <span className="font-sans text-[9px] font-bold text-amber-200">ПАУЗА</span>}
-          </div>
-
-          <div className="summary-metric-pill border-amber-400/20 bg-amber-500/[0.08]" title="Стоимость состава в монетах">
-            <Coins className="h-3 w-3 shrink-0 text-amber-300" />
-            <span className="summary-metric-pill__value font-mono text-amber-300">
-              {formatCompactCoins(totalCoinPrice)}
-            </span>
-          </div>
-
-          <div className="summary-metric-pill" title="Сыгранность по 11 игрокам (правила EA FC 27)">
-            <span className="summary-metric-pill__label">Химия</span>
-            <span className={`summary-metric-pill__value ${chemColor}`}>
-              {chemTotal}/33
-            </span>
-            {previewChemDelta !== null && previewChemDelta !== undefined && previewChemDelta !== 0 && (
-              <span
-                className={`rounded px-1 text-[9px] font-black ${
-                  previewChemDelta > 0
-                    ? 'bg-emerald-500/25 text-emerald-300'
-                    : 'bg-rose-500/25 text-rose-300'
-                }`}
-              >
-                {previewChemDelta > 0 ? `+${previewChemDelta}` : previewChemDelta}
-              </span>
-            )}
-          </div>
-
-          <div className="summary-metric-pill" title="Средний OVR стартового состава">
-            <span className="summary-metric-pill__label">OVR</span>
-            <span className="summary-metric-pill__value text-white">
-              {avgOvr ? avgOvr.toFixed(2) : '—'}
-            </span>
-          </div>
-
-          <div
-            className={`summary-metric-pill ${
-              leadsGg
-                ? 'border-amber-400/50 bg-amber-400/20 text-amber-100'
-                : 'border-white/10 text-slate-200'
-            }`}
-            title="Средний позиционный GG-рейтинг стартовых 11 игроков"
-          >
-            <span className={`summary-metric-pill__label ${leadsGg ? '!text-amber-200/90' : ''}`}>
-              Ср. GG
-            </span>
-            <span className={`summary-metric-pill__value ${leadsGg ? 'text-amber-200' : 'text-amber-100/90'}`}>
-              {gg !== null ? gg.toFixed(1) : '—'}
-            </span>
-          </div>
-        </div>
-      </div>
+      ) : (
+        teamHeader
+      )}
 
       {/* Тело: Адаптивное симметричное футбольное поле + узкий слот 12-го игрока */}
       <div className="summary-pitch-body">

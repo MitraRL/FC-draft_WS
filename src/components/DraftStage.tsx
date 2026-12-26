@@ -43,6 +43,7 @@ import type {
 } from '@shared/types';
 import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
+import { loadObsWebcamsFlag, saveObsWebcamsFlag } from '../utils/obsWebcams';
 import { CardHoverTooltip } from './CardHoverTooltip';
 import { EventTape } from './EventTape';
 import { FutCard, getPositionLabel, type FutCardVisualState } from './FutCard';
@@ -50,8 +51,6 @@ import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
 import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
 import './DraftStage.css';
-
-const OBS_WEBCAMS_STORAGE_KEY = 'fc27_draft_obs_webcams';
 
 const TIER_STYLES: Record<TierCost, string> = {
   15: 'border-amber-300/55 bg-amber-500/18 text-amber-200',
@@ -78,14 +77,6 @@ function formatRoundPositions(positions: readonly Position[]): string {
   return Array.from(counts.entries())
     .map(([pos, count]) => (count > 1 ? `${count} ${pos}` : pos))
     .join(' + ');
-}
-
-function loadObsWebcamsFlag(): boolean {
-  try {
-    return window.localStorage.getItem(OBS_WEBCAMS_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
 }
 
 export interface DraftStageProps {
@@ -143,11 +134,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     soundEngine.playClick();
     setObsWebcams((prev) => {
       const next = !prev;
-      try {
-        window.localStorage.setItem(OBS_WEBCAMS_STORAGE_KEY, next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
+      saveObsWebcamsFlag(next);
       return next;
     });
   }, []);
@@ -974,7 +961,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           }`}
         >
           {obsWebcams && (
-            <div className="draft-webcam-frame">
+            <div className="draft-webcam-frame" data-draft-webcam={side}>
               {/* Уголки-ориентиры для наложения камеры в OBS */}
               <span
                 className={`pointer-events-none absolute left-2.5 top-2.5 h-3 w-3 border-l-2 border-t-2 ${

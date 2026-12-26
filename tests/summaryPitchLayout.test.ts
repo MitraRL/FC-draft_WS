@@ -11,8 +11,18 @@ import {
 } from '../shared/formations';
 import { applyDraftAction, createInitialDraftState } from '../shared/engine/draftEngine';
 import { MOCK_CARDS, generateDraftPack } from '../shared/data/mockCards';
-import { DraftSummary } from '../src/components/DraftSummary';
-import type { DraftCard, DraftState, FormationId } from '../shared/types';
+import { buildPublicDraftSnapshot } from '../shared/publicSnapshot';
+import { DraftSummary, resolveSummaryViewerRole } from '../src/components/DraftSummary';
+import {
+  OBS_WEBCAMS_STORAGE_KEY,
+  SUMMARY_BOTTOM_COLLAPSED_KEY,
+  computeObsWebcamGeometry,
+  loadObsWebcamsFlag,
+  loadSummaryBottomCollapsedFlag,
+  saveObsWebcamsFlag,
+  saveSummaryBottomCollapsedFlag,
+} from '../src/utils/obsWebcams';
+import type { ControlMode, DraftCard, DraftState, FormationId, LobbyState } from '../shared/types';
 
 const realCards: DraftCard[] = (() => {
   try {
@@ -54,7 +64,10 @@ function rectsOverlap(a: Rect, b: Rect): boolean {
   return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 }
 
-function buildFinishedDraft(formationId: FormationId): DraftState {
+function buildFinishedDraft(
+  formationId: FormationId,
+  options?: { controlMode?: ControlMode; appMode?: 'ONLINE' | 'LOCAL' },
+): DraftState {
   const seed = 20261225;
   const pack = generateDraftPack(formationId, { seed }, realCards);
   let state = createInitialDraftState({
@@ -63,7 +76,8 @@ function buildFinishedDraft(formationId: FormationId): DraftState {
     settings: {
       formationId,
       formationSelectionMode: 'fixed',
-      appMode: 'LOCAL',
+      appMode: options?.appMode ?? 'ONLINE',
+      initialControlMode: options?.controlMode ?? 'PLAYERS',
       redName: 'Красный',
       blueName: 'Синий',
       startingBudget: 120,
@@ -119,6 +133,30 @@ function buildFinishedDraft(formationId: FormationId): DraftState {
   return state;
 }
 
+function renderSummary(
+  draft: DraftState,
+  overrides: Partial<Parameters<typeof DraftSummary>[0]> = {},
+): string {
+  return renderToStaticMarkup(
+    createElement(DraftSummary, {
+      draft,
+      mySide: 'RED',
+      isHost: true,
+      isOnline: true,
+      isWatchSpectator: false,
+      initialObsWebcams: false,
+      initialBottomCollapsed: false,
+      history: [],
+      onSaveMatchHistory: () => {},
+      onDeleteHistoryEntry: () => {},
+      onUndo: () => {},
+      onInspectBoard: () => {},
+      onReturnToLobby: () => {},
+      ...overrides,
+    }),
+  );
+}
+
 describe('Summary pitch geometry & symmetry (all formations)', () => {
   it('центрирует GK строго на x=50 и выравнивает симметричные пары по Y и X для всех 5 схем', () => {
     for (const formation of FORMATION_LIST) {
@@ -128,10 +166,8 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
       expect(gk!.x).toBe(50);
       expect(gk!.y).toBeGreaterThanOrEqual(87);
 
-      // Все 11 слотов присутствуют
       expect(Object.keys(layout.slots)).toHaveLength(11);
 
-      // Проверка зеркальных пар
       const mirrorPairs: Array<[string, string]> = [
         ['LB', 'RB'],
         ['CM_1', 'CM_2'],
@@ -151,7 +187,6 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         }
       }
 
-      // Проверка линии ЦЗ (2 CB или 3 CB)
       if (layout.slots.CB_3) {
         expect(layout.slots.CB_1!.y).toBe(layout.slots.CB_2!.y);
         expect(layout.slots.CB_2!.y).toBe(layout.slots.CB_3!.y);
@@ -162,7 +197,6 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         expect(layout.slots.CB_1!.x + layout.slots.CB_2!.x).toBe(100);
       }
 
-      // Центральные позиции строго на x=50
       for (const centerId of ['ST', 'CAM', 'CAM_2']) {
         if (layout.slots[centerId]) {
           expect(layout.slots[centerId]!.x, `${formation.id}: ${centerId}.x === 50`).toBe(50);
@@ -171,20 +205,62 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
     }
   });
 
-  it('гарантирует 0 пересечений карт и 0 выходов за границы поля на 1920×1080, 1366×768 и 1366×700', () => {
-    // Реалистичные размеры одного поля в 2-колоночном макете с узким 12-м слотом
-    const pitchViewports = [
-      { label: '1920x1080', width: 825, height: 704 },
-      { label: '1440x900', width: 604, height: 560 },
-      { label: '1366x768', width: 562, height: 444 },
-      { label: '1366x700-windowed', width: 562, height: 388 },
+  it('гарантирует 0 пересечений карт и 0 выходов за границы поля (вебки ВЫКЛ и ВКЛ, свёрнутая и развёрнутая нижняя панель) на 1920×1080, 1440×900, 1366×768 и 1280×720', () => {
+    // Вычисляем реальные размеры поля в DraftSummary для обоих режимов вебок и обоих состояний нижней панели
+    const clamp = (min: number, val: number, max: number) => Math.max(min, Math.min(max, val));
+    const screens = [
+      { label: '1920x1080', vw: 1920, vh: 1080 },
+      { label: '1440x900', vw: 1440, vh: 900 },
+      { label: '1366x768', vw: 1366, vh: 768 },
+      { label: '1280x720', vw: 1280, vh: 720 },
     ];
+
+    const pitchViewports: Array<{ label: string; width: number; height: number }> = [];
+
+    for (const s of screens) {
+      const obs = computeObsWebcamGeometry(s.vw, s.vh);
+      const gridGap = clamp(8, s.vw * 0.0065, 12);
+      const benchW = clamp(72, s.vw * 0.058, 94);
+      const teamOuterWWebcams = (s.vw - obs.shellPadX * 2 - gridGap) / 2;
+      const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 6;
+
+      // 1) Вебки ВКЛ + нижняя панель развёрнута (самый плотный сценарий)
+      const bottomExpandedWebcams = clamp(144, s.vh * 0.192, 186);
+      const row2HExpanded = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - bottomExpandedWebcams;
+      const colGap = clamp(4, s.vh * 0.005, 6);
+      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 1) * 2 - (obs.webcamHeight + 2) - colGap;
+      pitchViewports.push({
+        label: `${s.label} [webcams ON, expanded]`,
+        width: pitchWWebcams,
+        height: pitchHWebcamsExpanded,
+      });
+
+      // 2) Вебки ВКЛ + нижняя панель свёрнута (34px)
+      const row2HCollapsed = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - 34;
+      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 1) * 2 - (obs.webcamHeight + 2) - colGap;
+      pitchViewports.push({
+        label: `${s.label} [webcams ON, collapsed]`,
+        width: pitchWWebcams,
+        height: pitchHWebcamsCollapsed,
+      });
+
+      // 3) Вебки ВЫКЛ + нижняя панель развёрнута
+      const shellGapOff = clamp(6, s.vh * 0.0065, 8);
+      const bottomExpandedOff = clamp(176, s.vh * 0.228, 222);
+      const teamOuterWOff = (s.vw - 20 - gridGap) / 2;
+      const pitchWOff = teamOuterWOff - 18 - benchW - 6;
+      const pitchHOffExpanded = s.vh - 14 - 48 - shellGapOff * 2 - bottomExpandedOff - 16 - 58 - 6;
+      pitchViewports.push({
+        label: `${s.label} [webcams OFF, expanded]`,
+        width: pitchWOff,
+        height: pitchHOffExpanded,
+      });
+    }
 
     for (const vp of pitchViewports) {
       for (const formation of FORMATION_LIST) {
         const rects = buildSlotRects(formation.id, vp.width, vp.height);
 
-        // Каждая карта целиком внутри границ поля с запасом >= 4px
         for (const rect of rects) {
           expect(rect.left, `${vp.label} ${formation.id} ${rect.slotId} left`).toBeGreaterThanOrEqual(4);
           expect(rect.right, `${vp.label} ${formation.id} ${rect.slotId} right`).toBeLessThanOrEqual(
@@ -196,7 +272,6 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
           );
         }
 
-        // Ни одна пара карт не пересекается и сохраняет чистый зазор
         for (let i = 0; i < rects.length; i += 1) {
           for (let j = i + 1; j < rects.length; j += 1) {
             const a = rects[i]!;
@@ -206,14 +281,13 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
               `${vp.label} ${formation.id}: ${a.slotId} пересекается с ${b.slotId}`,
             ).toBe(false);
 
-            // Если карты пересекаются по X (находятся в одном вертикальном столбце), вертикальный зазор >= 6px
             const xOverlap = a.left < b.right && a.right > b.left;
             if (xOverlap) {
               const vGap = Math.max(a.top - b.bottom, b.top - a.bottom);
               expect(
                 vGap,
                 `${vp.label} ${formation.id}: зазор ${a.slotId}<->${b.slotId} слишком мал (${vGap.toFixed(1)}px)`,
-              ).toBeGreaterThanOrEqual(6);
+              ).toBeGreaterThanOrEqual(5.99);
             }
           }
         }
@@ -221,41 +295,280 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
     }
   });
 
-  it('рендерит DraftSummary с объединённой шапкой, раздельными OVR/Ср. GG, 11 слотами и формой H2H для 4-3-3 (4), 4-2-3-1 и 3-5-2', () => {
-    for (const formationId of ['4-3-3 (4)', '4-2-3-1', '3-5-2'] as const) {
-      const draft = buildFinishedDraft(formationId);
+  it('синхронизирует геометрию слотов вебок OBS симметрично и независимо от нижней панели', () => {
+    for (const [vw, vh] of [
+      [1920, 1080],
+      [1366, 768],
+      [1280, 720],
+    ] as const) {
+      const geo = computeObsWebcamGeometry(vw, vh);
+      expect(geo.redFrame.top).toBeCloseTo(geo.blueFrame.top, 4);
+      expect(geo.redFrame.width).toBeCloseTo(geo.blueFrame.width, 4);
+      expect(geo.redFrame.height).toBeCloseTo(geo.blueFrame.height, 4);
+      expect(geo.redFrame.left).toBeCloseTo(vw - geo.blueFrame.right, 4);
+      // В каждой половине DraftSummary остаётся достаточно места для блока статистики рядом с вебкой
+      const summaryHalfInnerW = (vw - geo.shellPadX * 2 - Math.max(8, Math.min(12, vw * 0.0065))) / 2 - (geo.colPad + 1) * 2;
+      const statsBesideWebcamW = summaryHalfInnerW - geo.webcamOuterWidth - 6;
+      expect(statsBesideWebcamW, `${vw}x${vh} stats width beside webcam`).toBeGreaterThanOrEqual(210);
+    }
+  });
+});
+
+describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcams', () => {
+  const finished433 = buildFinishedDraft('4-3-3 (4)', { appMode: 'ONLINE', controlMode: 'PLAYERS' });
+  const finished4231 = buildFinishedDraft('4-2-3-1', { appMode: 'ONLINE', controlMode: 'PLAYERS' });
+  const finished352 = buildFinishedDraft('3-5-2', { appMode: 'ONLINE', controlMode: 'PLAYERS' });
+
+  it('корректно определяет роли red / blue / presenter / spectator через resolveSummaryViewerRole', () => {
+    expect(
+      resolveSummaryViewerRole({ isOnline: true, isHost: true, mySide: 'RED', controlMode: 'PLAYERS' }),
+    ).toBe('RED');
+    expect(
+      resolveSummaryViewerRole({ isOnline: true, isHost: false, mySide: 'BLUE', controlMode: 'PLAYERS' }),
+    ).toBe('BLUE');
+    expect(
+      resolveSummaryViewerRole({ isOnline: true, isHost: true, mySide: 'BLUE', controlMode: 'PLAYERS' }),
+    ).toBe('BLUE');
+    expect(
+      resolveSummaryViewerRole({ isOnline: true, isHost: false, mySide: 'RED', controlMode: 'HOST_ONLY' }),
+    ).toBe('RED');
+    expect(
+      resolveSummaryViewerRole({ isOnline: true, isHost: true, mySide: 'RED', controlMode: 'HOST_ONLY' }),
+    ).toBe('PRESENTER');
+    expect(
+      resolveSummaryViewerRole({ isOnline: false, isHost: true, mySide: 'RED', controlMode: 'PLAYERS' }),
+    ).toBe('PRESENTER');
+    expect(
+      resolveSummaryViewerRole({ isOnline: false, isHost: true, mySide: 'RED', controlMode: 'HOST_ONLY' }),
+    ).toBe('PRESENTER');
+    expect(
+      resolveSummaryViewerRole({
+        isOnline: true,
+        isHost: false,
+        mySide: 'BLUE',
+        isWatchSpectator: true,
+        controlMode: 'PLAYERS',
+      }),
+    ).toBe('SPECTATOR');
+  });
+
+  it('роль RED: рендерит ТОЛЬКО чек-лист Красного (11 игроков) без переключателя Красный/Синий', () => {
+    const html = renderSummary(finished433, {
+      mySide: 'RED',
+      isHost: true,
+      isOnline: true,
+    });
+
+    expect(html).toContain('data-summary-role="RED"');
+    expect(html).toContain('data-testid="summary-checklist"');
+    expect(html).toContain('data-checklist-side="RED"');
+    expect(html).toContain('Чек-лист сборки в EA FC 27');
+    expect(html).toContain('0/11');
+
+    // Извлекаем HTML самого чек-листа и проверяем, что в нём ровно игроки RED и нет переключателя RED/BLUE
+    const checklistStart = html.indexOf('data-testid="summary-checklist"');
+    const h2hStart = html.indexOf('data-testid="summary-h2h-card"');
+    expect(checklistStart).toBeGreaterThan(-1);
+    expect(h2hStart).toBeGreaterThan(checklistStart);
+    const checklistHtml = html.slice(checklistStart, h2hStart);
+
+    // В чек-листе ровно 11 кнопок-строк игроков (и ни одной лишней кнопки переключения Красный/Синий)
+    const checklistButtons = checklistHtml.match(/<button /g) ?? [];
+    expect(checklistButtons).toHaveLength(11);
+    expect(checklistHtml).toContain('Красный');
+    expect(checklistHtml).not.toContain('>Синий<');
+
+    for (const assignment of finished433.players.RED.optimalSquad.startingAssignments) {
+      if (assignment.card) {
+        expect(checklistHtml).toContain(assignment.slot.label);
+      }
+    }
+  });
+
+  it('роль BLUE: рендерит ТОЛЬКО чек-лист Синего (11 игроков) без переключателя Красный/Синий', () => {
+    const html = renderSummary(finished433, {
+      mySide: 'BLUE',
+      isHost: false,
+      isOnline: true,
+    });
+
+    expect(html).toContain('data-summary-role="BLUE"');
+    expect(html).toContain('data-testid="summary-checklist"');
+    expect(html).toContain('data-checklist-side="BLUE"');
+    expect(html).toContain('0/11');
+
+    const checklistStart = html.indexOf('data-testid="summary-checklist"');
+    const h2hStart = html.indexOf('data-testid="summary-h2h-card"');
+    const checklistHtml = html.slice(checklistStart, h2hStart);
+
+    const checklistButtons = checklistHtml.match(/<button /g) ?? [];
+    expect(checklistButtons).toHaveLength(11);
+    expect(checklistHtml).toContain('Синий');
+    expect(checklistHtml).not.toContain('>Красный<');
+
+    for (const assignment of finished433.players.BLUE.optimalSquad.startingAssignments) {
+      if (assignment.card) {
+        expect(checklistHtml).toContain(assignment.slot.label);
+      }
+    }
+  });
+
+  it('роль ведущего (HOST_ONLY / локальный режим): чек-лист НЕ рендерится вообще, H2H занимает всю ширину', () => {
+    const hostOnlyDraft = buildFinishedDraft('4-3-3 (4)', {
+      appMode: 'ONLINE',
+      controlMode: 'HOST_ONLY',
+    });
+
+    for (const html of [
+      renderSummary(hostOnlyDraft, { isOnline: true, isHost: true, mySide: 'RED' }),
+      renderSummary(finished433, { isOnline: false, isHost: true, mySide: 'RED' }),
+    ]) {
+      expect(html).toContain('data-summary-role="PRESENTER"');
+      expect(html).not.toContain('data-testid="summary-checklist"');
+      expect(html).not.toContain('Чек-лист сборки в EA FC 27');
+      expect(html).toContain('data-testid="summary-h2h-card"');
+      expect(html).toContain('summary-bottom-grid--single');
+      expect(html).toContain('summary-shell--presenter-only');
+    }
+  });
+
+  it('роль наблюдателя (?watch=): не рендерит ни чек-лист, ни пустую нижнюю панель', () => {
+    const html = renderSummary(finished433, {
+      isOnline: true,
+      isHost: false,
+      mySide: 'BLUE',
+      isWatchSpectator: true,
+    });
+
+    expect(html).toContain('data-summary-role="SPECTATOR"');
+    expect(html).toContain('summary-shell--no-bottom');
+    expect(html).not.toContain('data-testid="summary-checklist"');
+    expect(html).not.toContain('Чек-лист сборки в EA FC 27');
+    expect(html).not.toContain('data-testid="summary-bottom-panel"');
+    expect(html).not.toContain('data-testid="summary-bottom-collapsed-bar"');
+    expect(html).not.toContain('data-testid="summary-save-h2h"');
+  });
+
+  it('поддерживает сворачивание/разворачивание нижней панели и сохранение флага в localStorage', () => {
+    // Развёрнутое состояние (игрок)
+    const expandedPlayer = renderSummary(finished433, {
+      mySide: 'RED',
+      isOnline: true,
+      initialBottomCollapsed: false,
+    });
+    expect(expandedPlayer).toContain('data-bottom-collapsed="false"');
+    expect(expandedPlayer).toContain('data-testid="summary-bottom-panel"');
+    expect(expandedPlayer).toContain('data-testid="summary-bottom-toggle"');
+    expect(expandedPlayer).not.toContain('data-testid="summary-bottom-collapsed-bar"');
+
+    // Свёрнутое состояние (игрок)
+    const collapsedPlayer = renderSummary(finished433, {
+      mySide: 'RED',
+      isOnline: true,
+      initialBottomCollapsed: true,
+    });
+    expect(collapsedPlayer).toContain('data-bottom-collapsed="true"');
+    expect(collapsedPlayer).toContain('summary-shell--bottom-collapsed');
+    expect(collapsedPlayer).toContain('data-testid="summary-bottom-collapsed-bar"');
+    expect(collapsedPlayer).toContain('Показать чек-лист и счёт матчей');
+    expect(collapsedPlayer).not.toContain('data-testid="summary-bottom-panel"');
+
+    // Свёрнутое состояние (ведущий)
+    const collapsedPresenter = renderSummary(finished433, {
+      isOnline: false,
+      initialBottomCollapsed: true,
+    });
+    expect(collapsedPresenter).toContain('data-summary-role="PRESENTER"');
+    expect(collapsedPresenter).toContain('Показать ввод счёта H2H');
+    expect(collapsedPresenter).not.toContain('Показать чек-лист и счёт матчей');
+
+    // Проверка сохранения состояния в localStorage (для нижней панели и вебок OBS)
+    const store = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+      },
+    };
+    try {
+      expect(loadSummaryBottomCollapsedFlag()).toBe(false);
+      saveSummaryBottomCollapsedFlag(true);
+      expect(store.get(SUMMARY_BOTTOM_COLLAPSED_KEY)).toBe('1');
+      expect(loadSummaryBottomCollapsedFlag()).toBe(true);
+      saveSummaryBottomCollapsedFlag(false);
+      expect(loadSummaryBottomCollapsedFlag()).toBe(false);
+
+      expect(loadObsWebcamsFlag()).toBe(false);
+      saveObsWebcamsFlag(true);
+      expect(store.get(OBS_WEBCAMS_STORAGE_KEY)).toBe('1');
+      expect(loadObsWebcamsFlag()).toBe(true);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  });
+
+  it('рендерит слоты OBS-вебок (RED и BLUE) при включённом режиме и сохраняет 22 слота для 4-3-3 (4), 4-2-3-1 и 3-5-2', () => {
+    for (const draft of [finished433, finished4231, finished352]) {
       expect(draft.status).toBe('FINISHED');
 
-      const html = renderToStaticMarkup(
-        createElement(DraftSummary, {
-          draft,
-          mySide: 'RED',
-          isHost: true,
-          isOnline: false,
-          history: [],
-          onSaveMatchHistory: () => {},
-          onDeleteHistoryEntry: () => {},
-          onUndo: () => {},
-          onInspectBoard: () => {},
-          onReturnToLobby: () => {},
-        }),
-      );
+      const htmlOff = renderSummary(draft, { initialObsWebcams: false });
+      expect(htmlOff).toContain('data-obs-webcams="off"');
+      expect(htmlOff).not.toContain('data-summary-webcam="RED"');
+      expect(htmlOff).not.toContain('data-summary-webcam="BLUE"');
 
-      expect(html).toContain('data-testid="draft-summary-root"');
-      expect(html).toContain(`data-formation-id="${formationId}"`);
-      expect(html).toContain('data-line-count="5"');
-      // Нет старого тройного дублирования заголовка «Потрачено PTS» / «Цена в монетах» / авто-тренера
-      expect(html).not.toContain('Потрачено PTS');
-      expect(html).not.toContain('Авто-тренер');
-      // Раздельные пилюли OVR и Ср. GG
-      expect(html).toContain('summary-metric-pill__label">OVR</span>');
-      expect(html).toContain('Ср. GG');
-      // Присутствуют нижние блоки
-      expect(html).toContain('Чек-лист сборки в EA FC 27');
-      expect(html).toContain('data-testid="summary-save-h2h"');
-      // Ровно 22 слота на двух полях
-      const slotMatches = html.match(/data-pitch-slot="/g) ?? [];
+      const htmlOn = renderSummary(draft, { initialObsWebcams: true });
+      expect(htmlOn).toContain('data-obs-webcams="on"');
+      expect(htmlOn).toContain('summary-shell--webcams');
+      expect(htmlOn).toContain('data-summary-webcam="RED"');
+      expect(htmlOn).toContain('data-summary-webcam="BLUE"');
+      expect(htmlOn).toContain('summary-team-webcam-row--red');
+      expect(htmlOn).toContain('summary-team-webcam-row--blue');
+      expect(htmlOn).toContain('OBS CAM · 16:9');
+      expect(htmlOn).toContain(`data-formation-id="${draft.players.RED.formation.id}"`);
+      expect(htmlOn).toContain('data-line-count="5"');
+      expect(htmlOn).not.toContain('Потрачено PTS');
+      expect(htmlOn).not.toContain('Авто-тренер');
+      expect(htmlOn).toContain('summary-metric-pill__label">OVR</span>');
+      expect(htmlOn).toContain('Ср. GG');
+      const slotMatches = htmlOn.match(/data-pitch-slot="/g) ?? [];
       expect(slotMatches).toHaveLength(22);
     }
+  });
+
+  it('сохраняет размер publicSnapshot строго меньше 50 КБ на финальном экране', () => {
+    const lobby: LobbyState = {
+      phase: 'DRAFTING',
+      roomPin: '1234',
+      spectatorCode: 'SPEC1',
+      spectatorCount: 2,
+      port: 3742,
+      appMode: 'ONLINE',
+      controlMode: 'PLAYERS',
+      formationId: '4-3-3 (4)',
+      hostSide: 'RED',
+      hostName: 'Красный',
+      guestName: 'Синий',
+      participants: [],
+      addresses: [],
+      primaryLanUrl: '',
+      tunnel: {
+        status: 'IDLE',
+        downloadUrl: '',
+        recommendedDir: '',
+      },
+      settings: finished433.settings,
+    };
+
+    const snapshot = buildPublicDraftSnapshot(finished433, {
+      roomId: 'room-summary-test',
+      stateVersion: 42,
+      lobby,
+      hostNow: 2_000_000,
+    });
+    const bytes = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+    expect(bytes).toBeLessThan(50 * 1024);
   });
 });

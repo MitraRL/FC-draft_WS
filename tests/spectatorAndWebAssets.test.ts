@@ -386,7 +386,9 @@ describe('Онлайн веб-клиент: publicSnapshot HTTPS-ассеты (<
       }),
     );
     expect(summaryHtml).toContain('НАБЛЮДАТЕЛЬ');
-    expect(summaryHtml).toContain('Чек-лист сборки в EA FC 27');
+    expect(summaryHtml).toContain('data-summary-role="SPECTATOR"');
+    expect(summaryHtml).not.toContain('Чек-лист сборки в EA FC 27');
+    expect(summaryHtml).not.toContain('data-testid="summary-bottom-panel"');
     expect(summaryHtml).not.toMatch(/src="\/(?:shells|assets|cards)\//);
   });
 
