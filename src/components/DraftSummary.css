@@ -44,8 +44,8 @@
 @media (min-width: 1024px) {
   .summary-shell {
     grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(176px, 22.8dvh, 222px);
-    gap: clamp(6px, 0.65dvh, 8px);
-    padding: 6px 10px 8px;
+    gap: 5px;
+    padding: 5px 8px 6px;
   }
 
   /* При включённых вебках отступы и высота шапки 1:1 совпадают с DraftStage (0.00px сдвига OBS) */
@@ -121,11 +121,11 @@
 .summary-team-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   min-height: 400px;
   height: 100%;
-  padding: 6px 8px 8px;
+  padding: 5px 6px;
   border-radius: 16px;
   border: var(--obs-col-border) solid rgba(255, 255, 255, 0.09);
   background: rgba(12, 18, 34, 0.72);
@@ -139,10 +139,11 @@
     min-height: 0;
   }
 
-  /* В режиме OBS-вебок внутренние поля и рамка колонки 1:1 совпадают с .draft-player-col */
+  /* В режиме OBS-вебок верхний/боковые отступы и рамка колонки 1:1 совпадают с .draft-player-col (0.00px сдвига OBS),
+     при этом нижний отступ и зазор под вебкой сжаты ради большей высоты поля */
   .summary-shell--webcams .summary-team-card {
-    padding: var(--obs-col-pad);
-    gap: clamp(4px, 0.5dvh, 6px);
+    padding: var(--obs-col-pad) var(--obs-col-pad) 4px;
+    gap: 4px;
     border-radius: 14px;
   }
 }
@@ -194,13 +195,13 @@
   }
 }
 
-/* Единая компактная шапка состава (~48-54px) без дублирования */
+/* Единая компактная шапка состава (~46-50px) без дублирования */
 .summary-team-header {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 5px 8px;
+  gap: 3px;
+  padding: 4px 8px;
   border-radius: 11px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(6, 10, 20, 0.78);
@@ -278,8 +279,8 @@
 /* ==================== PITCH + COMPACT 12TH SLOT ==================== */
 .summary-pitch-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(72px, 5.8vw, 94px);
-  gap: 6px;
+  grid-template-columns: minmax(0, 1fr) clamp(68px, 5.2vw, 88px);
+  gap: 5px;
   flex: 1 1 0%;
   min-height: 0;
   height: 100%;
@@ -295,13 +296,17 @@
   border-radius: 13px;
   overflow: visible;
   container-type: size;
-  --summary-row-step: 0.195;
+  --summary-row-step: 0.2;
   --summary-max-cols: 4;
-  --summary-row-gap: clamp(6px, 1.4cqh, 10px);
-  /* Полный визуальный аспект карты FutCard[size="pitch"] со щитом и ромбами химии = 1.48 */
-  --summary-card-w-by-h: calc((100cqh * var(--summary-row-step) - var(--summary-row-gap)) / 1.48);
-  --summary-card-w-by-w: calc((100cqw - 24px) / var(--summary-max-cols) - 10px);
-  --summary-card-w: clamp(32px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 104px);
+  --summary-max-cqw: 0.22;
+  --summary-row-gap: clamp(2px, 0.55cqh, 5px);
+  /* Полный визуальный аспект карты FutCard[size="pitch"]: щит (1.343) + компактные ромбы химии вплотную снизу (0.082) = 1.425 */
+  --summary-card-w-by-h: calc((100cqh * var(--summary-row-step) - var(--summary-row-gap)) / 1.425);
+  --summary-card-w-by-w: min(
+    calc(100cqw * var(--summary-max-cqw)),
+    calc((100cqw - 16px) / var(--summary-max-cols) - 8px)
+  );
+  --summary-card-w: clamp(34px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 168px);
 }
 
 @media (min-width: 1024px) {
@@ -349,13 +354,38 @@
 
 .summary-pitch-slot--filled:hover {
   z-index: 45;
-  transform: translate(-50%, -50%) scale(1.22);
+  transform: translate(-50%, -50%) scale(1.16);
   filter: drop-shadow(0 10px 22px rgba(0, 0, 0, 0.75));
 }
 
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] {
   width: var(--summary-card-w);
   max-width: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Повышенная читаемость шрифтов (рейтинг, позиция, имя, 6 статов) на увеличенных картах итогового поля */
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face {
+  --fc-rating-value-size: 18.2cqw;
+  --fc-position-size: 7.9cqw;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face--special {
+  --fc-rating-value-size: 17cqw;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__name {
+  font-weight: 800;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats span {
+  font-size: 5.2cqw;
+  font-weight: 800;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats strong {
+  font-size: 8.6cqw;
+  font-weight: 850;
 }
 
 /* Скрываем рыночную капсулу под картой на итоговом поле ради единой геометрии и отсутствия наложений */
@@ -369,10 +399,21 @@
   margin-bottom: 0;
 }
 
-/* Резервируем место под ромбы сыгранности внутри bounding-box карты */
+/* Компактные ромбы сыгранности вплотную под щитом (gap ~1–2px) и точный резерв 8.2cqw под них */
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry {
+  top: 98.5%;
+  gap: 3.2cqw;
+  padding: 1.3cqw 4.2cqw;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry span {
+  width: 4.8cqw;
+  height: 4.8cqw;
+}
+
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry),
 .summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry) {
-  margin-bottom: 13.5cqw;
+  margin-bottom: 8.2cqw;
 }
 
 .summary-pitch-canvas .draft-empty-shield {
@@ -411,7 +452,7 @@
 }
 
 .summary-bench-strip .fc-card[data-card-size="pitch"] {
-  width: min(100%, 76px);
+  width: min(100%, 82px);
   max-width: none;
 }
 

@@ -373,104 +373,111 @@ export interface SummaryPitchLayout {
 
 /**
  * Полный визуальный коэффициент высоты карты FutCard[size="pitch"] относительно её ширины
- * на итоговом поле: щит (462 / 344 ≈ 1.343) + капсула ромбов сыгранности снизу (0.135) ≈ 1.48.
+ * на итоговом поле: щит (462 / 344 ≈ 1.343) + компактная капсула ромбов сыгранности
+ * вплотную под щитом (0.082) ≈ 1.425.
  */
-export const SUMMARY_PITCH_CARD_ASPECT = 1.48;
+export const SUMMARY_PITCH_CARD_ASPECT = 1.425;
+
+/** Максимальная доля ширины поля на одну карту (cqw), чтобы карты в 4- и 3-игроковых линиях не касались */
+export function getSummaryPitchMaxWidthRatio(maxCols: number): number {
+  return maxCols >= 4 ? 0.22 : 0.24;
+}
 
 /**
- * Точные симметричные раскладки для экрана итогов (`DraftSummary`),
- * гарантирующие равномерные вертикальные зазоры между всеми линиями (4 или 5)
- * и строгое совпадение Y у парных позиций (LCB/RCB, LB/RB, CM/CDM, LW/RW).
+ * Точные симметричные раскладки для экрана итогов (`DraftSummary`):
+ * равномерное распределение 5 рядов на y = [10, 30, 50, 70, 90]% (rowStep = 0.200)
+ * и 4 рядов на y = [12.5, 37.5, 62.5, 87.5]% (rowStep = 0.250),
+ * со строгим совпадением Y у парных позиций и чистыми зазорами по горизонтали и вертикали.
  */
 const SUMMARY_PITCH_PRESETS: Record<FormationId, Omit<SummaryPitchLayout, 'formationId'>> = {
   '4-2-1-3': {
     lineCount: 5,
     maxCols: 4,
-    rowStep: 0.195,
+    rowStep: 0.2,
     slots: {
-      GK: { x: 50, y: 89.5 },
-      LB: { x: 13, y: 69.5 },
-      CB_1: { x: 37, y: 70 },
-      CB_2: { x: 63, y: 70 },
-      RB: { x: 87, y: 69.5 },
+      GK: { x: 50, y: 90 },
+      LB: { x: 12.5, y: 70 },
+      CB_1: { x: 37.5, y: 70 },
+      CB_2: { x: 62.5, y: 70 },
+      RB: { x: 87.5, y: 70 },
       CDM_1: { x: 35, y: 50 },
       CDM_2: { x: 65, y: 50 },
-      CAM: { x: 50, y: 30.5 },
-      LW: { x: 17, y: 11 },
-      ST: { x: 50, y: 10.5 },
-      RW: { x: 83, y: 11 },
+      CAM: { x: 50, y: 30 },
+      LW: { x: 17, y: 10 },
+      ST: { x: 50, y: 10 },
+      RW: { x: 83, y: 10 },
     },
   },
   '4-4-2': {
     lineCount: 4,
     maxCols: 4,
-    rowStep: 0.245,
+    rowStep: 0.25,
     slots: {
-      GK: { x: 50, y: 87 },
-      LB: { x: 13, y: 62 },
-      CB_1: { x: 37, y: 62.5 },
-      CB_2: { x: 63, y: 62.5 },
-      RB: { x: 87, y: 62 },
-      LM: { x: 13, y: 37.5 },
-      CM_1: { x: 37, y: 38 },
-      CM_2: { x: 63, y: 38 },
-      RM: { x: 87, y: 37.5 },
-      ST_1: { x: 36, y: 13 },
-      ST_2: { x: 64, y: 13 },
+      GK: { x: 50, y: 87.5 },
+      LB: { x: 12.5, y: 62.5 },
+      CB_1: { x: 37.5, y: 62.5 },
+      CB_2: { x: 62.5, y: 62.5 },
+      RB: { x: 87.5, y: 62.5 },
+      LM: { x: 12.5, y: 37.5 },
+      CM_1: { x: 37.5, y: 37.5 },
+      CM_2: { x: 62.5, y: 37.5 },
+      RM: { x: 87.5, y: 37.5 },
+      ST_1: { x: 35, y: 12.5 },
+      ST_2: { x: 65, y: 12.5 },
     },
   },
   '4-3-3 (4)': {
     lineCount: 5,
     maxCols: 4,
-    rowStep: 0.195,
+    rowStep: 0.2,
     slots: {
-      GK: { x: 50, y: 89.5 },
-      LB: { x: 13, y: 69.5 },
-      CB_1: { x: 37, y: 70 },
-      CB_2: { x: 63, y: 70 },
-      RB: { x: 87, y: 69.5 },
+      GK: { x: 50, y: 90 },
+      LB: { x: 12.5, y: 70 },
+      CB_1: { x: 37.5, y: 70 },
+      CB_2: { x: 62.5, y: 70 },
+      RB: { x: 87.5, y: 70 },
       CM_1: { x: 33, y: 50 },
       CM_2: { x: 67, y: 50 },
-      CAM: { x: 50, y: 30.5 },
-      LW: { x: 17, y: 11 },
-      ST: { x: 50, y: 10.5 },
-      RW: { x: 83, y: 11 },
+      CAM: { x: 50, y: 30 },
+      LW: { x: 17, y: 10 },
+      ST: { x: 50, y: 10 },
+      RW: { x: 83, y: 10 },
     },
   },
   '4-2-3-1': {
     lineCount: 5,
     maxCols: 4,
-    rowStep: 0.195,
+    rowStep: 0.2,
     slots: {
-      GK: { x: 50, y: 89.5 },
-      LB: { x: 13, y: 69.5 },
-      CB_1: { x: 37, y: 70 },
-      CB_2: { x: 63, y: 70 },
-      RB: { x: 87, y: 69.5 },
+      GK: { x: 50, y: 90 },
+      LB: { x: 12.5, y: 70 },
+      CB_1: { x: 37.5, y: 70 },
+      CB_2: { x: 62.5, y: 70 },
+      RB: { x: 87.5, y: 70 },
       CDM_1: { x: 35, y: 50 },
       CDM_2: { x: 65, y: 50 },
-      LM: { x: 17, y: 30.5 },
-      CAM: { x: 50, y: 30.5 },
-      RM: { x: 83, y: 30.5 },
-      ST: { x: 50, y: 10.5 },
+      LM: { x: 17, y: 30 },
+      CAM: { x: 50, y: 30 },
+      RM: { x: 83, y: 30 },
+      ST: { x: 50, y: 10 },
     },
   },
   '3-5-2': {
     lineCount: 5,
     maxCols: 3,
-    rowStep: 0.195,
+    rowStep: 0.2,
     slots: {
-      GK: { x: 50, y: 89.5 },
-      CB_1: { x: 24, y: 70 },
+      GK: { x: 50, y: 90 },
+      CB_1: { x: 22, y: 70 },
       CB_2: { x: 50, y: 70 },
-      CB_3: { x: 76, y: 70 },
+      CB_3: { x: 78, y: 70 },
       CDM_1: { x: 35, y: 50 },
       CDM_2: { x: 65, y: 50 },
-      LM: { x: 14, y: 30.5 },
-      CAM: { x: 50, y: 30.5 },
-      RM: { x: 86, y: 30.5 },
-      ST_1: { x: 36, y: 10.5 },
-      ST_2: { x: 64, y: 10.5 },
+      LM: { x: 14, y: 30 },
+      CAM: { x: 50, y: 30 },
+      RM: { x: 86, y: 30 },
+      ST_1: { x: 35, y: 10 },
+      ST_2: { x: 65, y: 10 },
     },
   },
 };
@@ -501,8 +508,8 @@ export function getSummaryPitchLayout(formationInput: FormationPreset | Formatio
     }
   }
   const lineCount = Math.max(1, lines.length);
-  const topY = lineCount >= 5 ? 10.5 : 13;
-  const bottomY = lineCount >= 5 ? 89.5 : 87.5;
+  const topY = lineCount >= 5 ? 10 : 12.5;
+  const bottomY = lineCount >= 5 ? 90 : 87.5;
   const stepPct = lineCount > 1 ? (bottomY - topY) / (lineCount - 1) : 0;
   const slots: Record<string, SummaryPitchSlotCoord> = {};
   let maxCols = 1;
@@ -525,17 +532,22 @@ export function getSummaryPitchLayout(formationInput: FormationPreset | Formatio
 
 /**
  * Чистый расчёт габаритов карты на итоговом поле (идентичен CSS container-query формуле в DraftSummary.css).
- * Гарантирует чистый вертикальный зазор `6–10px` между всеми линиями и отсутствие наложений.
+ * Масштабирует щит до ~18.2–18.4cqh (5 рядов) и ~22.9–23.1cqh (4 ряда) без искусственного потолка 104px,
+ * ограничивая ширину через cqw (<=22% при 4 слотах, <=24% при 3) для 0 пересечений и полного вписывания в поле.
  */
 export function computeSummaryPitchCardSize(
   pitchWidth: number,
   pitchHeight: number,
   layout: Pick<SummaryPitchLayout, 'rowStep' | 'maxCols'>,
 ): { width: number; height: number } {
-  const rowGap = Math.max(6, Math.min(10, pitchHeight * 0.014));
+  const rowGap = Math.max(2, Math.min(5, pitchHeight * 0.0055));
   const widthByHeight = (pitchHeight * layout.rowStep - rowGap) / SUMMARY_PITCH_CARD_ASPECT;
-  const widthByWidth = (pitchWidth - 24) / Math.max(1, layout.maxCols) - 10;
-  const width = Math.max(32, Math.min(104, Math.min(widthByHeight, widthByWidth)));
+  const maxCqw = getSummaryPitchMaxWidthRatio(layout.maxCols);
+  const widthByWidth = Math.min(
+    pitchWidth * maxCqw,
+    (pitchWidth - 16) / Math.max(1, layout.maxCols) - 8,
+  );
+  const width = Math.max(34, Math.min(168, Math.min(widthByHeight, widthByWidth)));
   const height = width * SUMMARY_PITCH_CARD_ASPECT;
   return { width, height };
 }

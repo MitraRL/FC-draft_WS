@@ -1,6 +1,6 @@
 import { averageGg } from '@shared/engine/averageGg';
 import { isCardInSlotPosition } from '@shared/engine/chemistryEngine';
-import { getSummaryPitchLayout } from '@shared/formations';
+import { getSummaryPitchLayout, getSummaryPitchMaxWidthRatio } from '@shared/formations';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeftRight, Clock, Coins, Sparkles, Video } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
@@ -457,6 +457,7 @@ export function TacticalPitch({
   const pitchCanvasStyle = {
     '--summary-row-step': summaryLayout.rowStep,
     '--summary-max-cols': summaryLayout.maxCols,
+    '--summary-max-cqw': getSummaryPitchMaxWidthRatio(summaryLayout.maxCols),
   } as CSSProperties;
 
   const teamHeader = (

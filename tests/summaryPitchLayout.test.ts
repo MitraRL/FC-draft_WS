@@ -205,9 +205,9 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
     }
   });
 
-  it('гарантирует 0 пересечений карт и 0 выходов за границы поля (вебки ВЫКЛ и ВКЛ, свёрнутая и развёрнутая нижняя панель) на 1920×1080, 1440×900, 1366×768 и 1280×720', () => {
-    // Вычисляем реальные размеры поля в DraftSummary для обоих режимов вебок и обоих состояний нижней панели
+  it('гарантирует 0 пересечений карт (включая ромбы химии) и 0 выходов за границы поля в режимах Вебки ВКЛ/ВЫКЛ × Низ свёрнут/развёрнут на 1920×1080, 1440×900, 1366×768 и 1280×720', () => {
     const clamp = (min: number, val: number, max: number) => Math.max(min, Math.min(max, val));
+    const SHIELD_ASPECT = 462 / 344;
     const screens = [
       { label: '1920x1080', vw: 1920, vh: 1080 },
       { label: '1440x900', vw: 1440, vh: 900 },
@@ -215,63 +215,104 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
       { label: '1280x720', vw: 1280, vh: 720 },
     ];
 
-    const pitchViewports: Array<{ label: string; width: number; height: number }> = [];
+    const pitchViewports: Array<{
+      label: string;
+      width: number;
+      height: number;
+      screen: string;
+      mode: 'ON-exp' | 'ON-col' | 'OFF-exp' | 'OFF-col';
+    }> = [];
 
     for (const s of screens) {
       const obs = computeObsWebcamGeometry(s.vw, s.vh);
       const gridGap = clamp(8, s.vw * 0.0065, 12);
-      const benchW = clamp(72, s.vw * 0.058, 94);
+      const benchW = clamp(68, s.vw * 0.052, 88);
       const teamOuterWWebcams = (s.vw - obs.shellPadX * 2 - gridGap) / 2;
-      const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 6;
+      const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 5;
 
       // 1) Вебки ВКЛ + нижняя панель развёрнута (самый плотный сценарий)
       const bottomExpandedWebcams = clamp(144, s.vh * 0.192, 186);
       const row2HExpanded = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - bottomExpandedWebcams;
-      const colGap = clamp(4, s.vh * 0.005, 6);
-      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 1) * 2 - (obs.webcamHeight + 2) - colGap;
+      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 4 + 2) - (obs.webcamHeight + 2) - 4;
       pitchViewports.push({
         label: `${s.label} [webcams ON, expanded]`,
+        screen: s.label,
+        mode: 'ON-exp',
         width: pitchWWebcams,
         height: pitchHWebcamsExpanded,
       });
 
       // 2) Вебки ВКЛ + нижняя панель свёрнута (34px)
       const row2HCollapsed = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - 34;
-      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 1) * 2 - (obs.webcamHeight + 2) - colGap;
+      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 4 + 2) - (obs.webcamHeight + 2) - 4;
       pitchViewports.push({
         label: `${s.label} [webcams ON, collapsed]`,
+        screen: s.label,
+        mode: 'ON-col',
         width: pitchWWebcams,
         height: pitchHWebcamsCollapsed,
       });
 
       // 3) Вебки ВЫКЛ + нижняя панель развёрнута
-      const shellGapOff = clamp(6, s.vh * 0.0065, 8);
       const bottomExpandedOff = clamp(176, s.vh * 0.228, 222);
-      const teamOuterWOff = (s.vw - 20 - gridGap) / 2;
-      const pitchWOff = teamOuterWOff - 18 - benchW - 6;
-      const pitchHOffExpanded = s.vh - 14 - 48 - shellGapOff * 2 - bottomExpandedOff - 16 - 58 - 6;
+      const teamOuterWOff = (s.vw - 16 - gridGap) / 2;
+      const pitchWOff = teamOuterWOff - 14 - benchW - 5;
+      const pitchHOffExpanded = s.vh - 11 - 48 - 10 - bottomExpandedOff - 12 - 52 - 4;
       pitchViewports.push({
         label: `${s.label} [webcams OFF, expanded]`,
+        screen: s.label,
+        mode: 'OFF-exp',
         width: pitchWOff,
         height: pitchHOffExpanded,
+      });
+
+      // 4) Вебки ВЫКЛ + нижняя панель свёрнута (34px)
+      const pitchHOffCollapsed = s.vh - 11 - 48 - 10 - 34 - 12 - 52 - 4;
+      pitchViewports.push({
+        label: `${s.label} [webcams OFF, collapsed]`,
+        screen: s.label,
+        mode: 'OFF-col',
+        width: pitchWOff,
+        height: pitchHOffCollapsed,
       });
     }
 
     for (const vp of pitchViewports) {
       for (const formation of FORMATION_LIST) {
+        const layout = getSummaryPitchLayout(formation);
+        const size = computeSummaryPitchCardSize(vp.width, vp.height, layout);
         const rects = buildSlotRects(formation.id, vp.width, vp.height);
 
+        // Целевые доли высоты щита: ~18.2–18.8cqh для 5 рядов и ~22.5–23.5cqh для 4 рядов
+        const shieldCqhPct = ((size.width * SHIELD_ASPECT) / vp.height) * 100;
+        if (layout.lineCount === 5) {
+          expect(shieldCqhPct, `${vp.label} ${formation.id} 5-row shieldCqh`).toBeGreaterThanOrEqual(18.2);
+          expect(shieldCqhPct, `${vp.label} ${formation.id} 5-row shieldCqh`).toBeLessThanOrEqual(18.8);
+        } else {
+          expect(shieldCqhPct, `${vp.label} ${formation.id} 4-row shieldCqh`).toBeGreaterThanOrEqual(22.5);
+          expect(shieldCqhPct, `${vp.label} ${formation.id} 4-row shieldCqh`).toBeLessThanOrEqual(23.5);
+        }
+
+        // Убран старый потолок 104px при свёрнутом низе на 1920×1080 (вебки ВЫКЛ)
+        if (vp.screen === '1920x1080' && vp.mode === 'OFF-col') {
+          expect(size.width, `${vp.label} ${formation.id} uncapped width`).toBeGreaterThan(
+            layout.lineCount === 4 ? 145 : 118,
+          );
+        }
+
+        // Все 11 карточек целиком внутри границ поля без обрезки
         for (const rect of rects) {
           expect(rect.left, `${vp.label} ${formation.id} ${rect.slotId} left`).toBeGreaterThanOrEqual(4);
           expect(rect.right, `${vp.label} ${formation.id} ${rect.slotId} right`).toBeLessThanOrEqual(
             vp.width - 4,
           );
-          expect(rect.top, `${vp.label} ${formation.id} ${rect.slotId} top`).toBeGreaterThanOrEqual(4);
+          expect(rect.top, `${vp.label} ${formation.id} ${rect.slotId} top`).toBeGreaterThanOrEqual(0.99);
           expect(rect.bottom, `${vp.label} ${formation.id} ${rect.slotId} bottom`).toBeLessThanOrEqual(
-            vp.height - 4,
+            vp.height - 0.99,
           );
         }
 
+        // 0 пересечений между карточками (включая точки сыгранности) + чистый зазор по вертикали и горизонтали
         for (let i = 0; i < rects.length; i += 1) {
           for (let j = i + 1; j < rects.length; j += 1) {
             const a = rects[i]!;
@@ -286,10 +327,35 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
               const vGap = Math.max(a.top - b.bottom, b.top - a.bottom);
               expect(
                 vGap,
-                `${vp.label} ${formation.id}: зазор ${a.slotId}<->${b.slotId} слишком мал (${vGap.toFixed(1)}px)`,
-              ).toBeGreaterThanOrEqual(5.99);
+                `${vp.label} ${formation.id}: верт. зазор ${a.slotId}<->${b.slotId} слишком мал (${vGap.toFixed(1)}px)`,
+              ).toBeGreaterThanOrEqual(1.99);
+            }
+
+            const yOverlap = a.top < b.bottom && a.bottom > b.top;
+            if (yOverlap) {
+              const hGap = Math.max(a.left - b.right, b.left - a.right);
+              expect(
+                hGap,
+                `${vp.label} ${formation.id}: гориз. зазор ${a.slotId}<->${b.slotId} слишком мал (${hGap.toFixed(1)}px)`,
+              ).toBeGreaterThanOrEqual(8);
             }
           }
+        }
+      }
+    }
+
+    // При сворачивании нижней панели карточки строго увеличиваются на обоих режимах вебок
+    for (const screen of ['1920x1080', '1366x768'] as const) {
+      for (const prefix of ['ON', 'OFF'] as const) {
+        const expVp = pitchViewports.find((v) => v.screen === screen && v.mode === `${prefix}-exp`)!;
+        const colVp = pitchViewports.find((v) => v.screen === screen && v.mode === `${prefix}-col`)!;
+        for (const formation of FORMATION_LIST) {
+          const layout = getSummaryPitchLayout(formation);
+          const expSize = computeSummaryPitchCardSize(expVp.width, expVp.height, layout);
+          const colSize = computeSummaryPitchCardSize(colVp.width, colVp.height, layout);
+          expect(colSize.width, `${screen} ${prefix} ${formation.id} collapsed > expanded`).toBeGreaterThan(
+            expSize.width * 1.15,
+          );
         }
       }
     }
