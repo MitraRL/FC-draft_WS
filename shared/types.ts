@@ -1066,6 +1066,10 @@ export interface CloudRoomLinks {
 /** Авторитарное состояние комнаты в лобби и во время партии */
 export interface LobbyState {
   phase: 'LOBBY' | 'DRAFTING';
+  /** Публичный код облачной комнаты (например, VETO1234), безопасен для отображения гостю и зрителям */
+  roomId?: string;
+  /** Короткий Build ID хоста для детекции рассинхрона версий с GitHub Pages */
+  hostBuildId?: string;
   roomPin: string;
   spectatorCode?: string;
   spectatorCount?: number;

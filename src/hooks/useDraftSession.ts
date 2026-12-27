@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
+import { getClientBuildId, isBuildVersionMismatch } from '@shared/buildInfo';
 import {
   CloudClientTransport,
   CloudHostTransport,
@@ -9,6 +10,8 @@ import {
   isCloudSupabaseConfigured,
   parseCloudUrlParams,
   resolveCloudOnlineConfig,
+  type CloudChannelSocketStatus,
+  type CloudDiagnosticsSnapshot,
   type GuestAllowedDraftAction,
 } from '@shared/cloudRealtime';
 import {
@@ -195,6 +198,12 @@ export interface DraftSessionController {
   isBusy: boolean;
   commandPending?: boolean;
   requestSync?: () => void;
+  clientBuildId?: string;
+  hostBuildId?: string | null;
+  isBuildMismatch?: boolean;
+  cloudChannelStatus?: CloudChannelSocketStatus;
+  cloudRoomCode?: string | null;
+  getDiagnosticsReport?: () => string;
 
   isHost: boolean;
   isWatchSpectator: boolean;
@@ -307,7 +316,44 @@ export function useDraftSession(
   );
 
   const [commandPending, setCommandPending] = useState(false);
+  const [cloudChannelStatus, setCloudChannelStatus] = useState<CloudChannelSocketStatus>('IDLE');
+  const [cloudRoomCode, setCloudRoomCode] = useState<string | null>(() =>
+    !isElectron && parsedCloudUrl.role !== 'none' ? parsedCloudUrl.roomId : null,
+  );
+  const [hostBuildId, setHostBuildId] = useState<string | null>(null);
+  const clientBuildId = useMemo(() => getClientBuildId(), []);
+  const isBuildMismatch = useMemo(
+    () => isBuildVersionMismatch(hostBuildId, clientBuildId),
+    [clientBuildId, hostBuildId],
+  );
+  const cloudDiagnosticsRef = useRef<CloudDiagnosticsSnapshot | null>(null);
   const requestSync = useCallback(() => cloudClientRef.current?.requestSync(), []);
+  const getDiagnosticsReport = useCallback((): string => {
+    const live =
+      cloudClientRef.current?.getDiagnostics() ??
+      cloudHostRef.current?.transport.getDiagnostics() ??
+      cloudDiagnosticsRef.current;
+    const payload = live
+      ? {
+          ...live,
+          errorMessage,
+          phase,
+          connectionStatus,
+        }
+      : {
+          buildId: clientBuildId,
+          hostBuildId,
+          role: identityRef.current?.role?.toLowerCase() ?? 'unknown',
+          roomCode: cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—',
+          channelStatus: cloudChannelStatus,
+          lastAction: null,
+          lastSendResult: '—',
+          lastRejectReason: errorMessage,
+          lastSnapshotRev: draftRef.current?.stateVersion ?? -1,
+          last10Logs: [],
+        };
+    return JSON.stringify(payload, null, 2);
+  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, connectionStatus, errorMessage, hostBuildId, phase]);
   const [identity, setIdentity] = useState<SessionIdentity | null>(null);
   const [lobby, setLobby] = useState<LobbyState | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -713,6 +759,9 @@ export function useDraftSession(
       setCommandPending(false);
 
       const normalizedRoomId = options.roomId.trim().toUpperCase();
+      setCloudRoomCode(normalizedRoomId);
+      setCloudChannelStatus('JOINING');
+      setHostBuildId(null);
       const clientId = getOrCreateClientId();
       if (options.role === 'spectator') {
         const specIdentity: SessionIdentity = {
@@ -746,7 +795,15 @@ export function useDraftSession(
         clientId,
         pin: options.pin,
         playerName: options.playerName,
+        clientBuildId,
         callbacks: {
+          onDiagnosticsChanged: (diag) => {
+            if (cloudConnectSeqRef.current !== connectSeq) return;
+            cloudDiagnosticsRef.current = diag;
+            setCloudChannelStatus(diag.channelStatus);
+            setCloudRoomCode(diag.roomCode);
+            if (diag.hostBuildId) setHostBuildId(diag.hostBuildId);
+          },
           onStatusChanged: (status, err) => {
             if (cloudConnectSeqRef.current !== connectSeq) return;
             setConnectionStatus(status);
@@ -794,6 +851,12 @@ export function useDraftSession(
               return;
             }
 
+            if (publicSnap.hostBuildId) {
+              setHostBuildId(publicSnap.hostBuildId);
+            }
+            if (publicSnap.roomId) {
+              setCloudRoomCode(publicSnap.roomId);
+            }
             if (publicSnap.stateVersion !== lastReceivedRevision) {
               setErrorMessage(null);
               lastReceivedRevision = publicSnap.stateVersion;
@@ -1208,6 +1271,8 @@ export function useDraftSession(
 
         const initialLobby: LobbyState = {
           phase: 'LOBBY',
+          roomId,
+          hostBuildId: clientBuildId,
           roomPin: roomId,
           spectatorCount: 0,
           transportMode: 'CLOUD',
@@ -1252,18 +1317,29 @@ export function useDraftSession(
           role: 'HOST',
         };
 
+        setCloudRoomCode(roomId);
+        setCloudChannelStatus('JOINING');
+        setHostBuildId(clientBuildId);
+
         const transport = new CloudHostTransport({
           config: cfg,
           roomId,
           playerPin,
           hostName: cleanHostName,
           hostClientId,
+          hostBuildId: clientBuildId,
           callbacks: {
+            onDiagnosticsChanged: (diag) => {
+              cloudDiagnosticsRef.current = diag;
+              setCloudChannelStatus(diag.channelStatus);
+              setCloudRoomCode(diag.roomCode);
+            },
             buildSnapshot: (hostNow) => {
               const rt = cloudHostRef.current;
               const activeLobby = rt?.lobbyState ?? initialLobby;
               return buildPublicDraftSnapshot(rt?.draftState ?? null, {
                 roomId,
+                hostBuildId: clientBuildId,
                 phase: activeLobby.phase,
                 stateVersion: rt?.stateVersion ?? 1,
                 spectatorCount: activeLobby.spectatorCount ?? 0,
@@ -1343,24 +1419,73 @@ export function useDraftSession(
               }
               commitCloudHostUpdate(true, true);
             },
-            onPlayerReady: ({ clientId, ready }) => {
+            onPlayerReady: ({ clientId, ready, name }) => {
               const rt = cloudHostRef.current;
               if (!rt || rt.lobbyState.phase !== 'LOBBY') return 'Лобби уже закрыто.';
-              const guest = rt.lobbyState.participants.find(
+              let guest = rt.lobbyState.participants.find(
                 (p) => p.role === 'GUEST' && p.clientId === clientId,
               );
-              if (!guest) return 'Гость не зарегистрирован. Повторите вход.';
+              // PIN уже проверен авторизацией хоста: если player_join потерялся или clientId обновился, авто-регистрируем гостя
+              if (!guest) {
+                const guestSide = getOppositeSide(rt.lobbyState.hostSide);
+                const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+                const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
+                if (existingGuest) {
+                  existingGuest.clientId = clientId;
+                  existingGuest.name = guestName;
+                  existingGuest.side = guestSide;
+                  existingGuest.connected = true;
+                  guest = existingGuest;
+                } else {
+                  guest = {
+                    clientId,
+                    socketId: 'cloud-guest',
+                    name: guestName,
+                    role: 'GUEST',
+                    side: guestSide,
+                    ready: false,
+                    connected: true,
+                    connectedAt: new Date().toISOString(),
+                  };
+                  rt.lobbyState.participants.push(guest);
+                }
+                rt.lobbyState.guestName = guestName;
+              }
               guest.ready = ready;
               guest.connected = true;
               commitCloudHostUpdate(true, false);
             },
-            onPlayerAction: ({ clientId, action }) => {
+            onPlayerAction: ({ clientId, action, name }) => {
               const rt = cloudHostRef.current;
               if (!rt || rt.lobbyState.phase !== 'DRAFTING' || !rt.draftState) return 'Матч ещё не начался.';
-              const guest = rt.lobbyState.participants.find(
+              let guest = rt.lobbyState.participants.find(
                 (p) => p.role === 'GUEST' && p.clientId === clientId,
               );
-              if (!guest) return 'Гость не зарегистрирован. Повторите вход.';
+              if (!guest) {
+                const guestSide = getOppositeSide(rt.lobbyState.hostSide);
+                const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+                const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
+                if (existingGuest) {
+                  existingGuest.clientId = clientId;
+                  existingGuest.name = guestName;
+                  existingGuest.side = guestSide;
+                  existingGuest.connected = true;
+                  guest = existingGuest;
+                } else {
+                  guest = {
+                    clientId,
+                    socketId: 'cloud-guest',
+                    name: guestName,
+                    role: 'GUEST',
+                    side: guestSide,
+                    ready: true,
+                    connected: true,
+                    connectedAt: new Date().toISOString(),
+                  };
+                  rt.lobbyState.participants.push(guest);
+                }
+                rt.lobbyState.guestName = guestName;
+              }
               const hadRoundsBefore = rt.draftState.rounds.length > 0;
               const applyOptions =
                 rt.draftState.status === 'FORMATION_VETO'
@@ -2167,6 +2292,12 @@ export function useDraftSession(
     isBusy,
     commandPending,
     requestSync,
+    clientBuildId,
+    hostBuildId,
+    isBuildMismatch,
+    cloudChannelStatus,
+    cloudRoomCode,
+    getDiagnosticsReport,
     isHost,
     isWatchSpectator,
     spectatorCount,

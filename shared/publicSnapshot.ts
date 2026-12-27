@@ -1,3 +1,4 @@
+import { getClientBuildId } from './buildInfo';
 import { sortRoundCardsByTierGoalkeepersFirst } from './cardOrder';
 import { getCardChemistryType } from './engine/chemistryEngine';
 import {
@@ -158,9 +159,15 @@ export interface PublicActiveDraftSnapshot {
 export interface PublicDraftSnapshot {
   version: 1;
   roomId: string;
+  /** Короткий Build ID сборки хоста (для детекции устаревшего кэша веб-клиента) */
+  hostBuildId?: string;
   phase: 'LOBBY' | 'DRAFTING';
   stateVersion: number;
+  /** Последний обработанный actionId гостя (совместимо со старым полем lastActionId) */
   lastActionId?: string;
+  lastProcessedActionId?: string;
+  /** Последние несколько обработанных actionId гостя (защита от перезаписи при быстрых апдейтах) */
+  recentProcessedActionIds?: string[];
   hostNow: number;
   spectatorCount: number;
   lastEventToast: PublicEventToast | null;
@@ -170,8 +177,11 @@ export interface PublicDraftSnapshot {
 
 export interface BuildPublicSnapshotOptions {
   roomId?: string;
+  hostBuildId?: string;
   phase?: 'LOBBY' | 'DRAFTING';
   stateVersion?: number;
+  lastProcessedActionId?: string;
+  recentProcessedActionIds?: readonly string[];
   spectatorCount?: number;
   hostNow?: number;
   lobby?: {
@@ -545,12 +555,30 @@ export function buildPublicDraftSnapshot(
         settings: sanitizePublicSettings(fallbackSettings),
       };
 
+  const resolvedHostBuildId = (options.hostBuildId ?? getClientBuildId()).trim();
+  const buildIdField = resolvedHostBuildId && resolvedHostBuildId !== 'dev'
+    ? { hostBuildId: resolvedHostBuildId }
+    : {};
+  const actionMetaFields = {
+    ...(options.lastProcessedActionId
+      ? {
+          lastActionId: options.lastProcessedActionId,
+          lastProcessedActionId: options.lastProcessedActionId,
+        }
+      : {}),
+    ...(options.recentProcessedActionIds && options.recentProcessedActionIds.length > 0
+      ? { recentProcessedActionIds: options.recentProcessedActionIds.slice(-6) }
+      : {}),
+  };
+
   if (!draft) {
     return {
       version: 1,
       roomId,
+      ...buildIdField,
       phase,
       stateVersion,
+      ...actionMetaFields,
       hostNow,
       spectatorCount,
       lastEventToast: options.lastEventToast ?? null,
@@ -678,8 +706,10 @@ export function buildPublicDraftSnapshot(
   return {
     version: 1,
     roomId,
+    ...buildIdField,
     phase,
     stateVersion,
+    ...actionMetaFields,
     hostNow,
     spectatorCount,
     lastEventToast: derivedToast,
@@ -755,6 +785,8 @@ export function hydratePublicSnapshotToRoomSnapshot(
 
   const lobby: LobbyState = {
     phase: snapshot.draft ? 'DRAFTING' : 'LOBBY',
+    roomId: snapshot.roomId || undefined,
+    hostBuildId: snapshot.hostBuildId,
     roomPin: '',
     spectatorCount: Math.max(0, Math.floor(snapshot.spectatorCount ?? 0)),
     transportMode: 'CLOUD',

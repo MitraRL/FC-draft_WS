@@ -41,6 +41,7 @@ import type {
   Position,
   TierCost,
 } from '@shared/types';
+import { getClientBuildId } from '@shared/buildInfo';
 import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
 import { loadObsWebcamsFlag, saveObsWebcamsFlag } from '../utils/obsWebcams';
@@ -49,6 +50,7 @@ import { EventTape } from './EventTape';
 import { FutCard, getPositionLabel, type FutCardVisualState } from './FutCard';
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
+import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
 import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
 import './DraftStage.css';
 
@@ -1461,11 +1463,26 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         </main>
       </div>
 
+      {/* Предупреждение о несовпадении версий сайта и хоста */}
+      {session.isBuildMismatch && (
+        <div className="fixed left-1/2 top-14 z-40 max-w-[92vw] -translate-x-1/2 shadow-2xl">
+          <BuildMismatchBanner
+            isBuildMismatch={session.isBuildMismatch}
+            hostBuildId={session.hostBuildId}
+            clientBuildId={session.clientBuildId ?? getClientBuildId()}
+            compact
+          />
+        </div>
+      )}
+
       {/* Плавающий тост ошибок / мягких подсказок */}
       {(session.errorMessage || softHint) && (
-        <div className="fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-400/45 bg-slate-950/95 px-4 py-2 text-xs font-semibold text-amber-100 shadow-2xl backdrop-blur-xl">
+        <div className="fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 flex-wrap items-center gap-2.5 rounded-xl border border-rose-400/45 bg-slate-950/95 px-4 py-2 text-xs font-semibold text-rose-100 shadow-2xl backdrop-blur-xl">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
           <span>{session.errorMessage ?? softHint}</span>
+          {session.errorMessage && (
+            <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+          )}
           <button
             type="button"
             onClick={() => {

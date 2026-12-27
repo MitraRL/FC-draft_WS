@@ -22,6 +22,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { getClientBuildId } from '@shared/buildInfo';
 import { generateDraftPack } from '@shared/data/mockCards';
 import {
   evaluateLeaguePool,
@@ -52,6 +53,7 @@ import {
 import type { DraftSessionController } from '../hooks/useDraftSession';
 import { LeagueFilterPanel } from './LeagueFilterPanel';
 import { PaceFilterPanel } from './PaceFilterPanel';
+import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
 
 const STORAGE_HOST_NAME = 'fc27_draft_host_name';
 const STORAGE_GUEST_NAME = 'fc27_draft_guest_name';
@@ -563,8 +565,9 @@ export function LobbyScreen({
           </div>
 
           {session.errorMessage && (
-            <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
-              {session.errorMessage}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
+              <span className="break-words">{session.errorMessage}</span>
+              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
             </div>
           )}
 
@@ -899,10 +902,39 @@ export function LobbyScreen({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-slate-950/70 px-3 py-1.5 text-xs font-semibold text-slate-200">
+              <span
+                data-testid="lobby-channel-pill"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-slate-950/70 px-3 py-1.5 text-xs font-semibold text-slate-200"
+              >
                 <Shield className="h-3.5 w-3.5 text-emerald-400" />
                 {lobby.transportMode === 'CLOUD' ? 'Канал:' : 'PIN:'}{' '}
-                <span className="font-mono text-sm tracking-widest text-white">{lobby.roomPin}</span>
+                <span className="font-mono text-sm tracking-widest text-white">
+                  {lobby.transportMode === 'CLOUD'
+                    ? (lobby.roomId || lobby.cloudLinks?.roomId || session.cloudRoomCode || lobby.roomPin || '—')
+                    : lobby.roomPin}
+                </span>
+                {lobby.transportMode === 'CLOUD' && session.cloudChannelStatus && session.cloudChannelStatus !== 'IDLE' && (
+                  <span
+                    data-testid="lobby-channel-status"
+                    className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                      session.cloudChannelStatus === 'SUBSCRIBED'
+                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                        : session.cloudChannelStatus === 'JOINING' || session.cloudChannelStatus === 'CONNECTING'
+                          ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                          : 'border-rose-400/45 bg-rose-500/20 text-rose-200'
+                    }`}
+                  >
+                    {session.cloudChannelStatus}
+                  </span>
+                )}
+              </span>
+
+              <span
+                data-testid="build-id-badge"
+                className="rounded-lg border border-white/10 bg-slate-950/60 px-2 py-1 font-mono text-[10px] font-semibold text-slate-400"
+                title="Идентификатор текущей сборки"
+              >
+                build {session.clientBuildId ?? getClientBuildId()}
               </span>
 
               <span
@@ -951,20 +983,29 @@ export function LobbyScreen({
             </div>
           </header>
 
+          <BuildMismatchBanner
+            isBuildMismatch={session.isBuildMismatch}
+            hostBuildId={session.hostBuildId}
+            clientBuildId={session.clientBuildId ?? getClientBuildId()}
+          />
+
           {session.errorMessage && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm text-rose-100 backdrop-blur-xl">
-              <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm text-rose-100 backdrop-blur-xl">
+              <div className="flex min-w-0 items-center gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
-                <span>{session.errorMessage}</span>
+                <span className="break-words">{session.errorMessage}</span>
               </div>
-              <button
-                type="button"
-                onClick={session.clearError}
-                className="rounded-lg p-1 text-rose-200 hover:bg-white/10"
-                aria-label="Закрыть ошибку"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex shrink-0 items-center gap-2">
+                <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} />
+                <button
+                  type="button"
+                  onClick={session.clearError}
+                  className="rounded-lg p-1 text-rose-200 hover:bg-white/10"
+                  aria-label="Закрыть ошибку"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -1752,8 +1793,9 @@ export function LobbyScreen({
           </div>
 
           {session.errorMessage && (
-            <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
-              {session.errorMessage}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
+              <span className="break-words">{session.errorMessage}</span>
+              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
             </div>
           )}
 
@@ -1841,6 +1883,13 @@ export function LobbyScreen({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <span
+              data-testid="build-id-badge"
+              className="rounded-xl border border-white/10 bg-slate-950/60 px-2.5 py-2 font-mono text-[11px] font-semibold text-slate-400"
+              title="Идентификатор текущей сборки"
+            >
+              build {session.clientBuildId ?? getClientBuildId()}
+            </span>
             <span className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-300 backdrop-blur-xl">
               База: <strong className="text-emerald-300">{cardDatabase.length} карт 75+</strong> · Бюджеты:{' '}
               <strong className="text-rose-300">{redStartPts}</strong> /{' '}
@@ -1866,19 +1915,22 @@ export function LobbyScreen({
         </header>
 
         {session.errorMessage && (
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm text-rose-100 backdrop-blur-xl">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm text-rose-100 backdrop-blur-xl">
+            <div className="flex min-w-0 items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
-              <span>{session.errorMessage}</span>
+              <span className="break-words">{session.errorMessage}</span>
             </div>
-            <button
-              type="button"
-              onClick={session.clearError}
-              className="rounded-lg p-1 text-rose-200 hover:bg-white/10"
-              aria-label="Закрыть ошибку"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} />
+              <button
+                type="button"
+                onClick={session.clearError}
+                className="rounded-lg p-1 text-rose-200 hover:bg-white/10"
+                aria-label="Закрыть ошибку"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         )}
 

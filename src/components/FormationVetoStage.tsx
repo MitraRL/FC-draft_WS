@@ -18,8 +18,10 @@ import {
 } from 'lucide-react';
 import { FORMATIONS, getFormationLineSummary } from '@shared/formations';
 import type { FormationId, FormationPreset, PlayerSide, Position } from '@shared/types';
+import { getClientBuildId } from '@shared/buildInfo';
 import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
+import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
 import { getPositionLabel } from './FutCard';
 import './FormationVetoStage.css';
 
@@ -670,7 +672,22 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               )
             )}
 
-            {session.errorMessage && <div role="alert" className="text-center text-xs text-rose-200">{session.errorMessage}</div>}
+            <BuildMismatchBanner
+              isBuildMismatch={session.isBuildMismatch}
+              hostBuildId={session.hostBuildId}
+              clientBuildId={session.clientBuildId ?? getClientBuildId()}
+              compact
+            />
+
+            {session.errorMessage && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100"
+              >
+                <span>{session.errorMessage}</span>
+                <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+              </div>
+            )}
             {/* Сетка карточек схем */}
             <div className="veto-cards-rows">
               {cardRows.map((rowIds, rowIdx) => (
