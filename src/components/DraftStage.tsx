@@ -50,7 +50,7 @@ import { EventTape } from './EventTape';
 import { FutCard, getPositionLabel, type FutCardVisualState } from './FutCard';
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
-import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
+import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
 import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
 import './DraftStage.css';
 
@@ -1481,7 +1481,10 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
           <span>{session.errorMessage ?? softHint}</span>
           {session.errorMessage && (
-            <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+            <>
+              <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+            </>
           )}
           <button
             type="button"

@@ -6,7 +6,11 @@ import {
 } from '@supabase/supabase-js';
 import { getClientBuildId, isBuildVersionMismatch } from './buildInfo';
 import { FORMATIONS } from './formations';
-import type { PublicDraftSnapshot, PublicEventToast } from './publicSnapshot';
+import {
+  monotonicNow,
+  type PublicDraftSnapshot,
+  type PublicEventToast,
+} from './publicSnapshot';
 import type {
   CloudConnectionTestResult,
   CloudOnlineConfig,
@@ -23,6 +27,10 @@ export const CLOUD_SYNC_JITTER_MAX_MS = 600;
 export const CLOUD_COMMAND_RETRY_1_MS = 1_000;
 export const CLOUD_COMMAND_RETRY_2_MS = 2_100;
 export const CLOUD_COMMAND_TIMEOUT_MS = 4_800;
+export const CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS = 4_800;
+export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 700;
+export const CLOUD_LOBBY_PING_INTERVAL_MS = 2_500;
+export const CLOUD_TRANSITION_BURST_DELAYS_MS = [600, 1_500] as const;
 
 const SAFE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SAFE_PIN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
@@ -113,6 +121,74 @@ export interface CloudPlayerActionMessage {
 export interface CloudRequestSyncMessage {
   role: 'player' | 'spectator';
   lastVersion?: number;
+}
+
+export interface CloudSnapshotMetaMessage {
+  rev: number;
+  phase: string;
+  totalChunks: number;
+  bytes: number;
+  chunked: boolean;
+  hostBuildId?: string;
+}
+
+export interface CloudSnapshotChunkMessage {
+  rev: number;
+  index: number;
+  total: number;
+  payload: string;
+  hostBuildId?: string;
+}
+
+export interface CloudRequestChunksMessage {
+  role: 'player' | 'spectator';
+  rev: number;
+  missing: number[];
+}
+
+export interface CloudPingPhaseMessage {
+  role: 'player' | 'spectator';
+  phase: string;
+  lastRev: number;
+}
+
+export interface CloudClientDiagMessage {
+  clientId: string;
+  role: 'player' | 'spectator';
+  buildId: string;
+  phase: string;
+  lastRev: number;
+  lastError: string | null;
+  channelStatus: CloudChannelSocketStatus;
+  lastSendResult: string;
+  reason: string;
+}
+
+export interface ManualSyncFeedbackResult {
+  ok: boolean;
+  phase: string;
+  rev: number;
+  error?: string;
+}
+
+export function normalizeSnapshotPhase(snap: Pick<PublicDraftSnapshot, 'phase' | 'draft'>): string {
+  return (snap.draft?.status ?? snap.phase).toLowerCase();
+}
+
+export function getCloudPayloadByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function splitSnapshotIntoChunks(
+  json: string,
+  chunkSizeChars = CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS,
+): string[] {
+  const safeChunkSize = Math.max(512, Math.floor(chunkSizeChars));
+  const chunks: string[] = [];
+  for (let offset = 0; offset < json.length; offset += safeChunkSize) {
+    chunks.push(json.slice(offset, offset + safeChunkSize));
+  }
+  return chunks.length > 0 ? chunks : ['{}'];
 }
 
 export type ParsedCloudUrlRole =
@@ -609,7 +685,7 @@ export async function testSupabaseRealtimeConnection(
     };
   }
 
-  const startedAt = Date.now();
+  const startedAt = monotonicNow();
   const supabase = createCloudSupabaseClient(config);
   const probeChannelName = `${CLOUD_CHANNEL_PREFIX}probe-${generateCloudRoomId(6)}`;
   const channel = supabase.channel(probeChannelName);
@@ -635,7 +711,7 @@ export async function testSupabaseRealtimeConnection(
 
     channel.subscribe((status, err) => {
       if (status === 'SUBSCRIBED') {
-        finish({ ok: true, latencyMs: Math.max(1, Date.now() - startedAt) });
+        finish({ ok: true, latencyMs: Math.max(1, Math.round(monotonicNow() - startedAt)) });
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         finish({
           ok: false,
@@ -730,9 +806,9 @@ export async function sendBroadcastViaHttp(options: {
         ? 'httpSend:timeout'
         : `httpSend:${httpSendStatus ?? 'err'}${msg ? ` (${msg.slice(0, 90)})` : ''}`;
       console.warn('[OnlineSync] httpSend failed', event, httpSendErrorDetail);
-      // 404 означает Realtime < v2.97 — переключаемся на batch /realtime/v1/api/broadcast
-      shouldFallbackToBatchRest = httpSendStatus === 404 || !httpSendStatus;
-      if (!shouldFallbackToBatchRest && !isLiveSupabaseRestEndpoint(config)) {
+      // При любой ошибке httpSend (404, 413, 422, 500, timeout) на живом Supabase пробуем batch /realtime/v1/api/broadcast
+      shouldFallbackToBatchRest = isLiveSupabaseRestEndpoint(config);
+      if (!shouldFallbackToBatchRest) {
         return { ok: false, status: httpSendStatus, via: 'httpSend', detail: httpSendErrorDetail };
       }
     }
@@ -843,8 +919,8 @@ async function sendReliableBroadcast(options: {
     event,
     payload,
     mode,
-    wsTimeoutMs = 1400,
-    httpTimeoutMs = 2200,
+    wsTimeoutMs = 2200,
+    httpTimeoutMs = 3000,
   } = options;
 
   if (mode === 'dual_ws_and_http') {
@@ -946,10 +1022,10 @@ function snapshotSatisfiesGuestCommand(
         Boolean(d.formationVeto?.bans.some((b) => b.formationId === action.formationId))
       );
     case 'BAN_CARD':
-      return Boolean(activeRound?.bannedCardIds.includes(action.cardId));
+      return Boolean(activeRound?.bannedCardIds?.includes(action.cardId));
     case 'PICK_CARD':
       return Boolean(
-        activeRound?.pickedCardIds[action.cardId] ||
+        activeRound?.pickedCardIds?.[action.cardId] ||
           d.pendingSlotSelection?.cardId === action.cardId ||
           Object.values(guestPlayer?.slots ?? {}).some((c) => c?.id === action.cardId) ||
           Object.values(guestPlayer?.slotCardIds ?? {}).includes(action.cardId),
@@ -978,6 +1054,7 @@ export interface CloudHostTransportCallbacks {
   onPlayerAction: (payload: { clientId: string; action: GuestAllowedDraftAction; name?: string }) => string | void;
   onStatusChanged?: (status: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR', error?: string) => void;
   onDiagnosticsChanged?: (diagnostics: CloudDiagnosticsSnapshot) => void;
+  onLogLine?: (line: string) => void;
 }
 
 /**
@@ -1001,17 +1078,26 @@ export class CloudHostTransport {
   private readonly syncResponder: ReturnType<typeof createDebouncedSyncResponder>;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private transitionBurstTimers: Array<ReturnType<typeof setTimeout>> = [];
   private reconnectAttempts = 0;
   private lastPublishedVersion = -1;
+  private lastPublishedPhase: string | null = null;
   private lastPublishedActionId: string | undefined;
   private lastActionId?: string;
   private readonly recentActionIds: string[] = [];
   private readonly accepted = new Set<string>();
+  private lastChunkedSnapshot: {
+    rev: number;
+    phase: string;
+    total: number;
+    bytes: number;
+    chunks: string[];
+  } | null = null;
   private snapshotCache: {
     stateVersion: number;
     spectatorCount: number;
     lastActionId?: string;
-    builtAt: number;
+    builtAtMono: number;
     snapshot: PublicDraftSnapshot;
   } | null = null;
   private subscribed = false;
@@ -1060,11 +1146,32 @@ export class CloudHostTransport {
   }
 
   private pushLog(entry: string): void {
-    this.logs.push(`${formatLogStamp()} ${entry}`);
+    const stamped = `${formatLogStamp()} ${entry}`;
+    this.logs.push(stamped);
     if (this.logs.length > MAX_DIAGNOSTIC_LOGS) {
       this.logs.splice(0, this.logs.length - MAX_DIAGNOSTIC_LOGS);
     }
+    this.callbacks.onLogLine?.(stamped);
     this.emitDiagnostics();
+  }
+
+  private clearTransitionBursts(): void {
+    for (const timer of this.transitionBurstTimers) {
+      clearTimeout(timer);
+    }
+    this.transitionBurstTimers = [];
+  }
+
+  private scheduleTransitionBursts(targetPhase: string): void {
+    this.clearTransitionBursts();
+    for (const delayMs of CLOUD_TRANSITION_BURST_DELAYS_MS) {
+      const timer = setTimeout(() => {
+        if (this.closed || this.lastPublishedPhase !== targetPhase) return;
+        this.pushLog(`transition burst +${delayMs}ms (${targetPhase})`);
+        this.broadcastSnapshot(true);
+      }, delayMs);
+      this.transitionBurstTimers.push(timer);
+    }
   }
 
   private emitDiagnostics(): void {
@@ -1121,10 +1228,56 @@ export class CloudHostTransport {
       .on('presence', { event: 'sync' }, emitPresence)
       .on('presence', { event: 'join' }, emitPresence)
       .on('presence', { event: 'leave' }, emitPresence)
-      .on('broadcast', { event: 'request_sync' }, () => {
+      .on('broadcast', { event: 'request_sync' }, ({ payload }) => {
         if (this.closed || this.channel !== activeChannel) return;
-        this.pushLog('recv request_sync -> forced snapshot');
+        const req = payload as Partial<CloudRequestSyncMessage> | undefined;
+        this.pushLog(`recv request_sync (role=${req?.role ?? '?'} lastRev=${req?.lastVersion ?? '?'}) -> forced snapshot`);
         this.syncResponder.trigger();
+      })
+      .on('broadcast', { event: 'PING_PHASE' }, ({ payload }) => {
+        if (this.closed || this.channel !== activeChannel) return;
+        const ping = payload as Partial<CloudPingPhaseMessage> | undefined;
+        this.pushLog(`recv PING_PHASE (role=${ping?.role ?? '?'} phase=${ping?.phase ?? '?'} rev=${ping?.lastRev ?? '?'}) -> forced snapshot`);
+        this.syncResponder.trigger();
+      })
+      .on('broadcast', { event: 'REQUEST_CHUNKS' }, ({ payload }) => {
+        if (this.closed || this.channel !== activeChannel) return;
+        const req = payload as Partial<CloudRequestChunksMessage> | undefined;
+        const requestedRev = typeof req?.rev === 'number' ? req.rev : -1;
+        const missing = Array.isArray(req?.missing)
+          ? req.missing.filter((idx): idx is number => typeof idx === 'number' && Number.isInteger(idx))
+          : [];
+        const cached = this.lastChunkedSnapshot;
+        if (cached && cached.rev === requestedRev && missing.length > 0) {
+          this.pushLog(`recv REQUEST_CHUNKS rev=${requestedRev} missing=[${missing.join(',')}] -> resend`);
+          for (const idx of missing) {
+            const chunkPayload = cached.chunks[idx];
+            if (typeof chunkPayload !== 'string') continue;
+            void this.sendFromHost(
+              'SNAPSHOT_CHUNK',
+              {
+                rev: cached.rev,
+                index: idx,
+                total: cached.total,
+                payload: chunkPayload,
+                hostBuildId: this.hostBuildId,
+              } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
+              'dual_ws_and_http',
+            );
+          }
+          return;
+        }
+        this.pushLog(`recv REQUEST_CHUNKS rev=${requestedRev} (cache miss) -> full forced snapshot`);
+        this.syncResponder.trigger();
+      })
+      .on('broadcast', { event: 'CLIENT_DIAG' }, ({ payload }) => {
+        if (this.closed || this.channel !== activeChannel) return;
+        const diag = payload as Partial<CloudClientDiagMessage> | undefined;
+        if (!diag) return;
+        const errText = diag.lastError ? String(diag.lastError).slice(0, 140) : 'none';
+        this.pushLog(
+          `[CLIENT_DIAG] role=${diag.role ?? '?'} build=${diag.buildId ?? '?'} phase=${diag.phase ?? '?'} rev=${diag.lastRev ?? -1} ch=${diag.channelStatus ?? '?'} send=${diag.lastSendResult ?? '—'} reason=${diag.reason ?? '?'} err=${errText}`,
+        );
       })
       .on('broadcast', { event: 'player_join' }, ({ payload }) => {
         if (this.closed || this.channel !== activeChannel) return;
@@ -1202,8 +1355,12 @@ export class CloudHostTransport {
     });
   }
 
-  private async sendFromHost(event: string, payload: Record<string, unknown>): Promise<void> {
-    if (this.closed) return;
+  private async sendFromHost(
+    event: string,
+    payload: Record<string, unknown>,
+    mode: 'ws_with_http_fallback' | 'dual_ws_and_http' = 'ws_with_http_fallback',
+  ): Promise<ReliableBroadcastResult | null> {
+    if (this.closed) return null;
     const res = await sendReliableBroadcast({
       channel: this.channel,
       config: this.config,
@@ -1211,7 +1368,7 @@ export class CloudHostTransport {
       subscribed: this.subscribed,
       event,
       payload,
-      mode: 'ws_with_http_fallback',
+      mode,
     });
     this.lastSendResult = res.detail;
     if (res.httpResult && !res.httpResult.ok && res.httpResult.via !== 'skipped') {
@@ -1223,6 +1380,7 @@ export class CloudHostTransport {
       this.pushLog(`send ${event} failed: ${res.detail}`);
     }
     this.emitDiagnostics();
+    return res;
   }
 
   private handleCommand(payload: unknown, type: string, apply: string | (() => string | void)) {
@@ -1322,9 +1480,10 @@ export class CloudHostTransport {
     }
   }
 
-  public broadcastSnapshot(refreshClock = false): PublicDraftSnapshot {
-    const now = Date.now();
-    const fresh = this.callbacks.buildSnapshot(now);
+  public broadcastSnapshot(force = false): PublicDraftSnapshot {
+    const nowWall = Date.now();
+    const nowMono = monotonicNow();
+    const fresh = this.callbacks.buildSnapshot(nowWall);
     if (this.hostBuildId && this.hostBuildId !== 'dev') {
       fresh.hostBuildId = this.hostBuildId;
     }
@@ -1336,44 +1495,115 @@ export class CloudHostTransport {
       fresh.recentProcessedActionIds = [...this.recentActionIds];
     }
 
+    const freshRev = fresh.rev ?? fresh.stateVersion;
+    const currentPhase = normalizeSnapshotPhase(fresh);
+    const isPhaseTransition =
+      this.lastPublishedPhase !== null && this.lastPublishedPhase !== currentPhase;
+    if (isPhaseTransition) {
+      this.pushLog(`phase ${this.lastPublishedPhase} -> ${currentPhase} (rev ${freshRev})`);
+      force = true;
+    }
+
     let snapshotToSend: PublicDraftSnapshot;
     if (
-      !refreshClock &&
+      !force &&
       this.snapshotCache &&
-      this.snapshotCache.stateVersion === fresh.stateVersion &&
+      this.snapshotCache.stateVersion === freshRev &&
       this.snapshotCache.spectatorCount === fresh.spectatorCount &&
       this.snapshotCache.lastActionId === fresh.lastActionId &&
-      now - this.snapshotCache.builtAt < 1000
+      nowMono - this.snapshotCache.builtAtMono < 1000
     ) {
       snapshotToSend = this.snapshotCache.snapshot;
     } else {
       snapshotToSend = fresh;
       this.snapshotCache = {
-        stateVersion: fresh.stateVersion,
+        stateVersion: freshRev,
         spectatorCount: fresh.spectatorCount,
         lastActionId: fresh.lastActionId,
-        builtAt: now,
+        builtAtMono: nowMono,
         snapshot: fresh,
       };
     }
 
+    const sendRev = snapshotToSend.rev ?? snapshotToSend.stateVersion;
+    const sendPhase = normalizeSnapshotPhase(snapshotToSend);
+    this.lastPublishedPhase = sendPhase;
+
+    if (isPhaseTransition) {
+      this.scheduleTransitionBursts(sendPhase);
+    }
+
     if (!this.closed && (this.subscribed || isLiveSupabaseRestEndpoint(this.config))) {
-      if (
-        this.lastPublishedVersion !== snapshotToSend.stateVersion ||
-        this.lastPublishedActionId !== snapshotToSend.lastActionId
-      ) {
-        this.lastPublishedVersion = snapshotToSend.stateVersion;
-        this.lastPublishedActionId = snapshotToSend.lastActionId;
-        const sizeBytes = new TextEncoder().encode(JSON.stringify(snapshotToSend)).length;
-        console.info(
-          '[OnlineSync] publish snapshot',
-          snapshotToSend.draft?.status ?? snapshotToSend.phase,
-          snapshotToSend.stateVersion,
-          sizeBytes,
-        );
-        this.pushLog(`pub snap v${snapshotToSend.stateVersion} (${sizeBytes}B)`);
+      const jsonStr = JSON.stringify(snapshotToSend);
+      const sizeBytes = getCloudPayloadByteLength(jsonStr);
+      const shouldChunk = jsonStr.length > CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS;
+      const chunks = shouldChunk
+        ? splitSnapshotIntoChunks(jsonStr, CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS)
+        : null;
+      const totalChunks = chunks ? chunks.length : 1;
+
+      if (chunks) {
+        this.lastChunkedSnapshot = {
+          rev: sendRev,
+          phase: sendPhase,
+          total: totalChunks,
+          bytes: sizeBytes,
+          chunks,
+        };
       }
-      void this.sendFromHost('state_snapshot', { snapshot: snapshotToSend });
+
+      const isNewPublish =
+        this.lastPublishedVersion !== sendRev ||
+        this.lastPublishedActionId !== snapshotToSend.lastActionId ||
+        force;
+      if (isNewPublish) {
+        this.lastPublishedVersion = sendRev;
+        this.lastPublishedActionId = snapshotToSend.lastActionId;
+        console.info('[OnlineSync] publish snapshot', sendPhase, sendRev, sizeBytes, `chunks=${totalChunks}`);
+      }
+
+      const metaPayload: CloudSnapshotMetaMessage = {
+        rev: sendRev,
+        phase: sendPhase,
+        totalChunks,
+        bytes: sizeBytes,
+        chunked: shouldChunk,
+        hostBuildId: this.hostBuildId,
+      };
+      void this.sendFromHost('SNAPSHOT_META', metaPayload as unknown as Record<string, unknown>);
+
+      if (!chunks) {
+        void this.sendFromHost('state_snapshot', { snapshot: snapshotToSend }).then((res) => {
+          if (isNewPublish) {
+            this.pushLog(
+              `pub snap phase=${sendPhase} rev=${sendRev} bytes=${sizeBytes} chunks=1 send=${res?.detail ?? '—'}`,
+            );
+          }
+        });
+      } else {
+        void Promise.all(
+          chunks.map((chunkPayload, index) =>
+            this.sendFromHost(
+              'SNAPSHOT_CHUNK',
+              {
+                rev: sendRev,
+                index,
+                total: totalChunks,
+                payload: chunkPayload,
+                hostBuildId: this.hostBuildId,
+              } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
+            ),
+          ),
+        ).then((results) => {
+          if (isNewPublish) {
+            const okCount = results.filter((r) => r?.ok).length;
+            const detail = results.find((r) => r && !r.ok)?.detail ?? results[results.length - 1]?.detail ?? '—';
+            this.pushLog(
+              `pub snap phase=${sendPhase} rev=${sendRev} bytes=${sizeBytes} chunks=${okCount}/${totalChunks} send=${detail}`,
+            );
+          }
+        });
+      }
     }
     return snapshotToSend;
   }
@@ -1386,6 +1616,7 @@ export class CloudHostTransport {
   public async closeRoom(reason = 'Хост закрыл комнату.'): Promise<void> {
     this.closed = true;
     this.syncResponder.cancel();
+    this.clearTransitionBursts();
     this.stopHeartbeat();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -1455,11 +1686,29 @@ export class CloudClientTransport {
   private syncRetryAttempts = 0;
   private receivedSnapshot = false;
   private lastVersion = -1;
-  private lastHostNow = 0;
-  private lastSnapshotAt = 0;
+  private lastLoggedRev = -1;
+  private lastLoggedPhase = '';
+  private lastSnapshotAtMono = 0;
   private hostBuildId: string | null = null;
   private recoveryTimer?: ReturnType<typeof setInterval>;
   private pending?: PendingClientCommand;
+  private chunkAssembly: {
+    rev: number;
+    total: number;
+    chunks: Map<number, string>;
+  } | null = null;
+  private pendingMeta: {
+    rev: number;
+    phase: string;
+    totalChunks: number;
+    chunked: boolean;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
+  private pendingSyncResolvers: Array<{
+    resolve: (result: ManualSyncFeedbackResult) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private readonly lastDiagSentByReason = new Map<string, number>();
   private channelStatus: CloudChannelSocketStatus = 'CONNECTING';
   private phase = 'lobby';
   private lastActionLabel: string | null = null;
@@ -1509,11 +1758,216 @@ export class CloudClientTransport {
   }
 
   private pushLog(entry: string): void {
-    this.logs.push(`${formatLogStamp()} ${entry}`);
+    const stamped = `${formatLogStamp()} ${entry}`;
+    this.logs.push(stamped);
     if (this.logs.length > MAX_DIAGNOSTIC_LOGS) {
       this.logs.splice(0, this.logs.length - MAX_DIAGNOSTIC_LOGS);
     }
     this.emitDiagnostics();
+  }
+
+  private clearPendingMeta(): void {
+    if (this.pendingMeta) {
+      clearTimeout(this.pendingMeta.timer);
+      this.pendingMeta = null;
+    }
+  }
+
+  private resolvePendingSyncRequests(result: ManualSyncFeedbackResult): void {
+    if (this.pendingSyncResolvers.length === 0) return;
+    const list = this.pendingSyncResolvers.splice(0, this.pendingSyncResolvers.length);
+    for (const item of list) {
+      clearTimeout(item.timer);
+      item.resolve(result);
+    }
+  }
+
+  private applyIncomingSnapshot(snap: PublicDraftSnapshot): void {
+    if (!snap || snap.version !== 1) return;
+    const rev = snap.rev ?? snap.stateVersion;
+    if (this.receivedSnapshot && rev < this.lastVersion) {
+      return;
+    }
+    if (snap.hostBuildId) {
+      this.hostBuildId = snap.hostBuildId;
+    }
+    const nextPhase = normalizeSnapshotPhase(snap);
+    if (rev !== this.lastLoggedRev || nextPhase !== this.lastLoggedPhase) {
+      this.lastLoggedRev = rev;
+      this.lastLoggedPhase = nextPhase;
+      console.info('[OnlineSync] recv snapshot', nextPhase, rev);
+      this.pushLog(`recv snap rev=${rev} (${nextPhase})`);
+    }
+    this.lastVersion = rev;
+    this.lastSnapshotAtMono = monotonicNow();
+    this.waitingForPhase = snap.phase === 'LOBBY' || snap.draft?.status === 'FORMATION_VETO';
+    this.phase = nextPhase;
+
+    if (this.pendingMeta && rev >= this.pendingMeta.rev) {
+      this.clearPendingMeta();
+    }
+    if (this.chunkAssembly && this.chunkAssembly.rev <= rev) {
+      this.chunkAssembly = null;
+    }
+
+    if (this.pending) {
+      const idMatched =
+        snap.lastProcessedActionId === this.pending.actionId ||
+        snap.lastActionId === this.pending.actionId ||
+        Boolean(snap.recentProcessedActionIds?.includes(this.pending.actionId));
+      const stateMatched = !idMatched && this.pending.matchesSnapshot(snap);
+      if (idMatched || stateMatched) {
+        this.pushLog(
+          `confirm ${this.pending.actionId} via ${idMatched ? 'snap.actionId' : 'snap.state'}`,
+        );
+        this.lastRejectReason = null;
+        this.clearPending();
+      }
+    }
+
+    this.receivedSnapshot = true;
+    this.syncRetryAttempts = 0;
+    if (this.hostMissingTimer !== null) {
+      clearTimeout(this.hostMissingTimer);
+      this.hostMissingTimer = null;
+    }
+    this.resolvePendingSyncRequests({ ok: true, phase: nextPhase, rev });
+    const clockOffsetMs = (typeof snap.hostNow === 'number' ? snap.hostNow : Date.now()) - Date.now();
+    this.callbacks.onStatusChanged('CONNECTED');
+    try {
+      this.callbacks.onSnapshot(snap, clockOffsetMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastRejectReason = msg;
+      this.pushLog(`snapshot apply error: ${msg}`);
+      this.sendClientDiag('snapshot_apply_error', msg);
+    }
+    this.emitDiagnostics();
+  }
+
+  private handleSnapshotMeta(meta: Partial<CloudSnapshotMetaMessage> | undefined): void {
+    if (!meta || typeof meta.rev !== 'number' || typeof meta.phase !== 'string') return;
+    if (meta.hostBuildId) {
+      this.hostBuildId = meta.hostBuildId;
+    }
+    const targetPhase = meta.phase.toLowerCase();
+    const needsSnapshot =
+      !this.receivedSnapshot ||
+      meta.rev > this.lastVersion ||
+      (meta.rev === this.lastVersion && targetPhase !== this.phase);
+    if (!needsSnapshot) return;
+
+    const totalChunks = typeof meta.totalChunks === 'number' && meta.totalChunks >= 1 ? meta.totalChunks : 1;
+    const chunked = Boolean(meta.chunked) || totalChunks > 1;
+    if (this.pendingMeta && this.pendingMeta.rev === meta.rev && this.pendingMeta.phase === targetPhase) {
+      return;
+    }
+    this.clearPendingMeta();
+    this.pushLog(
+      `recv SNAPSHOT_META rev=${meta.rev} phase=${targetPhase} chunks=${totalChunks} (${meta.bytes ?? '?'}B)`,
+    );
+
+    const timer = setTimeout(() => {
+      this.pendingMeta = null;
+      if (this.disconnected) return;
+      if (this.receivedSnapshot && this.lastVersion >= meta.rev! && this.phase === targetPhase) {
+        return;
+      }
+      if (
+        chunked &&
+        this.chunkAssembly &&
+        this.chunkAssembly.rev === meta.rev &&
+        this.chunkAssembly.chunks.size > 0
+      ) {
+        const missing: number[] = [];
+        for (let i = 0; i < this.chunkAssembly.total; i += 1) {
+          if (!this.chunkAssembly.chunks.has(i)) {
+            missing.push(i);
+          }
+        }
+        if (missing.length > 0) {
+          this.pushLog(`chunks missing for rev=${meta.rev} [${missing.join(',')}] -> REQUEST_CHUNKS`);
+          void sendReliableBroadcast({
+            channel: this.channel,
+            config: this.config,
+            channelName: this.channelName,
+            subscribed: this.subscribed,
+            event: 'REQUEST_CHUNKS',
+            payload: {
+              role: this.role,
+              rev: meta.rev!,
+              missing,
+            } satisfies CloudRequestChunksMessage as unknown as Record<string, unknown>,
+            mode: 'dual_ws_and_http',
+          });
+          this.sendClientDiag('missing_chunks', `rev=${meta.rev} missing=${missing.join(',')}`);
+          return;
+        }
+      }
+      this.pushLog(`meta timeout rev=${meta.rev} phase=${targetPhase} -> request_sync`);
+      this.requestSync(true);
+      this.sendClientDiag('meta_timeout', `expected rev=${meta.rev} phase=${targetPhase}`);
+    }, CLOUD_CHUNK_MISSING_TIMEOUT_MS);
+
+    this.pendingMeta = {
+      rev: meta.rev,
+      phase: targetPhase,
+      totalChunks,
+      chunked,
+      timer,
+    };
+  }
+
+  private handleSnapshotChunk(chunk: Partial<CloudSnapshotChunkMessage> | undefined): void {
+    if (
+      !chunk ||
+      typeof chunk.rev !== 'number' ||
+      typeof chunk.index !== 'number' ||
+      typeof chunk.total !== 'number' ||
+      typeof chunk.payload !== 'string' ||
+      chunk.total < 1 ||
+      chunk.index < 0 ||
+      chunk.index >= chunk.total
+    ) {
+      return;
+    }
+    if (chunk.hostBuildId) {
+      this.hostBuildId = chunk.hostBuildId;
+    }
+    if (this.receivedSnapshot && chunk.rev < this.lastVersion) {
+      return;
+    }
+    if (!this.chunkAssembly || chunk.rev > this.chunkAssembly.rev || this.chunkAssembly.total !== chunk.total) {
+      this.chunkAssembly = {
+        rev: chunk.rev,
+        total: chunk.total,
+        chunks: new Map<number, string>(),
+      };
+    }
+    this.chunkAssembly.chunks.set(chunk.index, chunk.payload);
+    if (this.chunkAssembly.chunks.size < chunk.total) {
+      return;
+    }
+
+    const parts: string[] = [];
+    for (let i = 0; i < chunk.total; i += 1) {
+      const part = this.chunkAssembly.chunks.get(i);
+      if (typeof part !== 'string') return;
+      parts.push(part);
+    }
+    const joined = parts.join('');
+    this.chunkAssembly = null;
+
+    try {
+      const parsed = JSON.parse(joined) as PublicDraftSnapshot;
+      this.applyIncomingSnapshot(parsed);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'chunk JSON parse error';
+      this.lastRejectReason = msg;
+      this.pushLog(`chunk reassembly parse failed rev=${chunk.rev}: ${msg}`);
+      this.sendClientDiag('chunk_parse_error', msg);
+      this.requestSync(true);
+    }
   }
 
   private emitDiagnostics(): void {
@@ -1601,54 +2055,19 @@ export class CloudClientTransport {
           this.pushLog('recv player_joined');
         }
       })
+      .on('broadcast', { event: 'SNAPSHOT_META' }, ({ payload }) => {
+        if (this.disconnected || this.channel !== activeChannel) return;
+        this.handleSnapshotMeta(payload as Partial<CloudSnapshotMetaMessage> | undefined);
+      })
+      .on('broadcast', { event: 'SNAPSHOT_CHUNK' }, ({ payload }) => {
+        if (this.disconnected || this.channel !== activeChannel) return;
+        this.handleSnapshotChunk(payload as Partial<CloudSnapshotChunkMessage> | undefined);
+      })
       .on('broadcast', { event: 'state_snapshot' }, ({ payload }) => {
         if (this.disconnected || this.channel !== activeChannel) return;
         const snap = (payload as { snapshot?: PublicDraftSnapshot } | undefined)?.snapshot;
         if (!snap || snap.version !== 1) return;
-        if (
-          snap.stateVersion < this.lastVersion ||
-          (snap.stateVersion === this.lastVersion && snap.hostNow < this.lastHostNow)
-        ) {
-          return;
-        }
-        if (snap.hostBuildId) {
-          this.hostBuildId = snap.hostBuildId;
-        }
-        if (snap.stateVersion !== this.lastVersion) {
-          console.info('[OnlineSync] recv snapshot', snap.draft?.status ?? snap.phase, snap.stateVersion);
-          this.pushLog(`recv snap v${snap.stateVersion} (${snap.draft?.status ?? snap.phase})`);
-        }
-        this.lastVersion = snap.stateVersion;
-        this.lastHostNow = snap.hostNow;
-        this.lastSnapshotAt = Date.now();
-        this.waitingForPhase = snap.phase === 'LOBBY' || snap.draft?.status === 'FORMATION_VETO';
-        this.phase = (snap.draft?.status ?? snap.phase).toLowerCase();
-
-        if (this.pending) {
-          const idMatched =
-            snap.lastProcessedActionId === this.pending.actionId ||
-            snap.lastActionId === this.pending.actionId ||
-            Boolean(snap.recentProcessedActionIds?.includes(this.pending.actionId));
-          const stateMatched = !idMatched && this.pending.matchesSnapshot(snap);
-          if (idMatched || stateMatched) {
-            this.pushLog(
-              `confirm ${this.pending.actionId} via ${idMatched ? 'snap.actionId' : 'snap.state'}`,
-            );
-            this.lastRejectReason = null;
-            this.clearPending();
-          }
-        }
-
-        this.receivedSnapshot = true;
-        this.syncRetryAttempts = 0;
-        if (this.hostMissingTimer !== null) {
-          clearTimeout(this.hostMissingTimer);
-          this.hostMissingTimer = null;
-        }
-        const clockOffsetMs = (typeof snap.hostNow === 'number' ? snap.hostNow : Date.now()) - Date.now();
-        this.callbacks.onStatusChanged('CONNECTED');
-        this.callbacks.onSnapshot(snap, clockOffsetMs);
-        this.emitDiagnostics();
+        this.applyIncomingSnapshot(snap);
       })
       .on('broadcast', { event: 'event_toast' }, ({ payload }) => {
         if (this.disconnected || this.channel !== activeChannel) return;
@@ -1706,13 +2125,17 @@ export class CloudClientTransport {
         }
         clearInterval(this.recoveryTimer);
         this.recoveryTimer = setInterval(() => {
+          if (this.disconnected) return;
           if (this.role === 'player' && this.playerName && !this.guestRegistered) {
             this.sendPlayerJoin(this.playerName);
           }
-          if (this.waitingForPhase && Date.now() - this.lastSnapshotAt >= 3000) {
-            this.requestSync();
+          if (
+            (this.waitingForPhase || !this.receivedSnapshot) &&
+            monotonicNow() - this.lastSnapshotAtMono >= CLOUD_LOBBY_PING_INTERVAL_MS
+          ) {
+            this.sendPingPhase();
           }
-        }, 3000);
+        }, CLOUD_LOBBY_PING_INTERVAL_MS);
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         this.subscribed = false;
         this.callbacks.onStatusChanged(
@@ -1738,7 +2161,55 @@ export class CloudClientTransport {
     return this.clientId;
   }
 
-  public requestSync(): void {
+  public sendPingPhase(): void {
+    if (this.disconnected) return;
+    if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
+    void sendReliableBroadcast({
+      channel: this.channel,
+      config: this.config,
+      channelName: this.channelName,
+      subscribed: this.subscribed,
+      event: 'PING_PHASE',
+      payload: {
+        role: this.role,
+        phase: this.phase,
+        lastRev: this.lastVersion,
+      } satisfies CloudPingPhaseMessage as unknown as Record<string, unknown>,
+      mode: 'ws_with_http_fallback',
+    });
+  }
+
+  public sendClientDiag(reason: string, customError?: string): void {
+    if (this.disconnected) return;
+    if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
+    const nowMono = monotonicNow();
+    const lastSent = this.lastDiagSentByReason.get(reason) ?? -Infinity;
+    if (nowMono - lastSent < 2000) return;
+    this.lastDiagSentByReason.set(reason, nowMono);
+
+    const payload: CloudClientDiagMessage = {
+      clientId: this.clientId,
+      role: this.role,
+      buildId: this.clientBuildId,
+      phase: this.phase,
+      lastRev: this.lastVersion,
+      lastError: (customError ?? this.lastRejectReason ?? this.lastHttpError ?? null)?.slice(0, 180) ?? null,
+      channelStatus: this.channelStatus,
+      lastSendResult: this.lastSend,
+      reason,
+    };
+    void sendReliableBroadcast({
+      channel: this.channel,
+      config: this.config,
+      channelName: this.channelName,
+      subscribed: this.subscribed,
+      event: 'CLIENT_DIAG',
+      payload: payload as unknown as Record<string, unknown>,
+      mode: 'ws_with_http_fallback',
+    });
+  }
+
+  public requestSync(preferDual = false): void {
     if (this.disconnected) return;
     if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
     if (this.role === 'player' && this.playerName && !this.guestRegistered) {
@@ -1751,7 +2222,36 @@ export class CloudClientTransport {
       subscribed: this.subscribed,
       event: 'request_sync',
       payload: { role: this.role, lastVersion: this.lastVersion },
-      mode: 'ws_with_http_fallback',
+      mode: preferDual ? 'dual_ws_and_http' : 'ws_with_http_fallback',
+    });
+  }
+
+  public requestSyncWithFeedback(timeoutMs = 2500): Promise<ManualSyncFeedbackResult> {
+    if (this.disconnected) {
+      return Promise.resolve({
+        ok: false,
+        phase: this.phase,
+        rev: this.lastVersion,
+        error: 'Нет соединения с комнатой',
+      });
+    }
+    this.requestSync(true);
+    return new Promise<ManualSyncFeedbackResult>((resolve) => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.pendingSyncResolvers.indexOf(entry);
+          if (idx >= 0) this.pendingSyncResolvers.splice(idx, 1);
+          this.sendClientDiag('manual_sync_timeout', 'Нет ответа от хоста на request_sync');
+          resolve({
+            ok: false,
+            phase: this.phase,
+            rev: this.lastVersion,
+            error: 'Нет ответа от хоста',
+          });
+        }, timeoutMs),
+      };
+      this.pendingSyncResolvers.push(entry);
     });
   }
 
@@ -1858,7 +2358,8 @@ export class CloudClientTransport {
         const msg = this.buildTimeoutErrorMessage();
         this.pushLog(`timeout ${actionId}: ${msg}`);
         this.clearPending(msg);
-        this.requestSync();
+        this.sendClientDiag('command_timeout', msg);
+        this.requestSync(true);
       }, CLOUD_COMMAND_TIMEOUT_MS),
     };
 
@@ -1949,6 +2450,14 @@ export class CloudClientTransport {
     this.disconnected = true;
     clearInterval(this.recoveryTimer);
     this.clearPending();
+    this.clearPendingMeta();
+    this.chunkAssembly = null;
+    this.resolvePendingSyncRequests({
+      ok: false,
+      phase: this.phase,
+      rev: this.lastVersion,
+      error: 'Отключено',
+    });
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

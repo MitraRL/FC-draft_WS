@@ -100,6 +100,9 @@ const electronBridge: ElectronBridgeApi = {
       ipcRenderer.removeListener('futdb:configUpdated', listener);
     };
   },
+  appendOnlineSyncLog: (line: string) => ipcRenderer.invoke('onlineLog:append', line),
+  resetOnlineSyncLog: (reason?: string) => ipcRenderer.invoke('onlineLog:reset', reason),
+  getOnlineSyncLogPath: () => ipcRenderer.invoke('onlineLog:getPath'),
 };
 
 contextBridge.exposeInMainWorld('electronBridge', electronBridge);

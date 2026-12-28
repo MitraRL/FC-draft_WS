@@ -3,6 +3,7 @@ import { AlertTriangle, RefreshCw, RotateCcw } from 'lucide-react';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
+  onError?: (message: string) => void;
 }
 
 interface ErrorBoundaryState {
@@ -35,6 +36,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   public override componentDidCatch(error: unknown, info: ErrorInfo): void {
     console.error('[ErrorBoundary] Необработанная ошибка рендера:', error, info.componentStack);
+    const msg =
+      error instanceof Error
+        ? `${error.name}: ${error.message}`
+        : typeof error === 'string'
+          ? error
+          : 'Непредвиденная ошибка рендера.';
+    this.props.onError?.(msg);
   }
 
   private handleReset = (): void => {

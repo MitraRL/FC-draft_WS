@@ -25,8 +25,9 @@ import {
 import { FORMATIONS } from '@shared/formations';
 import {
   buildPublicDraftSnapshot,
-  computeLivePlayerRemainingMs,
+  computeMonotonicRemainingMs,
   hydratePublicSnapshotToRoomSnapshot,
+  monotonicNow,
 } from '@shared/publicSnapshot';
 import {
   HARD_MIN_OVR,
@@ -198,12 +199,16 @@ export interface DraftSessionController {
   isBusy: boolean;
   commandPending?: boolean;
   requestSync?: () => void;
+  triggerManualSync?: () => Promise<void>;
+  syncFeedback?: { ok: boolean; text: string } | null;
   clientBuildId?: string;
   hostBuildId?: string | null;
   isBuildMismatch?: boolean;
   cloudChannelStatus?: CloudChannelSocketStatus;
   cloudRoomCode?: string | null;
   getDiagnosticsReport?: () => string;
+  getShortStatusSummary?: () => string;
+  reportClientError?: (message: string) => void;
 
   isHost: boolean;
   isWatchSpectator: boolean;
@@ -327,7 +332,69 @@ export function useDraftSession(
     [clientBuildId, hostBuildId],
   );
   const cloudDiagnosticsRef = useRef<CloudDiagnosticsSnapshot | null>(null);
-  const requestSync = useCallback(() => cloudClientRef.current?.requestSync(), []);
+  const [syncFeedback, setSyncFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const syncFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapshotClockAnchorRef = useRef<{
+    monoAtMs: number;
+    side: PlayerSide;
+    remainingMs: number;
+  } | null>(null);
+
+  const showSyncFeedback = useCallback((ok: boolean, text: string) => {
+    if (syncFeedbackTimerRef.current !== null) {
+      clearTimeout(syncFeedbackTimerRef.current);
+    }
+    setSyncFeedback({ ok, text });
+    syncFeedbackTimerRef.current = setTimeout(() => {
+      syncFeedbackTimerRef.current = null;
+      setSyncFeedback(null);
+    }, 3000);
+  }, []);
+
+  const requestSync = useCallback(() => cloudClientRef.current?.requestSync(true), []);
+
+  const triggerManualSync = useCallback(async () => {
+    if (cloudClientRef.current) {
+      const res = await cloudClientRef.current.requestSyncWithFeedback(2500);
+      if (res.ok) {
+        showSyncFeedback(true, `Синхр. ОК · phase: ${res.phase} · rev ${res.rev}`);
+      } else {
+        showSyncFeedback(false, res.error || 'Нет ответа от хоста');
+      }
+      return;
+    }
+    if (cloudHostRef.current) {
+      const snap = cloudHostRef.current.transport.broadcastSnapshot(true);
+      const p = (snap.draft?.status ?? snap.phase).toLowerCase();
+      showSyncFeedback(true, `Синхр. ОК · phase: ${p} · rev ${snap.rev ?? snap.stateVersion}`);
+    }
+  }, [showSyncFeedback]);
+
+  const reportClientError = useCallback((message: string) => {
+    cloudClientRef.current?.sendClientDiag('render_error', message);
+    if (cloudHostRef.current) {
+      void window.electronBridge?.appendOnlineSyncLog?.(`[HOST_RENDER_ERR] ${message}`);
+    }
+  }, []);
+
+  const getShortStatusSummary = useCallback((): string => {
+    const live =
+      cloudClientRef.current?.getDiagnostics() ??
+      cloudHostRef.current?.transport.getDiagnostics() ??
+      cloudDiagnosticsRef.current;
+    const activePhase = draftRef.current ? draftRef.current.status.toLowerCase() : phase.toLowerCase();
+    const revVal = live?.lastSnapshotRev ?? draftRef.current?.stateVersion ?? -1;
+    const room = live?.roomCode ?? cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—';
+    const ch = live?.channelStatus ?? cloudChannelStatus;
+    const err = errorMessage ?? live?.lastRejectReason ?? live?.lastHttpError ?? 'none';
+    return [
+      `build: ${clientBuildId} | hostBuild: ${hostBuildId ?? live?.hostBuildId ?? '—'}`,
+      `room: ${room} | channel: ${ch} | conn: ${connectionStatus}`,
+      `phase: ${activePhase} | rev: ${revVal}`,
+      `lastSend: ${live?.lastSendResult ?? '—'}`,
+      `lastError: ${err}`,
+    ].join('\n');
+  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, connectionStatus, errorMessage, hostBuildId, phase]);
   const getDiagnosticsReport = useCallback((): string => {
     const live =
       cloudClientRef.current?.getDiagnostics() ??
@@ -442,9 +509,24 @@ export function useDraftSession(
   /** Применяет авторитарный снимок комнаты (для Socket.IO или гидрированного облачного снапшота) */
   const applyRoomSnapshot = useCallback((snapshot: RoomSnapshot) => {
     clockOffsetRef.current = snapshot.serverTime - Date.now();
+    if (
+      snapshot.draft &&
+      snapshot.draft.status === 'IN_PROGRESS' &&
+      !snapshot.draft.isPaused &&
+      snapshot.draft.currentTurn
+    ) {
+      const activeSide = snapshot.draft.currentTurn.side;
+      snapshotClockAnchorRef.current = {
+        monoAtMs: monotonicNow(),
+        side: activeSide,
+        remainingMs: Math.max(0, Math.round(snapshot.draft.players[activeSide].timeRemainingMs)),
+      };
+    } else {
+      snapshotClockAnchorRef.current = null;
+    }
     setLobby(snapshot.lobby);
     setDraft(snapshot.draft);
-    setPhase(snapshot.lobby.phase);
+    setPhase(snapshot.draft ? 'DRAFTING' : snapshot.lobby.phase);
 
     const currentIdentity = identityRef.current;
     if (currentIdentity && currentIdentity.role !== 'SPECTATOR') {
@@ -560,6 +642,11 @@ export function useDraftSession(
             if (typeof tick.hostNow === 'number') {
               clockOffsetRef.current = tick.hostNow - Date.now();
             }
+            snapshotClockAnchorRef.current = {
+              monoAtMs: monotonicNow(),
+              side: tick.side,
+              remainingMs: Math.max(0, Math.round(tick.remaining)),
+            };
             setDraft((prev) => {
               if (!prev || prev.id !== tick.id || prev.isPaused || prev.currentTurn?.side !== tick.side) {
                 return prev;
@@ -679,6 +766,11 @@ export function useDraftSession(
             if (typeof tick.hostNow === 'number') {
               clockOffsetRef.current = tick.hostNow - Date.now();
             }
+            snapshotClockAnchorRef.current = {
+              monoAtMs: monotonicNow(),
+              side: tick.side,
+              remainingMs: Math.max(0, Math.round(tick.remaining)),
+            };
             setDraft((prev) => {
               if (!prev || prev.id !== tick.id || prev.isPaused || prev.currentTurn?.side !== tick.side) {
                 return prev;
@@ -833,6 +925,7 @@ export function useDraftSession(
           onSnapshot: (publicSnap, clockOffsetMs) => {
             if (cloudConnectSeqRef.current !== connectSeq) return;
             clockOffsetRef.current = clockOffsetMs;
+            const incomingRev = publicSnap.rev ?? publicSnap.stateVersion;
             let roomSnap: RoomSnapshot;
             try {
               roomSnap = hydratePublicSnapshotToRoomSnapshot(
@@ -841,13 +934,14 @@ export function useDraftSession(
                 clockOffsetMs,
               );
             } catch (err) {
-              setIsBusy(false);
-              setConnectionStatus('ERROR');
-              setErrorMessage(
+              const msg =
                 err instanceof Error
                   ? `Ошибка обработки состояния комнаты: ${err.message}`
-                  : 'Не удалось обработать снимок состояния комнаты.',
-              );
+                  : 'Не удалось обработать снимок состояния комнаты.';
+              setIsBusy(false);
+              setConnectionStatus('ERROR');
+              setErrorMessage(msg);
+              cloudClientRef.current?.sendClientDiag('hydrate_error', msg);
               return;
             }
 
@@ -857,9 +951,9 @@ export function useDraftSession(
             if (publicSnap.roomId) {
               setCloudRoomCode(publicSnap.roomId);
             }
-            if (publicSnap.stateVersion !== lastReceivedRevision) {
+            if (incomingRev !== lastReceivedRevision) {
               setErrorMessage(null);
-              lastReceivedRevision = publicSnap.stateVersion;
+              lastReceivedRevision = incomingRev;
             }
             setIsBusy(false);
             setConnectionStatus('CONNECTED');
@@ -885,8 +979,17 @@ export function useDraftSession(
               return;
             }
 
-            setAppMode('ONLINE');
-            applyRoomSnapshot(roomSnap);
+            try {
+              setAppMode('ONLINE');
+              applyRoomSnapshot(roomSnap);
+            } catch (err) {
+              const msg =
+                err instanceof Error
+                  ? `Ошибка применения состояния комнаты: ${err.message}`
+                  : 'Не удалось применить состояние комнаты.';
+              setErrorMessage(msg);
+              cloudClientRef.current?.sendClientDiag('apply_snapshot_error', msg);
+            }
           },
           onToast: (toast) => {
             if (cloudConnectSeqRef.current !== connectSeq) return;
@@ -1166,7 +1269,7 @@ export function useDraftSession(
     return () => window.clearInterval(timer);
   }, [appMode, commitCloudHostUpdate, identity?.isHost, phase]);
 
-  // Плавный локальный обратный отсчёт на удалённых клиентах (гость и наблюдатель) по turnEndsAt + clockOffset
+  // Плавный локальный обратный отсчёт на удалённых клиентах (гость и наблюдатель) строго по монотонным часам (не зависит от сдвига системных часов между ПК)
   useEffect(() => {
     if (
       appMode !== 'ONLINE' ||
@@ -1177,22 +1280,23 @@ export function useDraftSession(
     }
 
     const timer = window.setInterval(() => {
+      const anchor = snapshotClockAnchorRef.current;
+      if (!anchor) return;
       setDraft((prev) => {
         if (
           !prev ||
           prev.status !== 'IN_PROGRESS' ||
           prev.isPaused ||
           !prev.currentTurn ||
-          typeof prev.turnEndsAt !== 'number'
+          prev.currentTurn.side !== anchor.side ||
+          prev.turnEndsAt === null
         ) {
           return prev;
         }
         const side = prev.currentTurn.side;
-        const nextRemaining = computeLivePlayerRemainingMs(
-          prev,
-          side,
-          Date.now(),
-          clockOffsetRef.current,
+        const nextRemaining = computeMonotonicRemainingMs(
+          anchor.remainingMs,
+          anchor.monoAtMs,
         );
         if (nextRemaining === prev.players[side].timeRemainingMs) {
           return prev;
@@ -1215,6 +1319,9 @@ export function useDraftSession(
 
   useEffect(() => {
     return () => {
+      if (syncFeedbackTimerRef.current !== null) {
+        clearTimeout(syncFeedbackTimerRef.current);
+      }
       disconnectSocket();
       void teardownCloudTransports(false);
     };
@@ -1320,6 +1427,9 @@ export function useDraftSession(
         setCloudRoomCode(roomId);
         setCloudChannelStatus('JOINING');
         setHostBuildId(clientBuildId);
+        void window.electronBridge?.appendOnlineSyncLog?.(
+          `--- ROOM ${roomId} (build=${clientBuildId}, formation=${formationId}, mode=${mergedSettings.formationSelectionMode ?? 'fixed'}) ---`,
+        );
 
         const transport = new CloudHostTransport({
           config: cfg,
@@ -1329,6 +1439,9 @@ export function useDraftSession(
           hostClientId,
           hostBuildId: clientBuildId,
           callbacks: {
+            onLogLine: (line) => {
+              void window.electronBridge?.appendOnlineSyncLog?.(line);
+            },
             onDiagnosticsChanged: (diag) => {
               cloudDiagnosticsRef.current = diag;
               setCloudChannelStatus(diag.channelStatus);
@@ -1986,6 +2099,9 @@ export function useDraftSession(
           seed: Date.now() % 1000000,
         });
         rt.lobbyState.phase = 'DRAFTING';
+        void window.electronBridge?.appendOnlineSyncLog?.(
+          `[START_DRAFT] phase LOBBY -> ${rt.draftState.status} formation=${rt.draftState.formation.id} nextRev=${rt.stateVersion + 1}`,
+        );
         commitCloudHostUpdate(true, true);
         return;
       }
@@ -2292,12 +2408,16 @@ export function useDraftSession(
     isBusy,
     commandPending,
     requestSync,
+    triggerManualSync,
+    syncFeedback,
     clientBuildId,
     hostBuildId,
     isBuildMismatch,
     cloudChannelStatus,
     cloudRoomCode,
     getDiagnosticsReport,
+    getShortStatusSummary,
+    reportClientError,
     isHost,
     isWatchSpectator,
     spectatorCount,

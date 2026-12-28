@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
 import { MOCK_CARDS, generateDraftPack } from '@shared/data/mockCards';
 import { DEFAULT_DRAFT_SETTINGS } from '@shared/engine/draftEngine';
@@ -41,6 +41,7 @@ import {
 } from '@shared/types';
 import { DraftStage } from './components/DraftStage';
 import { DraftSummary, MatchHistoryPanel } from './components/DraftSummary';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FormationVetoStage } from './components/FormationVetoStage';
 import { LobbyScreen } from './components/LobbyScreen';
 import { SettingsStudio, type StudioTab } from './components/SettingsStudio';
@@ -1137,13 +1138,17 @@ export function App() {
       : draftPack;
 
   const notice = session.draft?.hostNotice;
-  const [visibleNotice, setVisibleNotice] = useState<number | null>(null);
+  const lastSeenNoticeKeyRef = useRef<string | null>(null);
+  const [visibleNotice, setVisibleNotice] = useState<string | null>(null);
   useEffect(() => {
-    if (!notice || Date.now() - notice.at > 3000) return;
-    setVisibleNotice(notice.at);
+    if (!notice) return;
+    const noticeKey = `${notice.at}:${notice.message}`;
+    if (lastSeenNoticeKeyRef.current === noticeKey) return;
+    lastSeenNoticeKeyRef.current = noticeKey;
+    setVisibleNotice(noticeKey);
     const timer = window.setTimeout(() => setVisibleNotice(null), 3000);
     return () => window.clearTimeout(timer);
-  }, [notice?.at]);
+  }, [notice?.at, notice?.message]);
 
   const showFormationVetoStage =
     isDrafting &&
@@ -1159,7 +1164,7 @@ export function App() {
 
   return (
     <>
-      {notice && visibleNotice === notice.at && (
+      {notice && visibleNotice === `${notice.at}:${notice.message}` && (
         <div role="status" className="pointer-events-none fixed bottom-5 left-1/2 z-[100] -translate-x-1/2 rounded-xl border border-amber-400/40 bg-slate-950/95 px-4 py-2 text-sm font-bold text-amber-100 shadow-xl">
           {notice.message}
         </div>
@@ -1180,39 +1185,45 @@ export function App() {
           onOpenHistory={() => setHistoryModalOpen(true)}
         />
       ) : showFormationVetoStage ? (
-        <FormationVetoStage session={session} />
+        <ErrorBoundary onError={session.reportClientError}>
+          <FormationVetoStage session={session} />
+        </ErrorBoundary>
       ) : showSummaryScreen ? (
-        <DraftSummary
-          draft={session.draft}
-          mySide={session.identity?.side ?? 'RED'}
-          isHost={session.isHost}
-          isOnline={session.appMode === 'ONLINE'}
-          isWatchSpectator={session.isWatchSpectator}
-          spectatorCount={session.spectatorCount}
-          watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel?.watchUrl ?? session.lobby?.primaryLanWatchUrl}
-          history={matchHistory}
-          onSaveMatchHistory={handleSaveMatchHistory}
-          onDeleteHistoryEntry={handleDeleteHistoryEntry}
-          onUndo={() => void session.dispatchDraftAction({ type: 'UNDO' })}
-          onSwapSlots={(side, fromSlotId, toSlotId) =>
-            void session.dispatchDraftAction({ type: 'SWAP_SLOTS', side, fromSlotId, toSlotId })
-          }
-          onInspectBoard={() => setInspectBoardAfterFinish(true)}
-          onReturnToLobby={() => void session.returnToLobby()}
-        />
+        <ErrorBoundary onError={session.reportClientError}>
+          <DraftSummary
+            draft={session.draft}
+            mySide={session.identity?.side ?? 'RED'}
+            isHost={session.isHost}
+            isOnline={session.appMode === 'ONLINE'}
+            isWatchSpectator={session.isWatchSpectator}
+            spectatorCount={session.spectatorCount}
+            watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel?.watchUrl ?? session.lobby?.primaryLanWatchUrl}
+            history={matchHistory}
+            onSaveMatchHistory={handleSaveMatchHistory}
+            onDeleteHistoryEntry={handleDeleteHistoryEntry}
+            onUndo={() => void session.dispatchDraftAction({ type: 'UNDO' })}
+            onSwapSlots={(side, fromSlotId, toSlotId) =>
+              void session.dispatchDraftAction({ type: 'SWAP_SLOTS', side, fromSlotId, toSlotId })
+            }
+            onInspectBoard={() => setInspectBoardAfterFinish(true)}
+            onReturnToLobby={() => void session.returnToLobby()}
+          />
+        </ErrorBoundary>
       ) : (
-        <DraftStage
-          session={session}
-          onOpenSettings={(tab?: unknown) => {
-            setStudioInitialTab(typeof tab === 'string' ? (tab as StudioTab) : undefined);
-            setStudioOpen(true);
-          }}
-          onOpenSummary={
-            session.draft.status === 'FINISHED'
-              ? () => setInspectBoardAfterFinish(false)
-              : undefined
-          }
-        />
+        <ErrorBoundary onError={session.reportClientError}>
+          <DraftStage
+            session={session}
+            onOpenSettings={(tab?: unknown) => {
+              setStudioInitialTab(typeof tab === 'string' ? (tab as StudioTab) : undefined);
+              setStudioOpen(true);
+            }}
+            onOpenSummary={
+              session.draft.status === 'FINISHED'
+                ? () => setInspectBoardAfterFinish(false)
+                : undefined
+            }
+          />
+        </ErrorBoundary>
       )}
 
       {/* Вкладка / студия Настроек и Конструктора раундов */}

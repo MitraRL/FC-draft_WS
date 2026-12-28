@@ -57,6 +57,38 @@ export function CopyDiagnosticsButton({
   );
 }
 
+export function CopyStatusButton({
+  getShortStatusSummary,
+  compact = false,
+}: {
+  getShortStatusSummary?: () => string;
+  compact?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  if (!getShortStatusSummary) return null;
+
+  return (
+    <button
+      type="button"
+      data-testid="copy-status-btn"
+      onClick={() => {
+        const text = getShortStatusSummary();
+        void copyTextToClipboard(text).then(() => {
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 2200);
+        });
+      }}
+      className={`inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 font-semibold text-sky-100 transition hover:bg-sky-500/30 ${
+        compact ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'
+      }`}
+    >
+      {copied ? <Check className="h-3.5 w-3.5 text-emerald-300" /> : <Copy className="h-3.5 w-3.5" />}
+      <span>{copied ? 'Статус скопирован' : 'Скопировать статус'}</span>
+    </button>
+  );
+}
+
 export function BuildMismatchBanner({
   isBuildMismatch,
   hostBuildId,

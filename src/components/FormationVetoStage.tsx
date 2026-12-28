@@ -21,7 +21,7 @@ import type { FormationId, FormationPreset, PlayerSide, Position } from '@shared
 import { getClientBuildId } from '@shared/buildInfo';
 import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
-import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
+import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
 import { getPositionLabel } from './FutCard';
 import './FormationVetoStage.css';
 
@@ -685,6 +685,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                 className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100"
               >
                 <span>{session.errorMessage}</span>
+                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
                 <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
               </div>
             )}

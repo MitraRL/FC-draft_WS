@@ -43,6 +43,58 @@ let fc27SyncService: Fc27DatabaseSyncService | null = null;
 let specialCardsSyncService: SpecialCardsSyncService | null = null;
 let futDbSyncService: FutDbSyncService | null = null;
 
+const MAX_ONLINE_SYNC_LOG_LINES = 300;
+let onlineSyncLogLines: string[] = [];
+
+function getOnlineSyncLogPath(): string {
+  return path.join(resolveAppBaseDir(), 'online_sync.log');
+}
+
+function sanitizeOnlineSyncLogLine(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/([?&]pin=)[^&\s]+/gi, '$1***')
+    .replace(/("(?:playerPin|roomPin|hostToken|supabaseAnonKey|pin|apikey|authorization)"\s*:\s*")[^"]*(")/gi, '$1***$2')
+    .replace(/\b(pin|playerPin|hostToken|apikey)\s*[:=]\s*[^\s,;]+/gi, '$1=***')
+    .replace(/\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\b/g, '[jwt-redacted]')
+    .trim()
+    .slice(0, 400);
+}
+
+function flushOnlineSyncLog(): void {
+  try {
+    const filePath = getOnlineSyncLogPath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, `${onlineSyncLogLines.join('\n')}\n`, 'utf8');
+  } catch {
+    // Не роняем хост при недоступности диска
+  }
+}
+
+function resetOnlineSyncLog(reason = 'startup'): void {
+  onlineSyncLogLines = [
+    `# EA FC 27 Fantasy Draft — online_sync.log (${reason}, ${new Date().toISOString()})`,
+  ];
+  flushOnlineSyncLog();
+}
+
+function appendOnlineSyncLogLine(rawLine: string): void {
+  const clean = sanitizeOnlineSyncLogLine(rawLine);
+  if (!clean) return;
+  if (onlineSyncLogLines.length === 0) {
+    onlineSyncLogLines.push(
+      `# EA FC 27 Fantasy Draft — online_sync.log (init, ${new Date().toISOString()})`,
+    );
+  }
+  onlineSyncLogLines.push(clean);
+  if (onlineSyncLogLines.length > MAX_ONLINE_SYNC_LOG_LINES) {
+    const header = onlineSyncLogLines[0]!;
+    const tail = onlineSyncLogLines.slice(-(MAX_ONLINE_SYNC_LOG_LINES - 1));
+    onlineSyncLogLines = [header, ...tail];
+  }
+  flushOnlineSyncLog();
+}
+
 function isDirWritable(dirPath: string): boolean {
   try {
     fs.accessSync(dirPath, fs.constants.W_OK);
@@ -674,6 +726,18 @@ function registerIpcHandlers(): void {
   ipcMain.handle('futdb:resetProgress', () => {
     return getFutDbSyncService().resetProgress();
   });
+
+  ipcMain.handle('onlineLog:append', (_event, line: string) => {
+    appendOnlineSyncLogLine(line);
+  });
+
+  ipcMain.handle('onlineLog:reset', (_event, reason?: string) => {
+    resetOnlineSyncLog(typeof reason === 'string' && reason.trim() ? reason.trim() : 'reset');
+  });
+
+  ipcMain.handle('onlineLog:getPath', () => {
+    return getOnlineSyncLogPath();
+  });
 }
 
 app.setName('EA FC 27 Fantasy Draft');
@@ -682,6 +746,7 @@ if (process.platform === 'win32') {
 }
 
 void app.whenReady().then(() => {
+  resetOnlineSyncLog('app_launch');
   registerCardImageProtocol();
   registerIpcHandlers();
   mainWindow = createMainWindow();

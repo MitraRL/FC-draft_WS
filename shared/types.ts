@@ -1363,4 +1363,10 @@ export interface ElectronBridgeApi {
   stopSpecialCardsSync: () => Promise<{ ok: boolean }>;
   /** Подписка на живой прогресс загрузки спецкарт FUTMCP */
   onSpecialCardsSyncProgress: (callback: (progress: SpecialCardsSyncProgress) => void) => () => void;
+  /** Запись диагностической строки онлайн-синхронизации в локальный online_sync.log (без секретов) */
+  appendOnlineSyncLog?: (line: string) => Promise<void>;
+  /** Сброс локального online_sync.log */
+  resetOnlineSyncLog?: (reason?: string) => Promise<void>;
+  /** Полный путь к локальному файлу online_sync.log */
+  getOnlineSyncLogPath?: () => Promise<string>;
 }

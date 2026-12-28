@@ -53,7 +53,7 @@ import {
 import type { DraftSessionController } from '../hooks/useDraftSession';
 import { LeagueFilterPanel } from './LeagueFilterPanel';
 import { PaceFilterPanel } from './PaceFilterPanel';
-import { BuildMismatchBanner, CopyDiagnosticsButton } from './SyncDiagnosticControls';
+import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
 
 const STORAGE_HOST_NAME = 'fc27_draft_host_name';
 const STORAGE_GUEST_NAME = 'fc27_draft_guest_name';
@@ -567,7 +567,10 @@ export function LobbyScreen({
           {session.errorMessage && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
               <span className="break-words">{session.errorMessage}</span>
-              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+                <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+              </div>
             </div>
           )}
 
@@ -952,6 +955,10 @@ export function LobbyScreen({
                   : 'Переподключение...'}
               </span>
 
+              {lobby.transportMode === 'CLOUD' && session.isHost && (
+                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+              )}
+
               {session.isHost && (
                 <button
                   type="button"
@@ -996,6 +1003,7 @@ export function LobbyScreen({
                 <span className="break-words">{session.errorMessage}</span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
+                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} />
                 <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} />
                 <button
                   type="button"
@@ -1676,14 +1684,34 @@ export function LobbyScreen({
           />
 
           </> : (
-            <div className="flex flex-wrap gap-3 text-xs text-slate-300">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-300">
               <span>{lobby.settings.poolLabel ?? 'Все лиги'}</span>
-              <span>{lobby.settings.paceLabel}</span>
+              {lobby.settings.paceLabel && <span>{lobby.settings.paceLabel}</span>}
               {lobby.transportMode === 'CLOUD' && (
-                <button className="rounded-lg border border-sky-400/40 px-3 py-1 text-sky-200"
-                  onClick={session.requestSync}>
-                  {session.connectionStatus === 'CONNECTED' ? 'Подключено' : 'Переподключение'} · фаза: lobby · ↻ Синхронизировать
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-testid="lobby-sync-btn"
+                    className="rounded-lg border border-sky-400/40 bg-sky-500/10 px-3 py-1 font-semibold text-sky-200 transition hover:bg-sky-500/20"
+                    onClick={() => void (session.triggerManualSync ? session.triggerManualSync() : session.requestSync?.())}
+                  >
+                    {session.connectionStatus === 'CONNECTED' ? 'Подключено' : 'Переподключение'} · фаза: lobby · ↻ Синхронизировать
+                  </button>
+                  <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+                  {session.syncFeedback && (
+                    <span
+                      role="status"
+                      data-testid="sync-feedback-badge"
+                      className={`rounded-lg border px-2.5 py-0.5 text-[11px] font-bold ${
+                        session.syncFeedback.ok
+                          ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                          : 'border-rose-400/45 bg-rose-500/15 text-rose-200'
+                      }`}
+                    >
+                      {session.syncFeedback.text}
+                    </span>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1795,7 +1823,10 @@ export function LobbyScreen({
           {session.errorMessage && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
               <span className="break-words">{session.errorMessage}</span>
-              <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+                <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+              </div>
             </div>
           )}
 
