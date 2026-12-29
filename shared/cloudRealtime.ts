@@ -33,10 +33,13 @@ export const CLOUD_CHUNK_PACING_MS = 40;
 export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 700;
 export const CLOUD_LOBBY_PING_INTERVAL_MS = 2_500;
 export const CLOUD_DB_POLL_HEALTHY_MS = 2_500;
-export const CLOUD_DB_POLL_FALLBACK_MS = 1_000;
+export const CLOUD_DB_POLL_FALLBACK_MS = 800;
+export const CLOUD_DB_ACTION_POLL_MS = 600;
 export const CLOUD_DB_ACTION_FALLBACK_MS = 900;
+export const CLOUD_WS_CONNECT_TIMEOUT_MS = 2_500;
+export const CLOUD_DB_FETCH_TIMEOUT_MS = 4_000;
 export const CLOUD_TRANSITION_BURST_DELAYS_MS = [600, 1_500] as const;
-export const CLOUD_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000] as const;
+export const CLOUD_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 10_000] as const;
 const CLOUD_WS_FALLBACK_FAILURE_STREAK = 2;
 
 const SAFE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -331,14 +334,17 @@ function isLiveSupabaseRestEndpoint(config: CloudOnlineConfig): boolean {
   }
 }
 
-/** Формирует готовые пригласительные ссылки для соперника (1v1) и наблюдателей */
+/** Формирует готовые пригласительные ссылки для соперника (1v1) и наблюдателей с версией сборки `&v=<buildId>` */
 export function buildCloudInviteUrls(
   publicWebUrl: string,
   roomId: string,
   playerPin: string,
+  buildId: string = getClientBuildId(),
 ): CloudRoomLinks {
   const cleanRoom = roomId.trim().toUpperCase();
   const cleanPin = playerPin.trim();
+  const cleanBuild = String(buildId ?? '').trim();
+  const includeVersionParam = Boolean(cleanBuild && cleanBuild !== 'dev');
   const rawBase = publicWebUrl.trim() || 'https://example.github.io/fc27-draft/';
 
   let normalizedBase = rawBase;
@@ -357,9 +363,15 @@ export function buildCloudInviteUrls(
     const playerUrl = new URL(baseUrl.toString());
     playerUrl.searchParams.set('room', cleanRoom);
     playerUrl.searchParams.set('pin', cleanPin);
+    if (includeVersionParam) {
+      playerUrl.searchParams.set('v', cleanBuild);
+    }
 
     const spectatorUrl = new URL(baseUrl.toString());
     spectatorUrl.searchParams.set('watch', cleanRoom);
+    if (includeVersionParam) {
+      spectatorUrl.searchParams.set('v', cleanBuild);
+    }
 
     return {
       roomId: cleanRoom,
@@ -368,10 +380,11 @@ export function buildCloudInviteUrls(
     };
   } catch {
     const stripped = normalizedBase.replace(/[?#].*$/, '').replace(/\/?$/, '/');
+    const vSuffix = includeVersionParam ? `&v=${encodeURIComponent(cleanBuild)}` : '';
     return {
       roomId: cleanRoom,
-      playerUrl: `${stripped}?room=${encodeURIComponent(cleanRoom)}&pin=${encodeURIComponent(cleanPin)}`,
-      spectatorUrl: `${stripped}?watch=${encodeURIComponent(cleanRoom)}`,
+      playerUrl: `${stripped}?room=${encodeURIComponent(cleanRoom)}&pin=${encodeURIComponent(cleanPin)}${vSuffix}`,
+      spectatorUrl: `${stripped}?watch=${encodeURIComponent(cleanRoom)}${vSuffix}`,
     };
   }
 }
@@ -766,6 +779,26 @@ function formatDbError(err: unknown): string {
     return [code, msg].filter(Boolean).join(': ').slice(0, 140) || 'db_error';
   }
   return String(err).slice(0, 120);
+}
+
+async function withPromiseTimeout<T>(
+  promise: PromiseLike<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label}:timeout(${timeoutMs}ms)`));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve(promise), timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 /** Быстрая проверка работоспособности Supabase Realtime из Настроек хоста */
@@ -1284,6 +1317,10 @@ export class CloudHostTransport {
 
     this.startDbActionPolling();
     this.attachAndSubscribe(this.channel);
+    // Сразу публикуем стартовый снапшот комнаты в public.draft_rooms (t = 0ms, не дожидаясь WS SUBSCRIBED!)
+    if (hasSupabaseDbClient(this.supabase) && this.lastDbSyncRev < 0) {
+      this.broadcastSnapshot(true);
+    }
   }
 
   private createChannel(): RealtimeChannel {
@@ -1361,7 +1398,7 @@ export class CloudHostTransport {
     this.stopDbActionPolling();
     this.dbActionPollTimer = setInterval(() => {
       void this.pollDbActions();
-    }, CLOUD_DB_ACTION_FALLBACK_MS);
+    }, CLOUD_DB_ACTION_POLL_MS);
   }
 
   private stopDbActionPolling(): void {
@@ -2014,8 +2051,7 @@ export class CloudHostTransport {
         if (
           this.activeChunkSend &&
           !this.activeChunkSend.cancelled &&
-          this.activeChunkSend.rev === sendRev &&
-          !force
+          this.activeChunkSend.rev === sendRev
         ) {
           return snapshotToSend;
         }
@@ -2206,6 +2242,8 @@ export class CloudClientTransport {
   private lastDbSyncRev = -1;
   private lastDbError: string | null = null;
   private dbPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsConnectWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private initialDbRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private dbFetchInFlight = false;
   private lastDbJoinKey: string | null = null;
 
@@ -2231,11 +2269,21 @@ export class CloudClientTransport {
     this.supabase = createCloudSupabaseClient(options.config);
     this.channel = this.createChannel();
 
-    this.attachAndSubscribe(this.channel);
+    // HTTPS-first старт (t = 0ms): немедленный SELECT из public.draft_rooms параллельно с WS, без ожидания SUBSCRIBED!
     if (hasSupabaseDbClient(this.supabase)) {
-      void this.fetchSnapshotFromDb('initial_connect', true);
+      void this.fetchSnapshotFromDb('initial_connect', true).then((applied) => {
+        if (!applied && !this.receivedSnapshot && !this.disconnected && this.httpsFallbackAvailable) {
+          this.initialDbRetryTimer = setTimeout(() => {
+            this.initialDbRetryTimer = null;
+            if (!this.receivedSnapshot && !this.disconnected) {
+              void this.fetchSnapshotFromDb('initial_retry', true);
+            }
+          }, 350);
+        }
+      });
       this.scheduleDbPoll();
     }
+    this.attachAndSubscribe(this.channel);
   }
 
   private createChannel(): RealtimeChannel {
@@ -2527,6 +2575,31 @@ export class CloudClientTransport {
     }
   }
 
+  private clearWsConnectWatchdog(): void {
+    if (this.wsConnectWatchdogTimer !== null) {
+      clearTimeout(this.wsConnectWatchdogTimer);
+      this.wsConnectWatchdogTimer = null;
+    }
+  }
+
+  private startWsConnectWatchdog(): void {
+    this.clearWsConnectWatchdog();
+    if (this.disconnected || this.subscribed || !this.httpsFallbackAvailable || !hasSupabaseDbClient(this.supabase)) {
+      return;
+    }
+    this.wsConnectWatchdogTimer = setTimeout(() => {
+      this.wsConnectWatchdogTimer = null;
+      if (this.disconnected || this.subscribed) return;
+      if (!this.preferHttpTransport) {
+        this.preferHttpTransport = true;
+        this.pushLog(`transport switched: ws -> https_fallback (reason=ws_connect_timeout_${CLOUD_WS_CONNECT_TIMEOUT_MS}ms)`);
+      }
+      this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
+      void this.fetchSnapshotFromDb('ws_connect_timeout', !this.receivedSnapshot);
+      this.scheduleDbPoll();
+    }, CLOUD_WS_CONNECT_TIMEOUT_MS);
+  }
+
   private scheduleDbPoll(): void {
     this.stopDbPoll();
     if (this.disconnected || !this.httpsFallbackAvailable || !hasSupabaseDbClient(this.supabase)) {
@@ -2561,11 +2634,15 @@ export class CloudClientTransport {
     try {
       let needFullFetch = forceFull || !this.receivedSnapshot;
       if (!needFullFetch) {
-        const headerRes = await this.supabase
-          .from('draft_rooms')
-          .select('rev, phase')
-          .eq('room_code', this.roomId)
-          .maybeSingle();
+        const headerRes = await withPromiseTimeout(
+          this.supabase
+            .from('draft_rooms')
+            .select('rev, phase')
+            .eq('room_code', this.roomId)
+            .maybeSingle(),
+          CLOUD_DB_FETCH_TIMEOUT_MS,
+          'draft_rooms_header',
+        );
         if (headerRes.error) {
           if (isMissingTableError(headerRes.error)) {
             this.disableDbFallbackUnavailable('draft_rooms header');
@@ -2589,11 +2666,15 @@ export class CloudClientTransport {
         }
       }
 
-      const fullRes = await this.supabase
-        .from('draft_rooms')
-        .select('*')
-        .eq('room_code', this.roomId)
-        .maybeSingle();
+      const fullRes = await withPromiseTimeout(
+        this.supabase
+          .from('draft_rooms')
+          .select('*')
+          .eq('room_code', this.roomId)
+          .maybeSingle(),
+        CLOUD_DB_FETCH_TIMEOUT_MS,
+        'draft_rooms_select',
+      );
       if (fullRes.error) {
         if (isMissingTableError(fullRes.error)) {
           this.disableDbFallbackUnavailable('draft_rooms select');
@@ -2842,8 +2923,9 @@ export class CloudClientTransport {
       });
 
     this.channelStatus = 'JOINING';
-    this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
+    this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
     this.emitDiagnostics();
+    this.startWsConnectWatchdog();
 
     activeChannel.subscribe(async (status, err) => {
       if (isStale()) return;
@@ -2855,6 +2937,7 @@ export class CloudClientTransport {
         this.subscribed = true;
         this.reconnectAttempts = 0;
         this.syncRetryAttempts = 0;
+        this.clearWsConnectWatchdog();
         if (this.reconnectTimer !== null) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
@@ -3098,7 +3181,12 @@ export class CloudClientTransport {
       ...body,
     };
 
-    const wsBroken = !this.subscribed || this.preferHttpTransport;
+    const wsBroken = !this.subscribed || this.preferHttpTransport || this.wsFailureStreak > 0;
+    const isCriticalParallelAction =
+      event === 'player_ready' ||
+      ('action' in body && body.action.type === 'BAN_FORMATION');
+    const shouldInsertDbImmediately = canUseDb && (wsBroken || isCriticalParallelAction);
+
     const cmd: PendingClientCommand = {
       actionId,
       event,
@@ -3106,7 +3194,7 @@ export class CloudClientTransport {
       payload,
       matchesSnapshot: (snap) => snapshotSatisfiesGuestCommand(snap, event, body),
       dbFallbackTimer:
-        canUseDb && !wsBroken
+        canUseDb && !shouldInsertDbImmediately
           ? setTimeout(() => {
               if (this.pending?.actionId === actionId) {
                 void this.insertActionToDb(actionId, event, payload);
@@ -3144,10 +3232,12 @@ export class CloudClientTransport {
 
     this.pending = cmd;
     this.callbacks.onPending?.(true);
-    if (wsBroken && canUseDb) {
-      // Если WS мёртв/в резервном режиме — пишем команду в draft_actions немедленно по HTTPS!
+    if (shouldInsertDbImmediately) {
+      // Критичные шаги (SET_READY, BAN_FORMATION) и любые ходы при нестабильном WS пишем в draft_actions сразу (0ms)!
       void this.insertActionToDb(actionId, event, payload);
-      this.scheduleDbPoll();
+      if (wsBroken) {
+        this.scheduleDbPoll();
+      }
     }
     if (this.subscribed || canTryHttp) {
       void this.dispatchAttempt(cmd, 'ws_with_http_fallback', 'try1');
@@ -3241,6 +3331,11 @@ export class CloudClientTransport {
     this.channelGeneration += 1;
     clearInterval(this.recoveryTimer);
     this.stopDbPoll();
+    this.clearWsConnectWatchdog();
+    if (this.initialDbRetryTimer !== null) {
+      clearTimeout(this.initialDbRetryTimer);
+      this.initialDbRetryTimer = null;
+    }
     this.clearPending();
     this.clearPendingMeta();
     this.chunkAssembly = null;

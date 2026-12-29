@@ -836,6 +836,7 @@ export function FutCard({
       src={resolvedPortraitSrc}
       alt={card.name}
       loading={isDetail ? 'eager' : 'lazy'}
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setPortraitIndex((idx) => idx + 1)}
     />
@@ -875,6 +876,7 @@ export function FutCard({
                 className="fc-card__shield"
                 src={activeShellSrc}
                 alt=""
+                loading={isDetail ? 'eager' : 'lazy'}
                 decoding="async"
                 onError={() => setShellIndex((idx) => idx + 1)}
               />

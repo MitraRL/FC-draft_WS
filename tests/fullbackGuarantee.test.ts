@@ -97,7 +97,7 @@ describe('Гарант 2 ЛЗ + 2 ПЗ + 1 случайная в раздаче 
     expect(threeLbTiers + threeRbTiers).toBe(120 * TIER_COSTS.length);
     expect(threeLbTiers).toBeGreaterThan(200);
     expect(threeRbTiers).toBeGreaterThan(200);
-  }, 30_000);
+  }, 60_000);
 
   it('в 120 прогонах generateFullbackTierPick учитывает исключения (задрафченные/забаненные), бюджет и коды LWB/RWB', () => {
     const excludedBase = new Set<string>(

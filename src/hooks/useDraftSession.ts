@@ -58,6 +58,7 @@ import {
   type TunnelState,
   type WatchRoomAck,
 } from '@shared/types';
+import { checkAndAutoReloadIfOutdated } from '../utils/cacheBust';
 import { readRecentDraftSessions, rememberDraftSession } from '../utils/recentDraftSessions';
 import {
   getPinFromCurrentUrl,
@@ -336,6 +337,14 @@ export function useDraftSession(
     () => isBuildVersionMismatch(hostBuildId, clientBuildId),
     [clientBuildId, hostBuildId],
   );
+  useEffect(() => {
+    if (!isBuildMismatch || isElectron) return;
+    void checkAndAutoReloadIfOutdated({
+      currentBuildId: clientBuildId,
+      targetHintBuildId: hostBuildId,
+      isElectron,
+    });
+  }, [clientBuildId, hostBuildId, isBuildMismatch, isElectron]);
   const cloudDiagnosticsRef = useRef<CloudDiagnosticsSnapshot | null>(null);
   const [syncFeedback, setSyncFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const syncFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -484,6 +493,7 @@ export function useDraftSession(
         resolvedCloudConfig.publicWebUrl,
         runtime.roomId,
         runtime.playerPin,
+        clientBuildId,
       );
       runtime.lobbyState = {
         ...runtime.lobbyState,
@@ -1388,7 +1398,7 @@ export function useDraftSession(
         const controlMode: ControlMode = options.controlMode ?? 'PLAYERS';
         const roomId = generateCloudRoomId(8);
         const playerPin = generateCloudPlayerPin(12);
-        const cloudLinks = buildCloudInviteUrls(cfg.publicWebUrl, roomId, playerPin);
+        const cloudLinks = buildCloudInviteUrls(cfg.publicWebUrl, roomId, playerPin, clientBuildId);
 
         const mergedSettings: DraftSettings = normalizeDraftFormationSettings(
           {
@@ -1690,6 +1700,9 @@ export function useDraftSession(
           draftState: null,
           transport,
         };
+
+        // Гарантируем немедленный upsert начального снапшота в public.draft_rooms до показа ссылки
+        transport.broadcastSnapshot(true);
 
         setIdentity(hostIdentity);
         identityRef.current = hostIdentity;

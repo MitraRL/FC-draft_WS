@@ -1,14 +1,22 @@
 import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  CLOUD_DB_ACTION_FALLBACK_MS,
+  CLOUD_DB_ACTION_POLL_MS,
   CLOUD_DB_POLL_FALLBACK_MS,
   CLOUD_DB_POLL_HEALTHY_MS,
   CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS,
+  CLOUD_WS_CONNECT_TIMEOUT_MS,
   CloudClientTransport,
   CloudHostTransport,
+  buildCloudInviteUrls,
   isRawSocketClosedError,
+  parseCloudUrlParams,
 } from '../shared/cloudRealtime';
+import {
+  CACHE_RELOAD_STORAGE_KEY,
+  buildVersionedReloadUrl,
+  checkAndAutoReloadIfOutdated,
+} from '../src/utils/cacheBust';
 import { generateDraftPack } from '../shared/data/mockCards';
 import {
   DEFAULT_DRAFT_SETTINGS,
@@ -395,14 +403,14 @@ describe('Двусторонний HTTPS-транспорт (draft_rooms / draft
       };
       mockEnv.actions.push(dupActionRow);
 
-      // Через 900ms хост забирает действие из draft_actions, применяет ровно 1 раз и публикует rev=56 в draft_rooms
-      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_FALLBACK_MS + 50);
+      // Через 600ms хост забирает действие из draft_actions, применяет ровно 1 раз и публикует rev=56 в draft_rooms
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_POLL_MS + 50);
       expect(hostApplyCount).toBe(1);
       expect(rev).toBe(56);
       expect(state.rounds[0]!.bannedCardIds).toEqual([targetCardId]);
       expect(mockEnv.rooms.get(ROOM)?.rev).toBe(56);
 
-      // Через <= 1000ms гость на HTTPS-поллинге забирает rev=56 из draft_rooms и снимает pending!
+      // Через <= 800ms гость на HTTPS-поллинге забирает rev=56 из draft_rooms и снимает pending!
       await vi.advanceTimersByTimeAsync(CLOUD_DB_POLL_FALLBACK_MS + 50);
       expect(guestPending).toBe(false);
       expect(guest.getDiagnostics().lastSnapshotRev).toBe(56);
@@ -582,5 +590,264 @@ describe('Двусторонний HTTPS-транспорт (draft_rooms / draft
       await client2.disconnect();
       await host2.closeRoom();
     }
+  });
+
+  it('проходит полный цикл вход (< 500ms) → Готов → Вето → Раунд 1 → бан/пик при полностью висящем/мёртвом WebSocket (без 1006 и без F5)', async () => {
+    vi.useFakeTimers();
+    mockEnv.reset();
+    // WebSocket полностью молчит / не подключается (завис в JOINING) у обеих сторон!
+    mockEnv.autoSubscribe = false;
+    mockEnv.wsBlockedForClient = true;
+
+    const settings = {
+      ...DEFAULT_DRAFT_SETTINGS,
+      formationId: '3-5-2' as const,
+      formationSelectionMode: 'veto' as const,
+      formationVetoPoolSize: 3,
+      formationVetoFirstBan: 'BLUE' as const,
+      appMode: 'ONLINE' as const,
+      initialControlMode: 'PLAYERS' as const,
+      redName: 'Host',
+      blueName: 'Guest',
+    };
+    const participants = [
+      { role: 'HOST' as const, name: 'Host', side: 'RED' as const, ready: true, connected: true },
+    ] as Array<{ role: 'HOST' | 'GUEST'; name: string; side: 'RED' | 'BLUE'; ready: boolean; connected: boolean }>;
+
+    let state: DraftState | null = null;
+    let rev = 1;
+    let readyCount = 0;
+    let actionCount = 0;
+
+    const host = new CloudHostTransport({
+      config: testConfig,
+      roomId: 'FLOW1234',
+      playerPin: PIN,
+      hostName: 'Host',
+      hostClientId: 'host-flow',
+      hostBuildId: 'c999999',
+      callbacks: {
+        buildSnapshot: (hostNow) =>
+          buildPublicDraftSnapshot(state, {
+            roomId: 'FLOW1234',
+            hostBuildId: 'c999999',
+            hostNow,
+            stateVersion: rev,
+            phase: state ? 'DRAFTING' : 'LOBBY',
+            lobby: {
+              hostSide: 'RED',
+              hostName: 'Host',
+              guestName: participants.find((p) => p.role === 'GUEST')?.name ?? null,
+              participants,
+              settings,
+              formationId: state?.formation.id ?? '3-5-2',
+              controlMode: 'PLAYERS',
+            },
+          }),
+        onPresenceChanged() {},
+        onPlayerJoin: ({ name }) => {
+          if (!participants.some((p) => p.role === 'GUEST')) {
+            participants.push({ role: 'GUEST', name, side: 'BLUE', ready: false, connected: true });
+            rev += 1;
+            host.broadcastSnapshot(true);
+          }
+        },
+        onPlayerReady: ({ ready }) => {
+          readyCount += 1;
+          const guest = participants.find((p) => p.role === 'GUEST')!;
+          guest.ready = ready;
+          // Автостарт в фазу вето (formation_veto), как только оба готовы
+          if (ready) {
+            state = createInitialDraftState({ settings, sourceCards: realCards, seed: 303 });
+          }
+          rev += 1;
+          host.broadcastSnapshot(true);
+        },
+        onPlayerAction: ({ action }) => {
+          actionCount += 1;
+          const res = applyDraftAction(
+            state!,
+            action,
+            { isHost: false, actorSide: 'BLUE' },
+            Date.now(),
+            { sourceCards: realCards },
+          );
+          if (!res.ok) return res.message;
+          state = res.state;
+          rev += 1;
+          host.broadcastSnapshot(true);
+        },
+      },
+    });
+
+    // Сразу при создании комнаты (t = 0ms, без WS SUBSCRIBED!) таблица draft_rooms уже заполнена rev=1
+    await vi.advanceTimersByTimeAsync(10);
+    expect(mockEnv.rooms.get('FLOW1234')?.rev).toBe(1);
+    expect(mockEnv.rooms.get('FLOW1234')?.phase).toBe('lobby');
+
+    const guestRoomRef: { current: RoomSnapshot | null } = { current: null };
+    const guestStatuses: Array<{ status: string; error?: string }> = [];
+    const guest = new CloudClientTransport({
+      config: testConfig,
+      roomId: 'FLOW1234',
+      role: 'player',
+      clientId: 'guest-flow',
+      pin: PIN,
+      playerName: 'Guest',
+      clientBuildId: 'c999999',
+      callbacks: {
+        onRoomClosed() {},
+        onStatusChanged: (status, error) => guestStatuses.push({ status, error }),
+        onSnapshot: (snap) => {
+          guestRoomRef.current = hydratePublicSnapshotToRoomSnapshot(snap);
+        },
+      },
+    });
+
+    try {
+      // 1) Мгновенный HTTPS-first вход (< 500ms, не дожидаясь WS!)
+      await vi.advanceTimersByTimeAsync(50);
+      expect(guestRoomRef.current?.lobby.phase).toBe('LOBBY');
+      expect(guest.getDiagnostics().lastDbSyncRev).toBe(1);
+
+      // 2) WS висит в JOINING > 2.5с -> тихий автопереход в https_fallback без красных ошибок!
+      await vi.advanceTimersByTimeAsync(CLOUD_WS_CONNECT_TIMEOUT_MS + 50);
+      expect(guest.getDiagnostics().transportMode).toBe('https_fallback');
+      expect(guestStatuses.some((s) => s.status === 'ERROR')).toBe(false);
+
+      // 3) Вход игрока + «Готов» через draft_actions -> хост запускает вето (formation_veto)
+      guest.sendPlayerJoin('Guest');
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_POLL_MS + 50);
+      guest.sendPlayerReady(true);
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_POLL_MS + CLOUD_DB_POLL_FALLBACK_MS + 100);
+      expect(readyCount).toBe(1);
+      expect(guestRoomRef.current?.draft?.status).toBe('FORMATION_VETO');
+
+      // 4) Гость банит схему в вето через draft_actions -> хост банит 2-ю -> старт Раунда 1 (30/30 карт)
+      const vetoPool = guestRoomRef.current!.draft!.formationVeto!.pool;
+      guest.sendPlayerAction({ type: 'BAN_FORMATION', formationId: vetoPool[0]! });
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_POLL_MS + CLOUD_DB_POLL_FALLBACK_MS + 100);
+      expect(actionCount).toBe(1);
+      expect(state!.formationVeto!.bans).toHaveLength(1);
+
+      const hostBan = applyDraftAction(
+        state!,
+        { type: 'BAN_FORMATION', formationId: vetoPool[1]! },
+        { isHost: true, actorSide: 'RED' },
+        Date.now(),
+        { sourceCards: realCards },
+      );
+      expect(hostBan.ok).toBe(true);
+      state = hostBan.ok ? hostBan.state : state;
+      const startDraft = applyDraftAction(
+        state!,
+        { type: 'START_DRAFT_AFTER_VETO' },
+        { isHost: true, actorSide: 'RED' },
+        Date.now(),
+        { sourceCards: realCards },
+      );
+      expect(startDraft.ok).toBe(true);
+      state = startDraft.ok ? startDraft.state : state;
+      // Переводим ход на BLUE (гость) для проверки бана в Раунде 1 по HTTPS
+      const blueTurnIdx = state!.rounds[0]!.turnTape.findIndex((s) => s.type === 'BAN' && s.side === 'BLUE');
+      state = {
+        ...state!,
+        currentStepIndex: blueTurnIdx,
+        currentTurn: state!.rounds[0]!.turnTape[blueTurnIdx]!,
+      };
+      rev += 1;
+      host.broadcastSnapshot(true);
+
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_POLL_FALLBACK_MS + 100);
+      expect(guestRoomRef.current?.draft?.status).toBe('IN_PROGRESS');
+      expect(guestRoomRef.current?.draft?.rounds[0]?.cards).toHaveLength(30);
+
+      // 5) Бан карты в Раунде 1 через draft_actions -> доска обновилась у гостя без F5
+      const cardToBan = guestRoomRef.current!.draft!.rounds[0]!.cards[0]!.id;
+      guest.sendPlayerAction({ type: 'BAN_CARD', cardId: cardToBan });
+      await vi.advanceTimersByTimeAsync(CLOUD_DB_ACTION_POLL_MS + CLOUD_DB_POLL_FALLBACK_MS + 100);
+      expect(actionCount).toBe(2);
+      expect(guestRoomRef.current?.draft?.rounds[0]?.bannedCardIds).toContain(cardToBan);
+      expect(guestStatuses.some((s) => s.status === 'ERROR')).toBe(false);
+    } finally {
+      await guest.disconnect();
+      await host.closeRoom();
+    }
+  });
+
+  it('автосброс кэша GitHub Pages: добавляет &v=<buildId> в ссылки, однократно перезагружает устаревшего клиента и защищает от цикла через sessionStorage', async () => {
+    // 1) Ссылки содержат &v=<buildId>, а парсер URL корректно извлекает room/pin/watch
+    const links = buildCloudInviteUrls('https://mitrarl.github.io/FC-draft_WS/', 'ABCD1234', 'SecretPin999', 'a1b2c3d');
+    expect(links.playerUrl).toBe('https://mitrarl.github.io/FC-draft_WS/?room=ABCD1234&pin=SecretPin999&v=a1b2c3d');
+    expect(links.spectatorUrl).toBe('https://mitrarl.github.io/FC-draft_WS/?watch=ABCD1234&v=a1b2c3d');
+    expect(parseCloudUrlParams(new URL(links.playerUrl).search)).toEqual({
+      role: 'player',
+      roomId: 'ABCD1234',
+      pin: 'SecretPin999',
+    });
+    expect(parseCloudUrlParams(new URL(links.spectatorUrl).search)).toEqual({
+      role: 'spectator',
+      roomId: 'ABCD1234',
+    });
+    expect(
+      buildVersionedReloadUrl('https://mitrarl.github.io/FC-draft_WS/?room=ABCD1234&pin=SecretPin999&v=old0000', 'new9999'),
+    ).toBe('https://mitrarl.github.io/FC-draft_WS/?room=ABCD1234&pin=SecretPin999&v=new9999');
+
+    // 2) Устаревший клиент (old0000) при version.json=new9999 делает ровно 1 replace() и НЕ уходит в цикл благодаря sessionStorage
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+    const replaceMock = vi.fn();
+    const locationObj = {
+      href: 'https://mitrarl.github.io/FC-draft_WS/?room=ABCD1234&pin=SecretPin999',
+      replace: replaceMock,
+    };
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ buildId: 'new9999' }),
+    })) as unknown as typeof fetch;
+
+    const first = await checkAndAutoReloadIfOutdated({
+      currentBuildId: 'old0000',
+      fetchImpl: fetchMock,
+      locationObj,
+      storage,
+      isElectron: false,
+    });
+    expect(first.reloaded).toBe(true);
+    expect(first.serverBuildId).toBe('new9999');
+    expect(replaceMock).toHaveBeenCalledTimes(1);
+    expect(replaceMock).toHaveBeenCalledWith(
+      'https://mitrarl.github.io/FC-draft_WS/?room=ABCD1234&pin=SecretPin999&v=new9999',
+    );
+    expect(store.get(CACHE_RELOAD_STORAGE_KEY)).toBe('new9999');
+
+    // Повторная проверка для того же serverBuildId -> заблокирована sessionStorage (0 повторных перезагрузок!)
+    const second = await checkAndAutoReloadIfOutdated({
+      currentBuildId: 'old0000',
+      fetchImpl: fetchMock,
+      locationObj,
+      storage,
+      isElectron: false,
+    });
+    expect(second.reloaded).toBe(false);
+    expect(second.skippedReason).toBe('already_reloaded');
+    expect(replaceMock).toHaveBeenCalledTimes(1);
+
+    // Актуальный клиент (new9999 === new9999) -> перезагрузка не нужна
+    const upToDate = await checkAndAutoReloadIfOutdated({
+      currentBuildId: 'new9999',
+      fetchImpl: fetchMock,
+      locationObj,
+      storage,
+      isElectron: false,
+    });
+    expect(upToDate.reloaded).toBe(false);
+    expect(upToDate.skippedReason).toBe('up_to_date');
   });
 });

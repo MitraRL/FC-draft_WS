@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { History, X } from 'lucide-react';
+import { parseCloudUrlParams } from '@shared/cloudRealtime';
 import { MOCK_CARDS, generateDraftPack } from '@shared/data/mockCards';
 import { DEFAULT_DRAFT_SETTINGS } from '@shared/engine/draftEngine';
 import {
@@ -40,12 +41,21 @@ import {
   type TierPriceThresholds,
 } from '@shared/types';
 import { DraftStage } from './components/DraftStage';
-import { DraftSummary, MatchHistoryPanel } from './components/DraftSummary';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FormationVetoStage } from './components/FormationVetoStage';
 import { LobbyScreen } from './components/LobbyScreen';
-import { SettingsStudio, type StudioTab } from './components/SettingsStudio';
+import type { StudioTab } from './components/SettingsStudio';
 import { useDraftSession } from './hooks/useDraftSession';
+
+const LazyDraftSummary = lazy(() =>
+  import('./components/DraftSummary').then((m) => ({ default: m.DraftSummary })),
+);
+const LazyMatchHistoryPanel = lazy(() =>
+  import('./components/DraftSummary').then((m) => ({ default: m.MatchHistoryPanel })),
+);
+const LazySettingsStudio = lazy(() =>
+  import('./components/SettingsStudio').then((m) => ({ default: m.SettingsStudio })),
+);
 import {
   loadPersistedData,
   mergeDraftSettings,
@@ -151,6 +161,18 @@ export function App() {
   const [futDbSyncProgress, setFutDbSyncProgress] = useState<FutDbSyncProgress | null>(null);
 
   const [draftPack, setDraftPack] = useState<GeneratedDraftPack>(() => {
+    const isCloudWebGuest =
+      typeof window !== 'undefined' &&
+      !window.electronBridge &&
+      parseCloudUrlParams(window.location.search).role !== 'none';
+    if (isCloudWebGuest) {
+      // Веб-гость и наблюдатель получают раунды от хоста — не тратим время на генерацию локального пака при старте
+      return {
+        formationId: studioSettings.formationId,
+        rounds: [],
+        pandoraPool: { good: [], weak: [] },
+      };
+    }
     try {
       return generateDraftPack(
         studioSettings.formationId,
@@ -1220,24 +1242,32 @@ export function App() {
         </ErrorBoundary>
       ) : showSummaryScreen ? (
         <ErrorBoundary onError={session.reportClientError}>
-          <DraftSummary
-            draft={session.draft}
-            mySide={session.identity?.side ?? 'RED'}
-            isHost={session.isHost}
-            isOnline={session.appMode === 'ONLINE'}
-            isWatchSpectator={session.isWatchSpectator}
-            spectatorCount={session.spectatorCount}
-            watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel?.watchUrl ?? session.lobby?.primaryLanWatchUrl}
-            history={matchHistory}
-            onSaveMatchHistory={handleSaveMatchHistory}
-            onDeleteHistoryEntry={handleDeleteHistoryEntry}
-            onUndo={() => void session.dispatchDraftAction({ type: 'UNDO' })}
-            onSwapSlots={(side, fromSlotId, toSlotId) =>
-              void session.dispatchDraftAction({ type: 'SWAP_SLOTS', side, fromSlotId, toSlotId })
+          <Suspense
+            fallback={
+              <div className="flex min-h-screen items-center justify-center bg-[#080c16] text-sm font-semibold text-slate-300">
+                Загружаем экран итогов…
+              </div>
             }
-            onInspectBoard={() => setInspectBoardAfterFinish(true)}
-            onReturnToLobby={() => void session.returnToLobby()}
-          />
+          >
+            <LazyDraftSummary
+              draft={session.draft}
+              mySide={session.identity?.side ?? 'RED'}
+              isHost={session.isHost}
+              isOnline={session.appMode === 'ONLINE'}
+              isWatchSpectator={session.isWatchSpectator}
+              spectatorCount={session.spectatorCount}
+              watchUrl={session.lobby?.cloudLinks?.spectatorUrl ?? session.lobby?.tunnel?.watchUrl ?? session.lobby?.primaryLanWatchUrl}
+              history={matchHistory}
+              onSaveMatchHistory={handleSaveMatchHistory}
+              onDeleteHistoryEntry={handleDeleteHistoryEntry}
+              onUndo={() => void session.dispatchDraftAction({ type: 'UNDO' })}
+              onSwapSlots={(side, fromSlotId, toSlotId) =>
+                void session.dispatchDraftAction({ type: 'SWAP_SLOTS', side, fromSlotId, toSlotId })
+              }
+              onInspectBoard={() => setInspectBoardAfterFinish(true)}
+              onReturnToLobby={() => void session.returnToLobby()}
+            />
+          </Suspense>
         </ErrorBoundary>
       ) : (
         <ErrorBoundary onError={session.reportClientError}>
@@ -1256,59 +1286,63 @@ export function App() {
         </ErrorBoundary>
       )}
 
-      {/* Вкладка / студия Настроек и Конструктора раундов */}
-      <SettingsStudio
-        open={studioOpen && !session.isWatchSpectator}
-        initialTab={studioInitialTab}
-        cloudOnlineConfig={cloudOnlineConfig}
-        onSaveCloudOnlineConfig={(cfg) => {
-          setCloudOnlineConfig(cfg);
-          persistAll({ cloudOnlineConfig: cfg });
-        }}
-        readOnly={isDrafting || (session.phase === 'LOBBY' && !session.isHost)}
-        settings={studioActiveSettings}
-        customPresets={customPresets}
-        cardDatabase={cardDatabase}
-        dbStats={dbStats}
-        minGoldOvr={minGoldOvr}
-        tierThresholds={tierThresholds}
-        ovrThresholds={ovrThresholds}
-        syncProgress={syncProgress}
-        futDbConfig={futDbConfig}
-        futDbSyncProgress={futDbSyncProgress}
-        specialSyncProgress={specialSyncProgress}
-        draftPack={studioActivePack}
-        onChangeSettings={handleChangeStudioSettings}
-        onChangePack={handleChangeDraftPack}
-        onAddCustomPreset={handleAddCustomPreset}
-        onDeleteCustomPreset={handleDeleteCustomPreset}
-        onAddCustomCard={handleAddCustomCard}
-        onChangeMinGoldOvr={handleChangeMinGoldOvr}
-        onImportExternalDb={handleImportExternalDb}
-        onApplyPromoPatch={handleApplyPromoPatch}
-        onCreatePromoFromBase={handleCreatePromoFromBase}
-        onFetchOpenUrlDb={handleFetchOpenUrlDb}
-        onSyncFc27={session.isElectron ? handleSyncFc27 : undefined}
-        onStopFc27Sync={session.isElectron ? handleStopFc27Sync : undefined}
-        onSaveFutDbConfig={handleSaveFutDbConfig}
-        onTestFutDbKey={session.isElectron ? handleTestFutDbKey : undefined}
-        onSyncFutDb={session.isElectron ? handleSyncFutDb : undefined}
-        onSyncSpecialCards={session.isElectron ? handleSyncSpecialCards : undefined}
-        r2={session.isElectron ? { status: r2Status, busy: r2Busy, error: r2Error, sync: syncFutggR2Now } : undefined}
-        onImportGgRatings={session.isElectron ? handleImportGgRatings : undefined}
-        onStopSpecialCardsSync={session.isElectron ? () => { void window.electronBridge?.stopSpecialCardsSync(); } : undefined}
-        onStopFutDbSync={session.isElectron ? handleStopFutDbSync : undefined}
-        onResetFutDbProgress={session.isElectron ? handleResetFutDbProgress : undefined}
-        onRecalculateTiers={handleRecalculateTiers}
-        onResetExternalDb={handleResetExternalDb}
-        onClose={() => setStudioOpen(false)}
-        onReturnToLobby={
-          isDrafting && session.isHost ? () => void session.returnToLobby() : undefined
-        }
-        returnButtonLabel={
-          session.appMode === 'ONLINE' ? 'Вернуть комнату в лобби' : 'Выйти в стартовое меню'
-        }
-      />
+      {/* Вкладка / студия Настроек и Конструктора раундов (подгружается лениво только при открытии) */}
+      {studioOpen && !session.isWatchSpectator && (
+        <Suspense fallback={null}>
+          <LazySettingsStudio
+            open
+            initialTab={studioInitialTab}
+            cloudOnlineConfig={cloudOnlineConfig}
+            onSaveCloudOnlineConfig={(cfg) => {
+              setCloudOnlineConfig(cfg);
+              persistAll({ cloudOnlineConfig: cfg });
+            }}
+            readOnly={isDrafting || (session.phase === 'LOBBY' && !session.isHost)}
+            settings={studioActiveSettings}
+            customPresets={customPresets}
+            cardDatabase={cardDatabase}
+            dbStats={dbStats}
+            minGoldOvr={minGoldOvr}
+            tierThresholds={tierThresholds}
+            ovrThresholds={ovrThresholds}
+            syncProgress={syncProgress}
+            futDbConfig={futDbConfig}
+            futDbSyncProgress={futDbSyncProgress}
+            specialSyncProgress={specialSyncProgress}
+            draftPack={studioActivePack}
+            onChangeSettings={handleChangeStudioSettings}
+            onChangePack={handleChangeDraftPack}
+            onAddCustomPreset={handleAddCustomPreset}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
+            onAddCustomCard={handleAddCustomCard}
+            onChangeMinGoldOvr={handleChangeMinGoldOvr}
+            onImportExternalDb={handleImportExternalDb}
+            onApplyPromoPatch={handleApplyPromoPatch}
+            onCreatePromoFromBase={handleCreatePromoFromBase}
+            onFetchOpenUrlDb={handleFetchOpenUrlDb}
+            onSyncFc27={session.isElectron ? handleSyncFc27 : undefined}
+            onStopFc27Sync={session.isElectron ? handleStopFc27Sync : undefined}
+            onSaveFutDbConfig={handleSaveFutDbConfig}
+            onTestFutDbKey={session.isElectron ? handleTestFutDbKey : undefined}
+            onSyncFutDb={session.isElectron ? handleSyncFutDb : undefined}
+            onSyncSpecialCards={session.isElectron ? handleSyncSpecialCards : undefined}
+            r2={session.isElectron ? { status: r2Status, busy: r2Busy, error: r2Error, sync: syncFutggR2Now } : undefined}
+            onImportGgRatings={session.isElectron ? handleImportGgRatings : undefined}
+            onStopSpecialCardsSync={session.isElectron ? () => { void window.electronBridge?.stopSpecialCardsSync(); } : undefined}
+            onStopFutDbSync={session.isElectron ? handleStopFutDbSync : undefined}
+            onResetFutDbProgress={session.isElectron ? handleResetFutDbProgress : undefined}
+            onRecalculateTiers={handleRecalculateTiers}
+            onResetExternalDb={handleResetExternalDb}
+            onClose={() => setStudioOpen(false)}
+            onReturnToLobby={
+              isDrafting && session.isHost ? () => void session.returnToLobby() : undefined
+            }
+            returnButtonLabel={
+              session.appMode === 'ONLINE' ? 'Вернуть комнату в лобби' : 'Выйти в стартовое меню'
+            }
+          />
+        </Suspense>
+      )}
 
       {/* Модальное окно Истории матчей (H2H) со стартового экрана и из Лобби */}
       {historyModalOpen && (
@@ -1337,10 +1371,12 @@ export function App() {
               </button>
             </header>
             <div className="flex-1 overflow-y-auto p-6">
-              <MatchHistoryPanel
-                history={matchHistory}
-                onDeleteEntry={handleDeleteHistoryEntry}
-              />
+              <Suspense fallback={null}>
+                <LazyMatchHistoryPanel
+                  history={matchHistory}
+                  onDeleteEntry={handleDeleteHistoryEntry}
+                />
+              </Suspense>
             </div>
           </div>
         </div>

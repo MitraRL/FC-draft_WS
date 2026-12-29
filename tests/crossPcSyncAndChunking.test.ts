@@ -704,7 +704,7 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
     }
   });
 
-  it('последовательно отправляет чанки 2.8 КБ с pacing без burst и отменяет устаревший rev при новом обновлении', async () => {
+  it('последовательно отправляет чанки 2.4 КБ с pacing без burst и отменяет устаревший rev при новом обновлении', async () => {
     vi.useFakeTimers();
     bus.reset();
 
@@ -725,7 +725,7 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
       hostName: 'Host',
       hostClientId: 'host-paced',
       hostBuildId: 'b777777',
-      chunkPacingMs: 65,
+      chunkPacingMs: 40,
       callbacks: {
         buildSnapshot: (hostNow) =>
           buildPublicDraftSnapshot(state, { roomId: ROOM, hostNow, stateVersion: rev, hostBuildId: 'b777777' }),
