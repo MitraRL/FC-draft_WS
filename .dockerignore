@@ -1,0 +1,7 @@
+# Игнорируем всё, кроме relay-server/ — контекст Docker для Amvera весит < 2 МБ
+*
+!relay-server/
+!relay-server/**
+relay-server/node_modules/
+relay-server/**/desktop.ini
+relay-server/**/.DS_Store

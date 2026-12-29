@@ -570,13 +570,19 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               </button>
             )}
 
-            {session.appMode === 'ONLINE' && session.cloudTransportMode === 'https_fallback' && (
+            {session.appMode === 'ONLINE' &&
+              (session.cloudTransportMode === 'https_fallback' ||
+                session.cloudTransportMode === 'relay_polling') && (
               <span
                 data-testid="veto-https-fallback-pill"
-                title="WebSocket нестабилен — синхронизация идёт напрямую через HTTPS (резерв)"
+                title={
+                  session.cloudTransportMode === 'relay_polling'
+                    ? 'Синхронизация через релей-сервер (HTTP Long-Polling)'
+                    : 'WebSocket нестабилен — синхронизация идёт напрямую через HTTPS (резерв)'
+                }
                 className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[11px] font-bold text-sky-100"
               >
-                HTTPS (резерв)
+                {session.cloudTransportMode === 'relay_polling' ? 'relay (polling)' : 'HTTPS (резерв)'}
               </span>
             )}
 

@@ -84,6 +84,12 @@ export function readLocalPersistedData(): PersistedAppData {
       cloudOnlineConfig:
         parsed.cloudOnlineConfig && typeof parsed.cloudOnlineConfig === 'object'
           ? {
+              provider:
+                parsed.cloudOnlineConfig.provider === 'relay' ||
+                parsed.cloudOnlineConfig.provider === 'supabase'
+                  ? parsed.cloudOnlineConfig.provider
+                  : undefined,
+              relayServerUrl: String(parsed.cloudOnlineConfig.relayServerUrl ?? '').trim(),
               publicWebUrl: String(parsed.cloudOnlineConfig.publicWebUrl ?? '').trim(),
               supabaseUrl: String(parsed.cloudOnlineConfig.supabaseUrl ?? '').trim(),
               supabaseAnonKey: String(parsed.cloudOnlineConfig.supabaseAnonKey ?? '').trim(),
@@ -119,6 +125,12 @@ export async function loadPersistedData(): Promise<PersistedAppData> {
           cloudOnlineConfig:
             fromFile.cloudOnlineConfig && typeof fromFile.cloudOnlineConfig === 'object'
               ? {
+                  provider:
+                    fromFile.cloudOnlineConfig.provider === 'relay' ||
+                    fromFile.cloudOnlineConfig.provider === 'supabase'
+                      ? fromFile.cloudOnlineConfig.provider
+                      : undefined,
+                  relayServerUrl: String(fromFile.cloudOnlineConfig.relayServerUrl ?? '').trim(),
                   publicWebUrl: String(fromFile.cloudOnlineConfig.publicWebUrl ?? '').trim(),
                   supabaseUrl: String(fromFile.cloudOnlineConfig.supabaseUrl ?? '').trim(),
                   supabaseAnonKey: String(fromFile.cloudOnlineConfig.supabaseAnonKey ?? '').trim(),

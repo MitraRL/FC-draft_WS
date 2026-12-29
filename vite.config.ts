@@ -9,9 +9,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 function resolveBuildId(): string {
-  const envBuild = (process.env.VITE_BUILD_ID || process.env.GITHUB_SHA || '').trim();
-  if (envBuild) {
-    return envBuild.slice(0, 7);
+  const envExplicit = (process.env.VITE_BUILD_ID || '').trim();
+  if (envExplicit) {
+    return envExplicit.slice(0, 7);
+  }
+  try {
+    // Игнорируем чисто-артефактные коммиты relay-server/public, чтобы .exe, Amvera и GitHub Pages имели 100% единый __BUILD_ID__
+    const sourceSha = execSync('git log -n 1 --format=%h -- . ":(exclude)relay-server/public"', {
+      cwd: __dirname,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf8',
+    }).trim();
+    if (sourceSha) {
+      return sourceSha.slice(0, 7);
+    }
+  } catch {
+    // fallback ниже
+  }
+  const ghSha = (process.env.GITHUB_SHA || '').trim();
+  if (ghSha) {
+    return ghSha.slice(0, 7);
   }
   try {
     const sha = execSync('git rev-parse --short=7 HEAD', {

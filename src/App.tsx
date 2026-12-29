@@ -1230,6 +1230,10 @@ export function App() {
           historyCount={matchHistory.length}
           onChangeSettings={handleChangeStudioSettings}
           onChangePack={handleChangeDraftPack}
+          onChangeCloudOnlineConfig={(cfg) => {
+            setCloudOnlineConfig(cfg);
+            persistAll({ cloudOnlineConfig: cfg });
+          }}
           onOpenSettings={(tab?: unknown) => {
             setStudioInitialTab(typeof tab === 'string' ? (tab as StudioTab) : undefined);
             setStudioOpen(true);

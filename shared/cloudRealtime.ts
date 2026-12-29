@@ -17,6 +17,7 @@ import type {
   CloudRoomLinks,
   DraftAction,
   FormationId,
+  OnlineTransportProvider,
 } from './types';
 
 export const CLOUD_CHANNEL_PREFIX = 'fc27-draft:';
@@ -79,7 +80,11 @@ export type CloudChannelSocketStatus =
   | 'CHANNEL_ERROR'
   | 'CLOSED';
 
-export type CloudTransportMode = 'ws' | 'https_fallback';
+export type CloudTransportMode =
+  | 'ws'
+  | 'https_fallback'
+  | 'relay_websocket'
+  | 'relay_polling';
 
 export interface CloudDiagnosticsSnapshot {
   buildId: string;
@@ -88,8 +93,12 @@ export interface CloudDiagnosticsSnapshot {
   roomCode: string;
   channelName: string;
   channelStatus: CloudChannelSocketStatus;
+  provider?: OnlineTransportProvider;
+  serverUrl?: string;
   transportMode: CloudTransportMode;
+  transportLabel?: string;
   lastDbSyncRev: number;
+  lastDbRowFound?: boolean | null;
   lastDbError: string | null;
   lastAction: string | null;
   lastSendResult: string;
@@ -97,6 +106,40 @@ export interface CloudDiagnosticsSnapshot {
   lastRejectReason: string | null;
   lastSnapshotRev: number;
   last10Logs: string[];
+}
+
+export interface IOnlineHostTransport {
+  broadcastSnapshot: (force?: boolean) => PublicDraftSnapshot;
+  broadcastToast: (toast: PublicEventToast) => void;
+  triggerSyncResponse: () => void;
+  getDiagnostics: () => CloudDiagnosticsSnapshot;
+  closeRoom: (reason?: string) => Promise<void>;
+}
+
+export interface IOnlineClientTransport {
+  readonly playerClientId: string;
+  getDiagnostics: () => CloudDiagnosticsSnapshot;
+  requestSync: (preferDual?: boolean) => void;
+  requestSyncWithFeedback: (timeoutMs?: number) => Promise<ManualSyncFeedbackResult>;
+  sendPlayerJoin: (name: string) => void;
+  sendPlayerReady: (ready: boolean) => void;
+  sendPlayerAction: (action: GuestAllowedDraftAction) => void;
+  sendClientDiag: (reason: string, customError?: string) => void;
+  disconnect: () => Promise<void>;
+}
+
+export function formatCloudTransportLabel(mode: CloudTransportMode): string {
+  switch (mode) {
+    case 'relay_websocket':
+      return 'relay (websocket)';
+    case 'relay_polling':
+      return 'relay (polling)';
+    case 'https_fallback':
+      return 'HTTPS (резерв)';
+    case 'ws':
+    default:
+      return 'Supabase WS';
+  }
 }
 
 export interface CloudPresencePayload {
@@ -207,8 +250,8 @@ export function splitSnapshotIntoChunks(
 }
 
 export type ParsedCloudUrlRole =
-  | { role: 'player'; roomId: string; pin: string }
-  | { role: 'spectator'; roomId: string }
+  | { role: 'player'; roomId: string; pin: string; relayUrl?: string }
+  | { role: 'spectator'; roomId: string; relayUrl?: string }
   | { role: 'none' };
 
 export type GuestCommandAuthResult<TPayload> =
@@ -283,10 +326,103 @@ export function constantTimePinEquals(candidate: unknown, expected: string): boo
   return diff === 0;
 }
 
-/** Чтение переменных окружения Vite при сборке (для GitHub Pages и локального .env) */
+/** Нормализует URL собственного релей-сервера (https://... или http://localhost:3001 без завершающего /) */
+export function normalizeRelayServerUrl(raw?: string | null): string {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return '';
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const isLocalHost = /^(localhost|127\.0\.0\.1|192\.168\.|10\.|26\.)/i.test(candidate);
+    candidate = `${isLocalHost ? 'http' : 'https'}://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath === '/' ? '' : cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
+/** Проверяет, задан ли валидный URL собственного Socket.IO релей-сервера */
+export function isRelayServerConfigured(config: Partial<CloudOnlineConfig> | null | undefined): boolean {
+  const normalized = normalizeRelayServerUrl(config?.relayServerUrl);
+  return /^https?:\/\/[^/\s]+/i.test(normalized);
+}
+
+/** Определяет активный провайдер онлайна ('relay' или 'supabase') с обратной совместимостью */
+export function resolveActiveOnlineProvider(
+  config: Partial<CloudOnlineConfig> | null | undefined,
+): OnlineTransportProvider {
+  if (config?.provider === 'relay') return 'relay';
+  if (config?.provider === 'supabase') return 'supabase';
+  if (isRelayServerConfigured(config) && !isCloudSupabaseConfigured({
+    publicWebUrl: String(config?.publicWebUrl ?? ''),
+    supabaseUrl: String(config?.supabaseUrl ?? ''),
+    supabaseAnonKey: String(config?.supabaseAnonKey ?? ''),
+  })) {
+    return 'relay';
+  }
+  return 'supabase';
+}
+
+/** Проверяет, готов ли выбранный онлайн-транспорт (свой релей-сервер или Supabase) к созданию комнаты */
+export function isOnlineTransportConfigured(config: CloudOnlineConfig): boolean {
+  const provider = resolveActiveOnlineProvider(config);
+  return provider === 'relay'
+    ? isRelayServerConfigured(config)
+    : isCloudSupabaseConfigured(config);
+}
+
+/**
+ * Автоопределение URL релей-сервера для веб-клиента в браузере:
+ * - если в URL явно передан `?relay=https://...` — берём его;
+ * - если страница открыта НЕ на `*.github.io` и НЕ на локальном LAN/Vite порту (`5173`/`3742`)
+ *   (например, на `https://xxx.amvera.io`, `cloudpub.ru` или `http://localhost:3001`),
+ *   используем `window.location.origin` без CORS и без настроек у друга.
+ */
+export function detectBrowserRelayServerUrl(
+  search?: string,
+  locationObj?: { origin?: string; protocol?: string; hostname?: string; port?: string } | null,
+): string | null {
+  const rawSearch =
+    search ?? (typeof window !== 'undefined' ? window.location.search : '');
+  try {
+    const cleanSearch = rawSearch.startsWith('?') ? rawSearch : `?${rawSearch}`;
+    const params = new URLSearchParams(cleanSearch);
+    const explicitRelay = normalizeRelayServerUrl(params.get('relay'));
+    if (explicitRelay) {
+      return explicitRelay;
+    }
+  } catch {
+    // ignore malformed search
+  }
+
+  const loc = locationObj ?? (typeof window !== 'undefined' ? window.location : null);
+  if (!loc || !loc.origin) return null;
+  const protocol = String(loc.protocol ?? '').toLowerCase();
+  if (protocol !== 'http:' && protocol !== 'https:') return null;
+  const hostname = String(loc.hostname ?? '').toLowerCase();
+  const port = String(loc.port ?? '');
+  if (!hostname || hostname.endsWith('.github.io')) {
+    return null;
+  }
+  if (protocol === 'http:' && (port === '5173' || port === '3742')) {
+    return null;
+  }
+  return normalizeRelayServerUrl(loc.origin) || null;
+}
+
+/** Чтение переменных окружения Vite при сборке (для GitHub Pages, Amvera и локального .env) */
 export function getEnvCloudOnlineConfig(): CloudOnlineConfig {
   const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env ?? {};
+  const rawProvider = String(env.VITE_ONLINE_PROVIDER ?? '').trim().toLowerCase();
+  const provider: OnlineTransportProvider | undefined =
+    rawProvider === 'relay' || rawProvider === 'supabase' ? rawProvider : undefined;
   return {
+    provider,
+    relayServerUrl: String(env.VITE_RELAY_SERVER_URL ?? '').trim(),
     publicWebUrl: String(env.VITE_PUBLIC_WEB_URL ?? '').trim(),
     supabaseUrl: String(env.VITE_SUPABASE_URL ?? '').trim(),
     supabaseAnonKey: String(env.VITE_SUPABASE_ANON_KEY ?? '').trim(),
@@ -305,7 +441,15 @@ export function resolveCloudOnlineConfig(
       ? `${window.location.origin}${window.location.pathname}`
       : '';
 
+  const relayServerUrl = (saved?.relayServerUrl?.trim() || envCfg.relayServerUrl || '').trim();
+  const provider: OnlineTransportProvider | undefined =
+    saved?.provider === 'relay' || saved?.provider === 'supabase'
+      ? saved.provider
+      : envCfg.provider;
+
   return {
+    provider,
+    relayServerUrl,
     publicWebUrl: (saved?.publicWebUrl?.trim() || envCfg.publicWebUrl || browserOriginFallback).trim(),
     supabaseUrl: (saved?.supabaseUrl?.trim() || envCfg.supabaseUrl).trim(),
     supabaseAnonKey: (saved?.supabaseAnonKey?.trim() || envCfg.supabaseAnonKey).trim(),
@@ -402,9 +546,12 @@ export function parseCloudUrlParams(search: string): ParsedCloudUrlRole {
     const watchParam = (params.get('watch') ?? '').trim().toUpperCase();
     const roomParam = (params.get('room') ?? '').trim().toUpperCase();
     const pinParam = (params.get('pin') ?? '').trim();
+    const relayUrl = normalizeRelayServerUrl(params.get('relay')) || undefined;
 
     if (watchParam && /^[A-Z0-9_-]{4,32}$/.test(watchParam)) {
-      return { role: 'spectator', roomId: watchParam };
+      return relayUrl
+        ? { role: 'spectator', roomId: watchParam, relayUrl }
+        : { role: 'spectator', roomId: watchParam };
     }
 
     if (
@@ -413,7 +560,9 @@ export function parseCloudUrlParams(search: string): ParsedCloudUrlRole {
       pinParam &&
       /^[A-Za-z0-9_-]{6,64}$/.test(pinParam)
     ) {
-      return { role: 'player', roomId: roomParam, pin: pinParam };
+      return relayUrl
+        ? { role: 'player', roomId: roomParam, pin: pinParam, relayUrl }
+        : { role: 'player', roomId: roomParam, pin: pinParam };
     }
 
     return { role: 'none' };
@@ -1135,7 +1284,7 @@ async function sendReliableBroadcast(options: {
   };
 }
 
-function summarizeGuestCommandLabel(
+export function summarizeGuestCommandLabel(
   event: 'player_ready' | 'player_action',
   body: { ready: boolean } | { action: GuestAllowedDraftAction },
   actionId: string,
@@ -1160,7 +1309,7 @@ function summarizeGuestCommandLabel(
  * Защищает от ложного таймаута при потере ACTION_ACK, перезаписи lastActionId
  * или небольшом рассинхроне протокола хоста.
  */
-function snapshotSatisfiesGuestCommand(
+export function snapshotSatisfiesGuestCommand(
   snap: PublicDraftSnapshot,
   event: 'player_ready' | 'player_action',
   body: { ready: boolean } | { action: GuestAllowedDraftAction },
@@ -1226,7 +1375,7 @@ export interface CloudHostTransportCallbacks {
  * - Двойная отправка (WS + мгновенный HTTP fallback при сбое WS)
  * - Кольцевой буфер диагностики + Build ID в снапшоте
  */
-export class CloudHostTransport {
+export class CloudHostTransport implements IOnlineHostTransport {
   private readonly config: CloudOnlineConfig;
   private readonly roomId: string;
   private readonly channelName: string;
@@ -1366,6 +1515,7 @@ export class CloudHostTransport {
   }
 
   public getDiagnostics(): CloudDiagnosticsSnapshot {
+    const mode: CloudTransportMode = this.preferHttpTransport ? 'https_fallback' : 'ws';
     return {
       buildId: this.hostBuildId,
       hostBuildId: this.hostBuildId,
@@ -1373,7 +1523,10 @@ export class CloudHostTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
-      transportMode: this.preferHttpTransport ? 'https_fallback' : 'ws',
+      provider: 'supabase',
+      serverUrl: this.config.supabaseUrl,
+      transportMode: mode,
+      transportLabel: formatCloudTransportLabel(mode),
       lastDbSyncRev: this.lastDbSyncRev,
       lastDbError: this.lastDbError,
       lastAction: this.lastActionLabel,
@@ -2180,7 +2333,7 @@ interface PendingClientCommand {
  *   или достижению целевого состояния в снапшоте
  * - авто-переподписка при обрыве канала + полная диагностика без утечки секретов
  */
-export class CloudClientTransport {
+export class CloudClientTransport implements IOnlineClientTransport {
   private readonly config: CloudOnlineConfig;
   private readonly roomId: string;
   private readonly channelName: string;
@@ -2240,6 +2393,7 @@ export class CloudClientTransport {
   private preferHttpTransport = false;
   private httpsFallbackAvailable = true;
   private lastDbSyncRev = -1;
+  private lastDbRowFound: boolean | null = null;
   private lastDbError: string | null = null;
   private dbPollTimer: ReturnType<typeof setTimeout> | null = null;
   private wsConnectWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2541,6 +2695,7 @@ export class CloudClientTransport {
   }
 
   public getDiagnostics(): CloudDiagnosticsSnapshot {
+    const mode: CloudTransportMode = this.preferHttpTransport ? 'https_fallback' : 'ws';
     return {
       buildId: this.clientBuildId,
       hostBuildId: this.hostBuildId,
@@ -2548,8 +2703,12 @@ export class CloudClientTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
-      transportMode: this.preferHttpTransport ? 'https_fallback' : 'ws',
+      provider: 'supabase',
+      serverUrl: this.config.supabaseUrl,
+      transportMode: mode,
+      transportLabel: formatCloudTransportLabel(mode),
       lastDbSyncRev: this.lastDbSyncRev,
+      lastDbRowFound: this.lastDbRowFound,
       lastDbError: this.lastDbError,
       lastAction: this.lastActionLabel,
       lastSendResult: this.lastSend,
@@ -2685,11 +2844,30 @@ export class CloudClientTransport {
         return false;
       }
 
-      const row = fullRes.data as DraftRoomDbRow | null;
-      if (!row || !row.snapshot || row.snapshot.version !== 1) {
+      const row = fullRes.data as (Omit<DraftRoomDbRow, 'snapshot'> & { snapshot?: PublicDraftSnapshot | string | null }) | null;
+      if (!row) {
+        this.lastDbRowFound = false;
+        this.emitDiagnostics();
         return false;
       }
-      const snap = row.snapshot;
+      this.lastDbRowFound = true;
+      let snap: PublicDraftSnapshot | null = null;
+      if (typeof row.snapshot === 'string') {
+        try {
+          snap = JSON.parse(row.snapshot) as PublicDraftSnapshot;
+        } catch (parseErr) {
+          this.lastDbError = `invalid_snapshot_json: ${formatDbError(parseErr)}`;
+          this.emitDiagnostics();
+          return false;
+        }
+      } else if (row.snapshot && typeof row.snapshot === 'object') {
+        snap = row.snapshot;
+      }
+      if (!snap || snap.version !== 1) {
+        this.lastDbError = 'invalid_snapshot_version';
+        this.emitDiagnostics();
+        return false;
+      }
       const snapRev = typeof row.rev === 'number' ? row.rev : (snap.rev ?? snap.stateVersion);
       const snapPhase = normalizeSnapshotPhase(snap);
       this.lastDbSyncRev = Math.max(this.lastDbSyncRev, snapRev);

@@ -5,18 +5,27 @@ import {
   CloudClientTransport,
   CloudHostTransport,
   buildCloudInviteUrls,
+  detectBrowserRelayServerUrl,
   formatCloudSocketError,
+  formatCloudTransportLabel,
   generateCloudPlayerPin,
   generateCloudRoomId,
   isCloudSupabaseConfigured,
+  isOnlineTransportConfigured,
   isRawSocketClosedError,
+  isRelayServerConfigured,
+  normalizeRelayServerUrl,
   parseCloudUrlParams,
+  resolveActiveOnlineProvider,
   resolveCloudOnlineConfig,
   type CloudChannelSocketStatus,
   type CloudDiagnosticsSnapshot,
   type CloudTransportMode,
   type GuestAllowedDraftAction,
+  type IOnlineClientTransport,
+  type IOnlineHostTransport,
 } from '@shared/cloudRealtime';
+import { RelayClientTransport, RelayHostTransport } from '@shared/relayTransport';
 import {
   DEFAULT_DRAFT_SETTINGS,
   applyDraftAction,
@@ -48,6 +57,7 @@ import {
   type JoinRoomAck,
   type JoinRoomPayload,
   type LobbyState,
+  type OnlineTransportProvider,
   type PlayerSide,
   type PublicRoomMeta,
   type RoomSnapshot,
@@ -87,12 +97,13 @@ interface StoredCloudGuestSession {
 interface CloudHostRoomRuntime {
   roomId: string;
   playerPin: string;
+  provider: OnlineTransportProvider;
   stateVersion: number;
   customPack: GeneratedDraftPack | null;
   sourceCards: readonly DraftCard[] | null;
   lobbyState: LobbyState;
   draftState: DraftState | null;
-  transport: CloudHostTransport;
+  transport: IOnlineHostTransport;
 }
 
 const GUEST_ALLOWED_ACTIONS = new Set<DraftAction['type']>([
@@ -188,6 +199,7 @@ export interface DraftSessionController {
   appMode: AppMode | null;
   isElectron: boolean;
   isCloudConfigured: boolean;
+  onlineTransportProvider?: OnlineTransportProvider;
   resolvedCloudConfig: CloudOnlineConfig;
   cloudJoinPending: { roomId: string; pin: string } | null;
   connectionStatus: ConnectionStatus;
@@ -210,6 +222,8 @@ export interface DraftSessionController {
   isBuildMismatch?: boolean;
   cloudChannelStatus?: CloudChannelSocketStatus;
   cloudTransportMode?: CloudTransportMode;
+  cloudTransportLabel?: string;
+  cloudDiagnostics?: CloudDiagnosticsSnapshot | null;
   cloudRoomCode?: string | null;
   getDiagnosticsReport?: () => string;
   getShortStatusSummary?: () => string;
@@ -298,8 +312,12 @@ export function useDraftSession(
     () => resolveCloudOnlineConfig(savedCloudConfig),
     [savedCloudConfig],
   );
+  const onlineTransportProvider = useMemo(
+    () => resolveActiveOnlineProvider(resolvedCloudConfig),
+    [resolvedCloudConfig],
+  );
   const isCloudConfigured = useMemo(
-    () => isCloudSupabaseConfigured(resolvedCloudConfig),
+    () => isOnlineTransportConfigured(resolvedCloudConfig),
     [resolvedCloudConfig],
   );
 
@@ -328,6 +346,11 @@ export function useDraftSession(
   const [commandPending, setCommandPending] = useState(false);
   const [cloudChannelStatus, setCloudChannelStatus] = useState<CloudChannelSocketStatus>('IDLE');
   const [cloudTransportMode, setCloudTransportMode] = useState<CloudTransportMode>('ws');
+  const [cloudDiagnostics, setCloudDiagnostics] = useState<CloudDiagnosticsSnapshot | null>(null);
+  const cloudTransportLabel = useMemo(
+    () => cloudDiagnostics?.transportLabel ?? formatCloudTransportLabel(cloudTransportMode),
+    [cloudDiagnostics?.transportLabel, cloudTransportMode],
+  );
   const [cloudRoomCode, setCloudRoomCode] = useState<string | null>(() =>
     !isElectron && parsedCloudUrl.role !== 'none' ? parsedCloudUrl.roomId : null,
   );
@@ -401,14 +424,16 @@ export function useDraftSession(
     const room = live?.roomCode ?? cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—';
     const ch = live?.channelStatus ?? cloudChannelStatus;
     const mode = live?.transportMode ?? cloudTransportMode;
+    const transportLabel = live?.transportLabel ?? formatCloudTransportLabel(mode);
+    const server = live?.serverUrl ?? '—';
     const dbRev = live?.lastDbSyncRev ?? -1;
     const err = errorMessage ?? live?.lastRejectReason ?? live?.lastDbError ?? live?.lastHttpError ?? 'none';
     return [
       `build: ${clientBuildId} | hostBuild: ${hostBuildId ?? live?.hostBuildId ?? '—'}`,
-      `room: ${room} | channel: ${ch} | transport: ${mode} | conn: ${connectionStatus}`,
+      `room: ${room} | channel: ${ch} | transport: ${transportLabel} | conn: ${connectionStatus}`,
+      `server: ${server}`,
       `phase: ${activePhase} | rev: ${revVal} | dbRev: ${dbRev}`,
-      `lastSend: ${live?.lastSendResult ?? '—'}`,
-      `lastError: ${err}`,
+      `lastSend: ${live?.lastSendResult ?? '—'} | lastError: ${err}`,
     ].join('\n');
   }, [clientBuildId, cloudChannelStatus, cloudRoomCode, cloudTransportMode, connectionStatus, errorMessage, hostBuildId, phase]);
   const getDiagnosticsReport = useCallback((): string => {
@@ -416,10 +441,12 @@ export function useDraftSession(
       cloudClientRef.current?.getDiagnostics() ??
       cloudHostRef.current?.transport.getDiagnostics() ??
       cloudDiagnosticsRef.current;
+    const mode = live?.transportMode ?? cloudTransportMode;
     const payload = live
       ? {
           ...live,
-          transportMode: live.transportMode ?? cloudTransportMode,
+          transportMode: mode,
+          transportLabel: live.transportLabel ?? formatCloudTransportLabel(mode),
           lastDbSyncRev: live.lastDbSyncRev ?? -1,
           lastDbError: live.lastDbError ?? null,
           errorMessage,
@@ -432,7 +459,9 @@ export function useDraftSession(
           role: identityRef.current?.role?.toLowerCase() ?? 'unknown',
           roomCode: cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—',
           channelStatus: cloudChannelStatus,
+          provider: onlineTransportProvider,
           transportMode: cloudTransportMode,
+          transportLabel: formatCloudTransportLabel(cloudTransportMode),
           lastDbSyncRev: -1,
           lastDbError: null,
           lastAction: null,
@@ -442,7 +471,7 @@ export function useDraftSession(
           last10Logs: [],
         };
     return JSON.stringify(payload, null, 2);
-  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, cloudTransportMode, connectionStatus, errorMessage, hostBuildId, phase]);
+  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, cloudTransportMode, connectionStatus, errorMessage, hostBuildId, onlineTransportProvider, phase]);
   const [identity, setIdentity] = useState<SessionIdentity | null>(null);
   const [lobby, setLobby] = useState<LobbyState | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -457,7 +486,7 @@ export function useDraftSession(
   const socketRef = useRef<Socket | null>(null);
   const joinPayloadRef = useRef<JoinRoomPayload | null>(null);
   const cloudHostRef = useRef<CloudHostRoomRuntime | null>(null);
-  const cloudClientRef = useRef<CloudClientTransport | null>(null);
+  const cloudClientRef = useRef<IOnlineClientTransport | null>(null);
   const localSourceCardsRef = useRef<readonly DraftCard[] | null>(null);
   const cloudConnectSeqRef = useRef<number>(0);
   const clockOffsetRef = useRef<number>(0);
@@ -486,11 +515,15 @@ export function useDraftSession(
 
   useEffect(() => {
     cloudConfigRef.current = resolvedCloudConfig;
-    // Если хост обновил publicWebUrl в Настройках при открытом облачном лобби — обновим ссылки на лету
+    // Если хост обновил publicWebUrl / relayServerUrl в Настройках при открытом облачном лобби — обновим ссылки на лету
     const runtime = cloudHostRef.current;
     if (runtime) {
+      const baseInviteUrl =
+        runtime.provider === 'relay'
+          ? normalizeRelayServerUrl(resolvedCloudConfig.relayServerUrl) || resolvedCloudConfig.publicWebUrl
+          : resolvedCloudConfig.publicWebUrl;
       const nextLinks = buildCloudInviteUrls(
-        resolvedCloudConfig.publicWebUrl,
+        baseInviteUrl,
         runtime.roomId,
         runtime.playerPin,
         clientBuildId,
@@ -554,7 +587,9 @@ export function useDraftSession(
       snapshotClockAnchorRef.current = null;
     }
     setLobby(snapshot.lobby);
+    lobbyRef.current = snapshot.lobby;
     setDraft(snapshot.draft);
+    draftRef.current = snapshot.draft;
     setPhase(snapshot.draft ? 'DRAFTING' : snapshot.lobby.phase);
 
     const currentIdentity = identityRef.current;
@@ -851,19 +886,28 @@ export function useDraftSession(
     [applyRoomSnapshot, disconnectSocket, teardownCloudTransports],
   );
 
-  // ==================== ОБЛАЧНЫЙ КЛИЕНТ (ГОСТЬ ИЛИ ЗРИТЕЛЬ НА GITHUB PAGES) ====================
+  // ==================== ОБЛАЧНЫЙ КЛИЕНТ (ГОСТЬ ИЛИ ЗРИТЕЛЬ: SOCKET.IO RELAY ИЛИ SUPABASE) ====================
   const connectCloudClient = useCallback(
     async (options: {
       roomId: string;
       role: 'player' | 'spectator';
       pin?: string;
       playerName?: string;
+      relayUrl?: string;
     }): Promise<boolean> => {
       const cfg = cloudConfigRef.current;
-      if (!isCloudSupabaseConfigured(cfg)) {
+      const autoRelayUrl = !isElectron ? detectBrowserRelayServerUrl() : null;
+      const explicitRelayUrl = normalizeRelayServerUrl(options.relayUrl) || null;
+      const configuredRelayUrl =
+        resolveActiveOnlineProvider(cfg) === 'relay' && isRelayServerConfigured(cfg)
+          ? normalizeRelayServerUrl(cfg.relayServerUrl)
+          : null;
+      const targetRelayUrl = explicitRelayUrl || autoRelayUrl || configuredRelayUrl;
+
+      if (!targetRelayUrl && !isCloudSupabaseConfigured(cfg)) {
         setConnectionStatus('ERROR');
         setErrorMessage(
-          'Веб-клиент не настроен: не заданы VITE_SUPABASE_URL и VITE_SUPABASE_ANON_KEY.',
+          'Веб-клиент не настроен: не задан адрес релей-сервера и не настроены ключи Supabase.',
         );
         return false;
       }
@@ -882,7 +926,8 @@ export function useDraftSession(
       const normalizedRoomId = options.roomId.trim().toUpperCase();
       setCloudRoomCode(normalizedRoomId);
       setCloudChannelStatus('JOINING');
-      setCloudTransportMode('ws');
+      setCloudTransportMode(targetRelayUrl ? 'relay_websocket' : 'ws');
+      setCloudDiagnostics(null);
       setHostBuildId(null);
       const clientId = getOrCreateClientId();
       if (options.role === 'spectator') {
@@ -910,146 +955,165 @@ export function useDraftSession(
       }
 
       let lastReceivedRevision = -1;
-      const transport = new CloudClientTransport({
-        config: cfg,
-        roomId: normalizedRoomId,
-        role: options.role,
-        clientId,
-        pin: options.pin,
-        playerName: options.playerName,
-        clientBuildId,
-        callbacks: {
-          onDiagnosticsChanged: (diag) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            cloudDiagnosticsRef.current = diag;
-            setCloudChannelStatus(diag.channelStatus);
-            setCloudTransportMode(diag.transportMode);
-            setCloudRoomCode(diag.roomCode);
-            if (diag.hostBuildId) setHostBuildId(diag.hostBuildId);
-          },
-          onStatusChanged: (status, err) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            setConnectionStatus(status);
-            if (status === 'CONNECTED') {
-              if (lobbyRef.current || draftRef.current) {
-                setIsBusy(false);
-              }
-            } else if (status === 'ERROR') {
-              setIsBusy(false);
-              if (err) {
-                setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
-              }
-            }
-          },
-          onPresenceChanged: (summary) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            setLobby((prev) =>
-              prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
-            );
-            setPublicRoomMeta((prev) =>
-              prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
-            );
-          },
-          onPending: (pending, error) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            setCommandPending(pending);
-            if (pending || error) setErrorMessage(error ?? null);
-          },
-          onSnapshot: (publicSnap, clockOffsetMs) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            clockOffsetRef.current = clockOffsetMs;
-            const incomingRev = publicSnap.rev ?? publicSnap.stateVersion;
-            let roomSnap: RoomSnapshot;
-            try {
-              roomSnap = hydratePublicSnapshotToRoomSnapshot(
-                publicSnap,
-                Date.now(),
-                clockOffsetMs,
-              );
-            } catch (err) {
-              const msg =
-                err instanceof Error
-                  ? `Ошибка обработки состояния комнаты: ${err.message}`
-                  : 'Не удалось обработать снимок состояния комнаты.';
-              setIsBusy(false);
-              setConnectionStatus('ERROR');
-              setErrorMessage(msg);
-              cloudClientRef.current?.sendClientDiag('hydrate_error', msg);
-              return;
-            }
-
-            if (publicSnap.hostBuildId) {
-              setHostBuildId(publicSnap.hostBuildId);
-            }
-            if (publicSnap.roomId) {
-              setCloudRoomCode(publicSnap.roomId);
-            }
-            if (incomingRev !== lastReceivedRevision) {
-              setErrorMessage(null);
-              lastReceivedRevision = incomingRev;
-            }
-            setIsBusy(false);
-            setConnectionStatus('CONNECTED');
-
-            setPublicRoomMeta({
-              appName: 'EA FC 27 Fantasy Draft',
-              active: true,
-              requiresPin: true,
-              hostName: roomSnap.lobby.hostName,
-              phase: roomSnap.lobby.phase,
-              formationId: roomSnap.lobby.formationId,
-              controlMode: roomSnap.lobby.controlMode,
-              guestConnected: roomSnap.lobby.participants.some(
-                (p) => p.role === 'GUEST' && p.connected,
-              ),
-              spectatorCount: roomSnap.lobby.spectatorCount ?? 0,
-            });
-
-            // Если гость ещё не ввёл ник (cloudJoinPending активен), не переводим его на экран лобби до ввода ника
-            if (options.role === 'player' && !identityRef.current) {
-              setLobby(roomSnap.lobby);
-              setDraft(roomSnap.draft);
-              return;
-            }
-
-            try {
-              setAppMode('ONLINE');
-              applyRoomSnapshot(roomSnap);
-            } catch (err) {
-              const msg =
-                err instanceof Error
-                  ? `Ошибка применения состояния комнаты: ${err.message}`
-                  : 'Не удалось применить состояние комнаты.';
-              setErrorMessage(msg);
-              cloudClientRef.current?.sendClientDiag('apply_snapshot_error', msg);
-            }
-          },
-          onToast: (toast) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            setDraft((prev) =>
-              prev ? { ...prev, hostNotice: { message: toast.message, at: toast.at } } : prev,
-            );
-          },
-          onRoomClosed: (reason) => {
-            if (cloudConnectSeqRef.current !== connectSeq) return;
-            saveCloudGuestSession(null);
-            void teardownCloudTransports(false);
-            setLobby(null);
-            setDraft(null);
-            setIdentity(null);
-            setAppMode(null);
-            setPhase('START');
-            setIsBusy(false);
-            setConnectionStatus('DISCONNECTED');
-            setErrorMessage(reason || 'Хост закрыл комнату.');
-          },
+      const sharedClientCallbacks = {
+        onDiagnosticsChanged: (diag: CloudDiagnosticsSnapshot) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          cloudDiagnosticsRef.current = diag;
+          setCloudDiagnostics(diag);
+          setCloudChannelStatus(diag.channelStatus);
+          setCloudTransportMode(diag.transportMode);
+          setCloudRoomCode(diag.roomCode);
+          if (diag.hostBuildId) setHostBuildId(diag.hostBuildId);
         },
-      });
+        onStatusChanged: (
+          status: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR',
+          err?: string,
+        ) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          setConnectionStatus(status);
+          if (status === 'CONNECTED') {
+            if (lobbyRef.current || draftRef.current) {
+              setIsBusy(false);
+            }
+          } else if (status === 'ERROR') {
+            setIsBusy(false);
+            if (err) {
+              setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
+            }
+          }
+        },
+        onPresenceChanged: (summary: { spectatorCount: number }) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          setLobby((prev) =>
+            prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
+          );
+          setPublicRoomMeta((prev) =>
+            prev ? { ...prev, spectatorCount: summary.spectatorCount } : prev,
+          );
+        },
+        onPending: (pending: boolean, error?: string) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          setCommandPending(pending);
+          if (pending || error) setErrorMessage(error ?? null);
+        },
+        onSnapshot: (publicSnap: import('@shared/publicSnapshot').PublicDraftSnapshot, clockOffsetMs: number) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          clockOffsetRef.current = clockOffsetMs;
+          const incomingRev = publicSnap.rev ?? publicSnap.stateVersion;
+          let roomSnap: RoomSnapshot;
+          try {
+            roomSnap = hydratePublicSnapshotToRoomSnapshot(
+              publicSnap,
+              Date.now(),
+              clockOffsetMs,
+            );
+          } catch (err) {
+            const msg =
+              err instanceof Error
+                ? `Ошибка обработки состояния комнаты: ${err.message}`
+                : 'Не удалось обработать снимок состояния комнаты.';
+            setIsBusy(false);
+            setConnectionStatus('ERROR');
+            setErrorMessage(msg);
+            cloudClientRef.current?.sendClientDiag('hydrate_error', msg);
+            return;
+          }
+
+          if (publicSnap.hostBuildId) {
+            setHostBuildId(publicSnap.hostBuildId);
+          }
+          if (publicSnap.roomId) {
+            setCloudRoomCode(publicSnap.roomId);
+          }
+          if (incomingRev !== lastReceivedRevision) {
+            setErrorMessage(null);
+            lastReceivedRevision = incomingRev;
+          }
+          setIsBusy(false);
+          setConnectionStatus('CONNECTED');
+
+          setPublicRoomMeta({
+            appName: 'EA FC 27 Fantasy Draft',
+            active: true,
+            requiresPin: true,
+            hostName: roomSnap.lobby.hostName,
+            phase: roomSnap.lobby.phase,
+            formationId: roomSnap.lobby.formationId,
+            controlMode: roomSnap.lobby.controlMode,
+            guestConnected: roomSnap.lobby.participants.some(
+              (p) => p.role === 'GUEST' && p.connected,
+            ),
+            spectatorCount: roomSnap.lobby.spectatorCount ?? 0,
+          });
+
+          // Если гость ещё не ввёл ник (cloudJoinPending активен), сохраняем лобби синхронно в ref и ждём ввода ника
+          if (options.role === 'player' && !identityRef.current) {
+            lobbyRef.current = roomSnap.lobby;
+            draftRef.current = roomSnap.draft;
+            setLobby(roomSnap.lobby);
+            setDraft(roomSnap.draft);
+            return;
+          }
+
+          try {
+            setAppMode('ONLINE');
+            applyRoomSnapshot(roomSnap);
+          } catch (err) {
+            const msg =
+              err instanceof Error
+                ? `Ошибка применения состояния комнаты: ${err.message}`
+                : 'Не удалось применить состояние комнаты.';
+            setErrorMessage(msg);
+            cloudClientRef.current?.sendClientDiag('apply_snapshot_error', msg);
+          }
+        },
+        onToast: (toast: import('@shared/publicSnapshot').PublicEventToast) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          setDraft((prev) =>
+            prev ? { ...prev, hostNotice: { message: toast.message, at: toast.at } } : prev,
+          );
+        },
+        onRoomClosed: (reason: string) => {
+          if (cloudConnectSeqRef.current !== connectSeq) return;
+          saveCloudGuestSession(null);
+          void teardownCloudTransports(false);
+          setLobby(null);
+          setDraft(null);
+          setIdentity(null);
+          setAppMode(null);
+          setPhase('START');
+          setIsBusy(false);
+          setConnectionStatus('DISCONNECTED');
+          setErrorMessage(reason || 'Хост закрыл комнату.');
+        },
+      };
+
+      const transport: IOnlineClientTransport = targetRelayUrl
+        ? new RelayClientTransport({
+            relayServerUrl: targetRelayUrl,
+            roomId: normalizedRoomId,
+            role: options.role,
+            clientId,
+            pin: options.pin,
+            playerName: options.playerName,
+            clientBuildId,
+            callbacks: sharedClientCallbacks,
+          })
+        : new CloudClientTransport({
+            config: cfg,
+            roomId: normalizedRoomId,
+            role: options.role,
+            clientId,
+            pin: options.pin,
+            playerName: options.playerName,
+            clientBuildId,
+            callbacks: sharedClientCallbacks,
+          });
 
       cloudClientRef.current = transport;
       return true;
     },
-    [applyRoomSnapshot, disconnectSocket, teardownCloudTransports],
+    [applyRoomSnapshot, clientBuildId, disconnectSocket, isElectron, teardownCloudTransports],
   );
 
   const completeCloudGuestJoin = useCallback(async (playerName: string): Promise<boolean> => {
@@ -1126,6 +1190,7 @@ export function useDraftSession(
       return connectCloudClient({
         roomId: parsedCloudUrl.role === 'spectator' ? parsedCloudUrl.roomId : watchCodeFromUrl.toUpperCase(),
         role: 'spectator',
+        relayUrl: parsedCloudUrl.role === 'spectator' ? parsedCloudUrl.relayUrl : undefined,
       });
     }
     return connectLanWatch(window.location.origin, watchCodeFromUrl);
@@ -1167,6 +1232,7 @@ export function useDraftSession(
         role: 'player',
         pin: parsedCloudUrl.pin,
         playerName: restoredName,
+        relayUrl: parsedCloudUrl.relayUrl,
       });
       return () => {
         cancelled = true;
@@ -1197,7 +1263,11 @@ export function useDraftSession(
           }
         }
         if (!cancelled) {
-          await connectCloudClient({ roomId: targetRoomId, role: 'spectator' });
+          await connectCloudClient({
+            roomId: targetRoomId,
+            role: 'spectator',
+            relayUrl: parsedCloudUrl.relayUrl,
+          });
         }
       })();
       return () => {
@@ -1378,9 +1448,18 @@ export function useDraftSession(
       const cfg = cloudConfigRef.current;
 
       if (preferredTransport === 'CLOUD') {
-        if (!isCloudSupabaseConfigured(cfg)) {
+        const activeProvider = resolveActiveOnlineProvider(cfg);
+        const normalizedRelayUrl = normalizeRelayServerUrl(cfg.relayServerUrl);
+
+        if (activeProvider === 'relay' && !isRelayServerConfigured(cfg)) {
           setErrorMessage(
-            'Для облачной комнаты 1v1 заполните Supabase URL и Anon Key в «Настройках → Облачный онлайн» (или запустите резервный локальный LAN-сервер).',
+            'Для режима «Свой сервер (Socket.IO)» укажите URL релей-сервера (например, https://xxx.amvera.io) в «Настройках → Онлайн».',
+          );
+          return false;
+        }
+        if (activeProvider === 'supabase' && !isCloudSupabaseConfigured(cfg)) {
+          setErrorMessage(
+            'Для облачной комнаты Supabase заполните Supabase URL и Anon Key в «Настройках → Онлайн» (или выберите «Свой сервер (Socket.IO)»).',
           );
           return false;
         }
@@ -1398,7 +1477,9 @@ export function useDraftSession(
         const controlMode: ControlMode = options.controlMode ?? 'PLAYERS';
         const roomId = generateCloudRoomId(8);
         const playerPin = generateCloudPlayerPin(12);
-        const cloudLinks = buildCloudInviteUrls(cfg.publicWebUrl, roomId, playerPin, clientBuildId);
+        const inviteBaseUrl =
+          activeProvider === 'relay' ? normalizedRelayUrl : cfg.publicWebUrl;
+        const cloudLinks = buildCloudInviteUrls(inviteBaseUrl, roomId, playerPin, clientBuildId);
 
         const mergedSettings: DraftSettings = normalizeDraftFormationSettings(
           {
@@ -1461,238 +1542,264 @@ export function useDraftSession(
 
         setCloudRoomCode(roomId);
         setCloudChannelStatus('JOINING');
-        setCloudTransportMode('ws');
+        setCloudTransportMode(activeProvider === 'relay' ? 'relay_websocket' : 'ws');
+        setCloudDiagnostics(null);
         setHostBuildId(clientBuildId);
         void window.electronBridge?.appendOnlineSyncLog?.(
-          `--- ROOM ${roomId} (build=${clientBuildId}, formation=${formationId}, mode=${mergedSettings.formationSelectionMode ?? 'fixed'}) ---`,
+          activeProvider === 'relay'
+            ? `--- ROOM ${roomId} (build=${clientBuildId}, provider=relay, server=${normalizedRelayUrl}, formation=${formationId}, mode=${mergedSettings.formationSelectionMode ?? 'fixed'}) ---`
+            : `--- ROOM ${roomId} (build=${clientBuildId}, provider=supabase, formation=${formationId}, mode=${mergedSettings.formationSelectionMode ?? 'fixed'}) ---`,
         );
 
-        const transport = new CloudHostTransport({
-          config: cfg,
-          roomId,
-          playerPin,
-          hostName: cleanHostName,
-          hostClientId,
-          hostBuildId: clientBuildId,
-          callbacks: {
-            onLogLine: (line) => {
-              void window.electronBridge?.appendOnlineSyncLog?.(line);
-            },
-            onDiagnosticsChanged: (diag) => {
-              cloudDiagnosticsRef.current = diag;
-              setCloudChannelStatus(diag.channelStatus);
-              setCloudTransportMode(diag.transportMode);
-              setCloudRoomCode(diag.roomCode);
-            },
-            buildSnapshot: (hostNow) => {
-              const rt = cloudHostRef.current;
-              const activeLobby = rt?.lobbyState ?? initialLobby;
-              return buildPublicDraftSnapshot(rt?.draftState ?? null, {
-                roomId,
-                hostBuildId: clientBuildId,
-                phase: activeLobby.phase,
-                stateVersion: rt?.stateVersion ?? 1,
-                spectatorCount: activeLobby.spectatorCount ?? 0,
-                hostNow,
-                lobby: {
-                  controlMode: activeLobby.controlMode,
-                  formationId: activeLobby.formationId,
-                  hostSide: activeLobby.hostSide,
-                  hostName: activeLobby.hostName,
-                  guestName: activeLobby.guestName,
-                  participants: activeLobby.participants,
-                  settings: activeLobby.settings,
-                },
+        const sharedHostCallbacks = {
+          onLogLine: (line: string) => {
+            void window.electronBridge?.appendOnlineSyncLog?.(line);
+          },
+          onDiagnosticsChanged: (diag: CloudDiagnosticsSnapshot) => {
+            cloudDiagnosticsRef.current = diag;
+            setCloudDiagnostics(diag);
+            setCloudChannelStatus(diag.channelStatus);
+            setCloudTransportMode(diag.transportMode);
+            setCloudRoomCode(diag.roomCode);
+          },
+          buildSnapshot: (hostNow: number) => {
+            const rt = cloudHostRef.current;
+            const activeLobby = rt?.lobbyState ?? initialLobby;
+            return buildPublicDraftSnapshot(rt?.draftState ?? null, {
+              roomId,
+              hostBuildId: clientBuildId,
+              phase: activeLobby.phase,
+              stateVersion: rt?.stateVersion ?? 1,
+              spectatorCount: activeLobby.spectatorCount ?? 0,
+              hostNow,
+              lobby: {
+                controlMode: activeLobby.controlMode,
+                formationId: activeLobby.formationId,
+                hostSide: activeLobby.hostSide,
+                hostName: activeLobby.hostName,
+                guestName: activeLobby.guestName,
+                participants: activeLobby.participants,
+                settings: activeLobby.settings,
+              },
+            });
+          },
+          onStatusChanged: (
+            status: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'ERROR',
+            err?: string,
+          ) => {
+            if (!cloudHostRef.current || cloudHostRef.current.roomId !== roomId) return;
+            setConnectionStatus(status);
+            if (status === 'CONNECTED') {
+              setIsBusy(false);
+            } else if (status === 'ERROR') {
+              setIsBusy(false);
+              if (err) {
+                setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
+              }
+            }
+          },
+          onPresenceChanged: (summary: { spectatorCount: number; playerOnline: boolean }) => {
+            const rt = cloudHostRef.current;
+            if (!rt) return;
+            let changed = false;
+            if ((rt.lobbyState.spectatorCount ?? 0) !== summary.spectatorCount) {
+              rt.lobbyState.spectatorCount = summary.spectatorCount;
+              changed = true;
+            }
+            const guest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+            if (guest && guest.connected !== summary.playerOnline) {
+              guest.connected = summary.playerOnline;
+              changed = true;
+            }
+            if (changed) {
+              commitCloudHostUpdate(true, false);
+            }
+          },
+          onPlayerJoin: ({ clientId, name }: { clientId: string; name: string }) => {
+            const rt = cloudHostRef.current;
+            if (!rt) return;
+            const guestSide = getOppositeSide(rt.lobbyState.hostSide);
+            const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+            const unchangedJoin =
+              Boolean(existingGuest) &&
+              existingGuest!.clientId === clientId &&
+              existingGuest!.name === name &&
+              existingGuest!.side === guestSide &&
+              existingGuest!.connected === true &&
+              rt.lobbyState.guestName === name &&
+              (!rt.draftState || rt.draftState.players[guestSide].name === name);
+            if (unchangedJoin) {
+              rt.transport.triggerSyncResponse();
+              return;
+            }
+            if (existingGuest) {
+              if (existingGuest.clientId !== clientId && rt.lobbyState.phase === 'LOBBY') existingGuest.ready = false;
+              existingGuest.clientId = clientId;
+              existingGuest.name = name;
+              existingGuest.side = guestSide;
+              existingGuest.connected = true;
+            } else {
+              rt.lobbyState.participants.push({
+                clientId,
+                socketId: 'cloud-guest',
+                name,
+                role: 'GUEST',
+                side: guestSide,
+                ready: false,
+                connected: true,
+                connectedAt: new Date().toISOString(),
               });
-            },
-            onStatusChanged: (status, err) => {
-              if (!cloudHostRef.current || cloudHostRef.current.roomId !== roomId) return;
-              setConnectionStatus(status);
-              if (status === 'CONNECTED') {
-                setIsBusy(false);
-              } else if (status === 'ERROR') {
-                setIsBusy(false);
-                if (err) {
-                  setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
-                }
-              }
-            },
-            onPresenceChanged: (summary) => {
-              const rt = cloudHostRef.current;
-              if (!rt) return;
-              let changed = false;
-              if ((rt.lobbyState.spectatorCount ?? 0) !== summary.spectatorCount) {
-                rt.lobbyState.spectatorCount = summary.spectatorCount;
-                changed = true;
-              }
-              const guest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
-              if (guest && guest.connected !== summary.playerOnline) {
-                guest.connected = summary.playerOnline;
-                changed = true;
-              }
-              if (changed) {
-                commitCloudHostUpdate(true, false);
-              }
-            },
-            onPlayerJoin: ({ clientId, name }) => {
-              const rt = cloudHostRef.current;
-              if (!rt) return;
+            }
+            rt.lobbyState.guestName = name;
+            if (rt.draftState) {
+              rt.draftState = {
+                ...rt.draftState,
+                players: {
+                  ...rt.draftState.players,
+                  [guestSide]: {
+                    ...rt.draftState.players[guestSide],
+                    name,
+                  },
+                },
+              };
+            }
+            commitCloudHostUpdate(true, true);
+          },
+          onPlayerReady: ({ clientId, ready, name }: { clientId: string; ready: boolean; name?: string }) => {
+            const rt = cloudHostRef.current;
+            if (!rt || rt.lobbyState.phase !== 'LOBBY') return 'Лобби уже закрыто.';
+            let guest = rt.lobbyState.participants.find(
+              (p) => p.role === 'GUEST' && p.clientId === clientId,
+            );
+            if (!guest) {
               const guestSide = getOppositeSide(rt.lobbyState.hostSide);
               const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
-              const unchangedJoin =
-                Boolean(existingGuest) &&
-                existingGuest!.clientId === clientId &&
-                existingGuest!.name === name &&
-                existingGuest!.side === guestSide &&
-                existingGuest!.connected === true &&
-                rt.lobbyState.guestName === name &&
-                (!rt.draftState || rt.draftState.players[guestSide].name === name);
-              if (unchangedJoin) {
-                // Повторный player_join от уже зарегистрированного гостя:
-                // не увеличиваем rev (чтобы не обрывать сборку чанков), а только инициируем дебаунс-синхронизацию
-                rt.transport.triggerSyncResponse();
-                return;
-              }
+              const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
               if (existingGuest) {
-                if (existingGuest.clientId !== clientId && rt.lobbyState.phase === 'LOBBY') existingGuest.ready = false;
                 existingGuest.clientId = clientId;
-                existingGuest.name = name;
+                existingGuest.name = guestName;
                 existingGuest.side = guestSide;
                 existingGuest.connected = true;
+                guest = existingGuest;
               } else {
-                rt.lobbyState.participants.push({
+                guest = {
                   clientId,
                   socketId: 'cloud-guest',
-                  name,
+                  name: guestName,
                   role: 'GUEST',
                   side: guestSide,
                   ready: false,
                   connected: true,
                   connectedAt: new Date().toISOString(),
-                });
-              }
-              rt.lobbyState.guestName = name;
-              if (rt.draftState) {
-                rt.draftState = {
-                  ...rt.draftState,
-                  players: {
-                    ...rt.draftState.players,
-                    [guestSide]: {
-                      ...rt.draftState.players[guestSide],
-                      name,
-                    },
-                  },
                 };
+                rt.lobbyState.participants.push(guest);
               }
-              commitCloudHostUpdate(true, true);
-            },
-            onPlayerReady: ({ clientId, ready, name }) => {
-              const rt = cloudHostRef.current;
-              if (!rt || rt.lobbyState.phase !== 'LOBBY') return 'Лобби уже закрыто.';
-              let guest = rt.lobbyState.participants.find(
-                (p) => p.role === 'GUEST' && p.clientId === clientId,
-              );
-              // PIN уже проверен авторизацией хоста: если player_join потерялся или clientId обновился, авто-регистрируем гостя
-              if (!guest) {
-                const guestSide = getOppositeSide(rt.lobbyState.hostSide);
-                const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
-                const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
-                if (existingGuest) {
-                  existingGuest.clientId = clientId;
-                  existingGuest.name = guestName;
-                  existingGuest.side = guestSide;
-                  existingGuest.connected = true;
-                  guest = existingGuest;
-                } else {
-                  guest = {
-                    clientId,
-                    socketId: 'cloud-guest',
-                    name: guestName,
-                    role: 'GUEST',
-                    side: guestSide,
-                    ready: false,
-                    connected: true,
-                    connectedAt: new Date().toISOString(),
-                  };
-                  rt.lobbyState.participants.push(guest);
-                }
-                rt.lobbyState.guestName = guestName;
-              }
-              guest.ready = ready;
-              guest.connected = true;
-              commitCloudHostUpdate(true, false);
-            },
-            onPlayerAction: ({ clientId, action, name }) => {
-              const rt = cloudHostRef.current;
-              if (!rt || rt.lobbyState.phase !== 'DRAFTING' || !rt.draftState) return 'Матч ещё не начался.';
-              let guest = rt.lobbyState.participants.find(
-                (p) => p.role === 'GUEST' && p.clientId === clientId,
-              );
-              if (!guest) {
-                const guestSide = getOppositeSide(rt.lobbyState.hostSide);
-                const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
-                const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
-                if (existingGuest) {
-                  existingGuest.clientId = clientId;
-                  existingGuest.name = guestName;
-                  existingGuest.side = guestSide;
-                  existingGuest.connected = true;
-                  guest = existingGuest;
-                } else {
-                  guest = {
-                    clientId,
-                    socketId: 'cloud-guest',
-                    name: guestName,
-                    role: 'GUEST',
-                    side: guestSide,
-                    ready: true,
-                    connected: true,
-                    connectedAt: new Date().toISOString(),
-                  };
-                  rt.lobbyState.participants.push(guest);
-                }
-                rt.lobbyState.guestName = guestName;
-              }
-              const hadRoundsBefore = rt.draftState.rounds.length > 0;
-              const applyOptions =
-                rt.draftState.status === 'FORMATION_VETO'
-                  ? {
-                      sourceCards: rt.sourceCards ?? undefined,
-                      packFilters: {
-                        minOvr: HARD_MIN_OVR,
-                        prioritizeSpecialCards: true,
-                        recentSessionCardIds: readRecentDraftSessions(),
-                      },
-                    }
-                  : undefined;
-              const res = applyDraftAction(
-                rt.draftState,
-                action,
-                { isHost: false, actorSide: guest.side },
-                Date.now(),
-                applyOptions,
-              );
-              if (!res.ok) return res.message;
-              if (!hadRoundsBefore && res.state.rounds.length > 0) {
-                rememberDraftSession({
-                  formationId: res.state.formation.id,
-                  rounds: res.state.rounds,
-                  pandoraPool: res.state.pandoraPool,
-                });
-              }
-              rt.draftState = res.state;
-              if (res.state.formation.id !== rt.lobbyState.formationId) {
-                rt.lobbyState.formationId = res.state.formation.id;
-                rt.lobbyState.settings = res.state.settings;
-              }
-              commitCloudHostUpdate(true, true);
-            },
+              rt.lobbyState.guestName = guestName;
+            }
+            guest.ready = ready;
+            guest.connected = true;
+            commitCloudHostUpdate(true, false);
           },
-        });
+          onPlayerAction: ({
+            clientId,
+            action,
+            name,
+          }: {
+            clientId: string;
+            action: GuestAllowedDraftAction;
+            name?: string;
+          }) => {
+            const rt = cloudHostRef.current;
+            if (!rt || rt.lobbyState.phase !== 'DRAFTING' || !rt.draftState) return 'Матч ещё не начался.';
+            let guest = rt.lobbyState.participants.find(
+              (p) => p.role === 'GUEST' && p.clientId === clientId,
+            );
+            if (!guest) {
+              const guestSide = getOppositeSide(rt.lobbyState.hostSide);
+              const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+              const guestName = name || existingGuest?.name || rt.lobbyState.guestName || 'Соперник';
+              if (existingGuest) {
+                existingGuest.clientId = clientId;
+                existingGuest.name = guestName;
+                existingGuest.side = guestSide;
+                existingGuest.connected = true;
+                guest = existingGuest;
+              } else {
+                guest = {
+                  clientId,
+                  socketId: 'cloud-guest',
+                  name: guestName,
+                  role: 'GUEST',
+                  side: guestSide,
+                  ready: true,
+                  connected: true,
+                  connectedAt: new Date().toISOString(),
+                };
+                rt.lobbyState.participants.push(guest);
+              }
+              rt.lobbyState.guestName = guestName;
+            }
+            const hadRoundsBefore = rt.draftState.rounds.length > 0;
+            const applyOptions =
+              rt.draftState.status === 'FORMATION_VETO'
+                ? {
+                    sourceCards: rt.sourceCards ?? undefined,
+                    packFilters: {
+                      minOvr: HARD_MIN_OVR,
+                      prioritizeSpecialCards: true,
+                      recentSessionCardIds: readRecentDraftSessions(),
+                    },
+                  }
+                : undefined;
+            const res = applyDraftAction(
+              rt.draftState,
+              action,
+              { isHost: false, actorSide: guest.side },
+              Date.now(),
+              applyOptions,
+            );
+            if (!res.ok) return res.message;
+            if (!hadRoundsBefore && res.state.rounds.length > 0) {
+              rememberDraftSession({
+                formationId: res.state.formation.id,
+                rounds: res.state.rounds,
+                pandoraPool: res.state.pandoraPool,
+              });
+            }
+            rt.draftState = res.state;
+            if (res.state.formation.id !== rt.lobbyState.formationId) {
+              rt.lobbyState.formationId = res.state.formation.id;
+              rt.lobbyState.settings = res.state.settings;
+            }
+            commitCloudHostUpdate(true, true);
+          },
+        };
+
+        const transport: IOnlineHostTransport =
+          activeProvider === 'relay'
+            ? new RelayHostTransport({
+                relayServerUrl: normalizedRelayUrl,
+                roomId,
+                playerPin,
+                hostName: cleanHostName,
+                hostClientId,
+                hostBuildId: clientBuildId,
+                callbacks: sharedHostCallbacks,
+              })
+            : new CloudHostTransport({
+                config: cfg,
+                roomId,
+                playerPin,
+                hostName: cleanHostName,
+                hostClientId,
+                hostBuildId: clientBuildId,
+                callbacks: sharedHostCallbacks,
+              });
 
         cloudHostRef.current = {
           roomId,
           playerPin,
+          provider: activeProvider,
           stateVersion: 1,
           customPack: options.customPack ?? null,
           sourceCards: options.sourceCards ?? null,
@@ -1701,7 +1808,7 @@ export function useDraftSession(
           transport,
         };
 
-        // Гарантируем немедленный upsert начального снапшота в public.draft_rooms до показа ссылки
+        // Гарантируем немедленную публикацию начального снапшота комнаты
         transport.broadcastSnapshot(true);
 
         setIdentity(hostIdentity);
@@ -2451,6 +2558,7 @@ export function useDraftSession(
     appMode,
     isElectron,
     isCloudConfigured,
+    onlineTransportProvider,
     resolvedCloudConfig,
     cloudJoinPending,
     connectionStatus,
@@ -2472,6 +2580,8 @@ export function useDraftSession(
     isBuildMismatch,
     cloudChannelStatus,
     cloudTransportMode,
+    cloudTransportLabel,
+    cloudDiagnostics,
     cloudRoomCode,
     getDiagnosticsReport,
     getShortStatusSummary,

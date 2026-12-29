@@ -1044,16 +1044,29 @@ export interface TunnelState {
 /** Фаза сессии (Стартовое меню -> Лобби -> Драфт) */
 export type SessionPhase = 'START' | 'LOBBY' | 'DRAFTING';
 
-/** Настройки облачного онлайна (GitHub Pages + Supabase Realtime) — хранятся только локально у хоста */
+/** Выбранный провайдер онлайн-транспорта: собственный релей-сервер Socket.IO или резервный Supabase */
+export type OnlineTransportProvider = 'relay' | 'supabase';
+
+/** Настройки облачного онлайна (Свой сервер Socket.IO / Amvera или резервный Supabase + GitHub Pages) */
 export interface CloudOnlineConfig {
+  /** Активный провайдер онлайн-транспорта ('relay' | 'supabase') */
+  provider?: OnlineTransportProvider;
+  /** URL собственного релей-сервера Socket.IO (например, https://xxx.amvera.io или http://localhost:3001) */
+  relayServerUrl?: string;
   publicWebUrl: string;
   supabaseUrl: string;
   supabaseAnonKey: string;
 }
 
-/** Результат проверки подключения к Supabase Realtime */
+/** Результат проверки подключения к онлайн-транспорту (Socket.IO релей или Supabase Realtime) */
 export type CloudConnectionTestResult =
-  | { ok: true; latencyMs: number }
+  | {
+      ok: true;
+      latencyMs: number;
+      buildId?: string | null;
+      rooms?: number;
+      provider?: OnlineTransportProvider;
+    }
   | { ok: false; error: string };
 
 /** Готовые облачные ссылки комнаты (1v1 сопернику и наблюдателям) */

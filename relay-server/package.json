@@ -1,0 +1,17 @@
+{
+  "name": "fc27-draft-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Лёгкий Node.js + Socket.IO релей-сервер и раздача веб-клиента EA FC 27 Fantasy Draft",
+  "type": "module",
+  "main": "server.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.4"
+  }
+}

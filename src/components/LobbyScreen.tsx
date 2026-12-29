@@ -23,7 +23,11 @@ import {
   X,
 } from 'lucide-react';
 import { getClientBuildId } from '@shared/buildInfo';
-import { isRawSocketClosedError } from '@shared/cloudRealtime';
+import {
+  formatCloudTransportLabel,
+  isRawSocketClosedError,
+  normalizeRelayServerUrl,
+} from '@shared/cloudRealtime';
 import { generateDraftPack } from '@shared/data/mockCards';
 import {
   evaluateLeaguePool,
@@ -40,6 +44,7 @@ import {
 } from '@shared/formations';
 import {
   HARD_MIN_OVR,
+  type CloudOnlineConfig,
   type ControlMode,
   type DraftCard,
   type DraftSettings,
@@ -47,6 +52,7 @@ import {
   type FormationSelectionMode,
   type GeneratedDraftPack,
   type LeagueFilterConfig,
+  type OnlineTransportProvider,
   type PaceFilterConfig,
   type PlayerSide,
   type VetoFirstBanRule,
@@ -86,6 +92,7 @@ interface LobbyScreenProps {
   historyCount: number;
   onChangeSettings?: (nextSettings: DraftSettings) => void;
   onChangePack?: (nextPack: GeneratedDraftPack) => void;
+  onChangeCloudOnlineConfig?: (next: CloudOnlineConfig) => void;
   onOpenSettings: (tab?: 'GG' | 'BUDGETS' | 'RULES' | 'CLOUD' | 'CONSTRUCTOR') => void;
   onOpenHistory: () => void;
 }
@@ -99,6 +106,7 @@ export function LobbyScreen({
   historyCount,
   onChangeSettings,
   onChangePack,
+  onChangeCloudOnlineConfig,
   onOpenSettings,
   onOpenHistory,
 }: LobbyScreenProps) {
@@ -611,7 +619,7 @@ export function LobbyScreen({
     );
   }
 
-  // ==================== ОЖИДАНИЕ ВХОДА ГОСТЯ В ОБЛАЧНУЮ КОМНАТУ (HTTPS-FIRST) ====================
+  // ==================== ОЖИДАНИЕ ВХОДА ГОСТЯ В ОБЛАЧНУЮ КОМНАТУ ====================
   if (
     !session.isElectron &&
     !session.cloudJoinPending &&
@@ -622,9 +630,24 @@ export function LobbyScreen({
     !lobby &&
     !session.draft
   ) {
+    const diag = session.cloudDiagnostics;
+    const activeTransportLabel =
+      session.cloudTransportLabel ??
+      formatCloudTransportLabel(session.cloudTransportMode ?? 'ws');
+    const isRelayClient =
+      diag?.provider === 'relay' ||
+      session.cloudTransportMode === 'relay_websocket' ||
+      session.cloudTransportMode === 'relay_polling';
+    const roomLabel = session.cloudRoomCode ? `#${session.cloudRoomCode}` : 'комнату';
+    const liveStatusLine = diag?.lastDbError
+      ? `${isRelayClient ? 'Релей' : 'HTTPS'}: ошибка — ${diag.lastDbError}`
+      : diag?.lastDbRowFound === false
+        ? `${isRelayClient ? 'Релей' : 'HTTPS'}: комната ${roomLabel} пока не найдена (ждём хоста или проверьте ссылку)`
+        : `${activeTransportLabel} · канал: ${session.cloudChannelStatus ?? 'JOINING'} · build: ${session.clientBuildId ?? getClientBuildId()}`;
+
     return (
       <div className="flex min-h-screen items-center justify-center bg-[radial-gradient(ellipse_at_top_left,_rgba(244,63,94,0.16),_transparent_42%),radial-gradient(ellipse_at_top_right,_rgba(56,189,248,0.16),_transparent_42%),#080c16] px-4 py-8 text-slate-100">
-        <div className="w-full max-w-md space-y-5 rounded-3xl border border-white/15 bg-white/[0.04] p-7 shadow-2xl backdrop-blur-2xl">
+        <div className="w-full max-w-md space-y-4 rounded-3xl border border-white/15 bg-white/[0.04] p-7 shadow-2xl backdrop-blur-2xl">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-sky-400/35 bg-sky-500/15 text-sky-300">
@@ -637,14 +660,35 @@ export function LobbyScreen({
                 <h1 className="text-lg font-bold text-white">Загружаем состояние матча…</h1>
               </div>
             </div>
-            <span className="rounded-lg border border-sky-400/35 bg-sky-500/15 px-2 py-1 text-[10px] font-bold text-sky-100">
-              {session.cloudTransportMode === 'https_fallback' ? 'HTTPS (резерв)' : 'HTTPS + WS'}
+            <span className="rounded-lg border border-sky-400/35 bg-sky-500/15 px-2 py-1 font-mono text-[10px] font-bold text-sky-100">
+              {activeTransportLabel}
             </span>
           </div>
 
           <p className="text-xs leading-relaxed text-slate-300">
-            Получаем актуальный снимок комнаты напрямую по HTTPS без ожидания WebSocket. Это занимает 1–2 секунды.
+            {isRelayClient
+              ? 'Подключаемся к релей-серверу Socket.IO и получаем актуальный снимок комнаты.'
+              : 'Получаем актуальный снимок комнаты напрямую по HTTPS без ожидания WebSocket. Это занимает 1–2 секунды.'}
           </p>
+
+          <div
+            data-testid="guest-loading-status"
+            className="rounded-xl border border-white/10 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-slate-300"
+          >
+            {liveStatusLine}
+          </div>
+
+          {session.syncFeedback && (
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                session.syncFeedback.ok
+                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                  : 'border-amber-400/40 bg-amber-500/15 text-amber-100'
+              }`}
+            >
+              {session.syncFeedback.text}
+            </div>
+          )}
 
           {session.errorMessage && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-2.5 text-xs text-rose-100">
@@ -662,6 +706,7 @@ export function LobbyScreen({
               <RefreshCw className="h-3.5 w-3.5" />
               Синхронизировать
             </button>
+            <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} />
             <button
               type="button"
               onClick={() => void session.leaveSession()}
@@ -988,7 +1033,8 @@ export function LobbyScreen({
                   <span
                     data-testid="lobby-channel-status"
                     className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                      session.cloudTransportMode === 'https_fallback'
+                      session.cloudTransportMode === 'https_fallback' ||
+                      session.cloudTransportMode === 'relay_polling'
                         ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
                         : session.cloudChannelStatus === 'SUBSCRIBED'
                           ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
@@ -997,7 +1043,13 @@ export function LobbyScreen({
                             : 'border-rose-400/45 bg-rose-500/20 text-rose-200'
                     }`}
                   >
-                    {session.cloudTransportMode === 'https_fallback' ? 'HTTPS' : session.cloudChannelStatus}
+                    {session.cloudTransportMode === 'https_fallback'
+                      ? 'HTTPS'
+                      : session.cloudTransportMode === 'relay_polling'
+                        ? 'POLLING'
+                        : session.cloudTransportMode === 'relay_websocket' && session.cloudChannelStatus === 'SUBSCRIBED'
+                          ? 'WS'
+                          : session.cloudChannelStatus}
                   </span>
                 )}
               </span>
@@ -1013,7 +1065,9 @@ export function LobbyScreen({
               <span
                 data-testid="lobby-transport-pill"
                 className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                  lobby.transportMode === 'CLOUD' && session.cloudTransportMode === 'https_fallback'
+                  lobby.transportMode === 'CLOUD' &&
+                  (session.cloudTransportMode === 'https_fallback' ||
+                    session.cloudTransportMode === 'relay_polling')
                     ? 'border-sky-400/40 bg-sky-500/15 text-sky-100'
                     : session.connectionStatus === 'CONNECTED'
                       ? 'border-emerald-400/30 bg-emerald-500/15 text-emerald-200'
@@ -1023,11 +1077,17 @@ export function LobbyScreen({
                 <Wifi className="h-3.5 w-3.5" />
                 {lobby.transportMode === 'CLOUD' && session.cloudTransportMode === 'https_fallback'
                   ? 'HTTPS (резерв)'
-                  : session.connectionStatus === 'CONNECTED'
-                    ? lobby.transportMode === 'CLOUD'
-                      ? 'Supabase Realtime'
-                      : `Порт ${lobby.port}`
-                    : 'Переподключение...'}
+                  : lobby.transportMode === 'CLOUD' &&
+                      (session.cloudTransportMode === 'relay_websocket' ||
+                        session.cloudTransportMode === 'relay_polling')
+                    ? session.connectionStatus === 'CONNECTED'
+                      ? formatCloudTransportLabel(session.cloudTransportMode)
+                      : 'Переподключение...'
+                    : session.connectionStatus === 'CONNECTED'
+                      ? lobby.transportMode === 'CLOUD'
+                        ? 'Supabase Realtime'
+                        : `Порт ${lobby.port}`
+                      : 'Переподключение...'}
               </span>
 
               {lobby.transportMode === 'CLOUD' && session.isHost && (
@@ -2246,10 +2306,61 @@ export function LobbyScreen({
             </div>
 
             <div className="mt-6 space-y-2.5">
+              {session.isElectron && (
+                <div className="rounded-xl border border-white/10 bg-slate-950/65 p-2.5 text-xs">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-400">Онлайн-транспорт</span>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSettings('CLOUD')}
+                      className="text-[11px] font-bold text-sky-300 hover:text-sky-200"
+                    >
+                      Настроить…
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {([
+                      ['relay', 'Свой сервер (Socket.IO)'],
+                      ['supabase', 'Supabase (облако)'],
+                    ] as Array<[OnlineTransportProvider, string]>).map(([prov, label]) => {
+                      const active = session.onlineTransportProvider === prov;
+                      return (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() => {
+                            onChangeCloudOnlineConfig?.({
+                              ...session.resolvedCloudConfig,
+                              provider: prov,
+                            });
+                          }}
+                          className={`rounded-lg border px-2 py-1.5 text-[11px] font-bold transition ${
+                            active
+                              ? prov === 'relay'
+                                ? 'border-emerald-400/55 bg-emerald-500/20 text-emerald-100'
+                                : 'border-sky-400/55 bg-sky-500/20 text-sky-100'
+                              : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {session.onlineTransportProvider === 'relay' && session.resolvedCloudConfig.relayServerUrl && (
+                    <p className="mt-1.5 truncate font-mono text-[10px] text-emerald-300/90">
+                      {normalizeRelayServerUrl(session.resolvedCloudConfig.relayServerUrl)}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {session.isElectron && !session.isCloudConfigured && (
                 <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100">
                   <p>
-                    Заполните URL GitHub Pages и ключи Supabase в Настройках для мгновенных ссылок 1v1 и зрителям.
+                    {session.onlineTransportProvider === 'relay'
+                      ? 'Укажите URL вашего релей-сервера (Amvera или локальный туннель) в Настройках → «Онлайн».'
+                      : 'Заполните URL GitHub Pages и ключи Supabase в Настройках для мгновенных ссылок 1v1 и зрителям.'}
                   </p>
                   <button
                     type="button"
@@ -2257,7 +2368,7 @@ export function LobbyScreen({
                     className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-300/40 bg-amber-400/20 px-2.5 py-1 text-[11px] font-bold text-amber-100 hover:bg-amber-400/30"
                   >
                     <Globe className="h-3.5 w-3.5" />
-                    Открыть «Облачный онлайн»
+                    Открыть «Онлайн-транспорт»
                   </button>
                 </div>
               )}

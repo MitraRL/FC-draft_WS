@@ -52,9 +52,12 @@ import {
 import { validateCardsDb } from '@shared/validateCardsDb';
 import {
   getEnvCloudOnlineConfig,
+  normalizeRelayServerUrl,
+  resolveActiveOnlineProvider,
   resolveCloudOnlineConfig,
   testSupabaseRealtimeConnection,
 } from '@shared/cloudRealtime';
+import { testRelayServerConnection } from '@shared/relayTransport';
 import { isMarketEligibleCard } from '@shared/marketEligibility';
 import {
   HARD_MIN_OVR,
@@ -64,6 +67,7 @@ import {
   type CardsDatabaseStats,
   type CloudConnectionTestResult,
   type CloudOnlineConfig,
+  type OnlineTransportProvider,
   type DraftCard,
   type DraftSettings,
   type Fc27SyncProgress,
@@ -306,6 +310,12 @@ export function SettingsStudio({
     () => resolveCloudOnlineConfig(cloudOnlineConfig),
     [cloudOnlineConfig],
   );
+  const [cloudProviderInput, setCloudProviderInput] = useState<OnlineTransportProvider>(() =>
+    resolveActiveOnlineProvider(cloudOnlineConfig ?? envCloudDefaults),
+  );
+  const [cloudRelayUrlInput, setCloudRelayUrlInput] = useState(
+    () => cloudOnlineConfig?.relayServerUrl || envCloudDefaults.relayServerUrl || '',
+  );
   const [cloudWebUrlInput, setCloudWebUrlInput] = useState(
     () => cloudOnlineConfig?.publicWebUrl || envCloudDefaults.publicWebUrl,
   );
@@ -320,20 +330,29 @@ export function SettingsStudio({
   const [cloudTestResult, setCloudTestResult] = useState<CloudConnectionTestResult | null>(null);
 
   useEffect(() => {
+    setCloudProviderInput(resolveActiveOnlineProvider(cloudOnlineConfig ?? envCloudDefaults));
+    setCloudRelayUrlInput(cloudOnlineConfig?.relayServerUrl || envCloudDefaults.relayServerUrl || '');
     setCloudWebUrlInput(cloudOnlineConfig?.publicWebUrl || envCloudDefaults.publicWebUrl);
     setCloudSupabaseUrlInput(cloudOnlineConfig?.supabaseUrl || envCloudDefaults.supabaseUrl);
     setCloudAnonKeyInput(cloudOnlineConfig?.supabaseAnonKey || envCloudDefaults.supabaseAnonKey);
   }, [
+    cloudOnlineConfig?.provider,
     cloudOnlineConfig?.publicWebUrl,
+    cloudOnlineConfig?.relayServerUrl,
     cloudOnlineConfig?.supabaseAnonKey,
     cloudOnlineConfig?.supabaseUrl,
+    envCloudDefaults.provider,
     envCloudDefaults.publicWebUrl,
+    envCloudDefaults.relayServerUrl,
     envCloudDefaults.supabaseAnonKey,
     envCloudDefaults.supabaseUrl,
   ]);
 
-  const persistCloudInputs = () => {
+  const persistCloudInputs = (overrideProvider?: OnlineTransportProvider) => {
+    const activeProvider = overrideProvider ?? cloudProviderInput;
     onSaveCloudOnlineConfig?.({
+      provider: activeProvider,
+      relayServerUrl: normalizeRelayServerUrl(cloudRelayUrlInput) || cloudRelayUrlInput.trim(),
       publicWebUrl: cloudWebUrlInput.trim(),
       supabaseUrl: cloudSupabaseUrlInput.trim(),
       supabaseAnonKey: cloudAnonKeyInput.trim(),
@@ -341,7 +360,10 @@ export function SettingsStudio({
   };
 
   const handleTestCloudConnection = async () => {
+    const normalizedRelay = normalizeRelayServerUrl(cloudRelayUrlInput) || cloudRelayUrlInput.trim();
     const candidate: CloudOnlineConfig = {
+      provider: cloudProviderInput,
+      relayServerUrl: normalizedRelay || effectiveCloud.relayServerUrl,
       publicWebUrl: cloudWebUrlInput.trim() || effectiveCloud.publicWebUrl,
       supabaseUrl: cloudSupabaseUrlInput.trim() || effectiveCloud.supabaseUrl,
       supabaseAnonKey: cloudAnonKeyInput.trim() || effectiveCloud.supabaseAnonKey,
@@ -350,7 +372,10 @@ export function SettingsStudio({
     setTestingCloud(true);
     setCloudTestResult(null);
     try {
-      const res = await testSupabaseRealtimeConnection(candidate);
+      const res =
+        cloudProviderInput === 'relay'
+          ? await testRelayServerConnection(candidate.relayServerUrl ?? '')
+          : await testSupabaseRealtimeConnection(candidate);
       setCloudTestResult(res);
     } finally {
       setTestingCloud(false);
@@ -1896,7 +1921,7 @@ export function SettingsStudio({
             </div>
           )}
 
-          {/* ==================== ВКЛАДКА: ОБЛАЧНЫЙ ОНЛАЙН (GITHUB PAGES + SUPABASE) ==================== */}
+          {/* ==================== ВКЛАДКА: ОНЛАЙН-ТРАНСПОРТ (СВОЙ СЕРВЕР SOCKET.IO / SUPABASE) ==================== */}
           {activeTab === 'CLOUD' && (
             <div className="mx-auto max-w-3xl space-y-4">
               <section className="space-y-4 rounded-2xl border border-sky-400/30 bg-gradient-to-br from-sky-500/[0.08] via-slate-950/80 to-violet-500/[0.08] p-5 shadow-xl">
@@ -1907,71 +1932,149 @@ export function SettingsStudio({
                     </div>
                     <div>
                       <h3 className="text-sm font-extrabold text-white">
-                        Облачный онлайн (GitHub Pages + Supabase)
+                        Онлайн-транспорт 1v1 и зрителей
                       </h3>
                       <p className="mt-1 text-xs text-slate-300">
-                        Позволяет другу (1v1) и зрителям подключаться по постоянной ссылке GitHub Pages без туннелей, VPN и проброса портов. Хост в <code>.exe</code> остаётся единственным авторитетным сервером матча.
+                        Выберите собственный лёгкий сервер Socket.IO (Amvera / локальный туннель — WebSocket + автоматический HTTP Polling без кэша GitHub Pages) или резервный Supabase. Хост в <code>.exe</code> всегда остаётся единственным авторитетным сервером матча.
                       </p>
                     </div>
                   </div>
                 </div>
 
-                <div className="space-y-3 pt-1">
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-300">
-                      URL сайта (GitHub Pages)
-                    </label>
-                    <input
-                      type="url"
-                      disabled={readOnly}
-                      value={cloudWebUrlInput}
-                      onChange={(e) => setCloudWebUrlInput(e.target.value)}
-                      onBlur={persistCloudInputs}
-                      placeholder="https://username.github.io/fc27-draft/"
-                      className="w-full rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
-                    />
-                  </div>
+                {/* Переключатель режима онлайна */}
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    data-testid="online-provider-relay"
+                    onClick={() => {
+                      setCloudProviderInput('relay');
+                      setCloudTestResult(null);
+                      persistCloudInputs('relay');
+                    }}
+                    className={`rounded-2xl border p-3.5 text-left transition ${
+                      cloudProviderInput === 'relay'
+                        ? 'border-emerald-400/60 bg-emerald-500/15 text-white shadow-lg shadow-emerald-950/30'
+                        : 'border-white/10 bg-slate-950/70 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">Свой сервер (Socket.IO)</span>
+                      <span className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                        Рекомендуется
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                      Amvera / CloudPub / локальный релей. Раздаёт свежий веб-клиент и синхронизацию с одного домена, автопереключение WS ↔ Polling.
+                    </p>
+                  </button>
 
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-300">
-                      Supabase URL
-                    </label>
-                    <input
-                      type="url"
-                      disabled={readOnly}
-                      value={cloudSupabaseUrlInput}
-                      onChange={(e) => setCloudSupabaseUrlInput(e.target.value)}
-                      onBlur={persistCloudInputs}
-                      placeholder="https://xxxxxxxxxxxx.supabase.co"
-                      className="w-full rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    disabled={readOnly}
+                    data-testid="online-provider-supabase"
+                    onClick={() => {
+                      setCloudProviderInput('supabase');
+                      setCloudTestResult(null);
+                      persistCloudInputs('supabase');
+                    }}
+                    className={`rounded-2xl border p-3.5 text-left transition ${
+                      cloudProviderInput === 'supabase'
+                        ? 'border-sky-400/60 bg-sky-500/15 text-white shadow-lg shadow-sky-950/30'
+                        : 'border-white/10 bg-slate-950/70 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold">Supabase (облако)</span>
+                      <span className="rounded-md border border-white/15 bg-white/5 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
+                        Резерв
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                      GitHub Pages + Supabase Realtime (Broadcast + HTTPS-резерв). Сохраняется полностью рабочим как запасной вариант.
+                    </p>
+                  </button>
+                </div>
 
-                  <div>
-                    <label className="mb-1 block text-xs font-semibold text-slate-300">
-                      Supabase Anon Key (публичный ключ Realtime)
-                    </label>
-                    <div className="flex items-center gap-2">
+                {cloudProviderInput === 'relay' ? (
+                  <div className="space-y-3 pt-1">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-300">
+                        URL релей-сервера (Amvera или локальный туннель)
+                      </label>
                       <input
-                        type={showCloudAnonKey ? 'text' : 'password'}
+                        type="url"
                         disabled={readOnly}
-                        value={cloudAnonKeyInput}
-                        onChange={(e) => setCloudAnonKeyInput(e.target.value)}
-                        onBlur={persistCloudInputs}
-                        placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                        className="min-w-0 flex-1 rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                        data-testid="relay-server-url-input"
+                        value={cloudRelayUrlInput}
+                        onChange={(e) => setCloudRelayUrlInput(e.target.value)}
+                        onBlur={() => persistCloudInputs()}
+                        placeholder="https://fc27-draft-relay-username.amvera.io"
+                        className="w-full rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-400"
                       />
-                      <button
-                        type="button"
-                        onClick={() => setShowCloudAnonKey((v) => !v)}
-                        className="rounded-xl border border-white/15 bg-white/5 p-2.5 text-slate-300 hover:bg-white/10"
-                        aria-label="Показать или скрыть ключ"
-                      >
-                        {showCloudAnonKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                      </button>
+                      <p className="mt-1.5 text-[11px] text-slate-400">
+                        При создании комнаты ссылки для Синего и Наблюдателя автоматически сформируются на этот домен (<code className="text-emerald-200">&lt;URL&gt;/?room=...&amp;pin=...</code>). Инструкция деплоя: <code className="text-sky-300">DEPLOY_AMVERA.md</code>.
+                      </p>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="space-y-3 pt-1">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-300">
+                        URL сайта (GitHub Pages)
+                      </label>
+                      <input
+                        type="url"
+                        disabled={readOnly}
+                        value={cloudWebUrlInput}
+                        onChange={(e) => setCloudWebUrlInput(e.target.value)}
+                        onBlur={() => persistCloudInputs()}
+                        placeholder="https://username.github.io/fc27-draft/"
+                        className="w-full rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-300">
+                        Supabase URL
+                      </label>
+                      <input
+                        type="url"
+                        disabled={readOnly}
+                        value={cloudSupabaseUrlInput}
+                        onChange={(e) => setCloudSupabaseUrlInput(e.target.value)}
+                        onBlur={() => persistCloudInputs()}
+                        placeholder="https://xxxxxxxxxxxx.supabase.co"
+                        className="w-full rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-300">
+                        Supabase Anon Key (публичный ключ Realtime)
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type={showCloudAnonKey ? 'text' : 'password'}
+                          disabled={readOnly}
+                          value={cloudAnonKeyInput}
+                          onChange={(e) => setCloudAnonKeyInput(e.target.value)}
+                          onBlur={() => persistCloudInputs()}
+                          placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                          className="min-w-0 flex-1 rounded-xl border border-white/15 bg-slate-950/85 px-3.5 py-2.5 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowCloudAnonKey((v) => !v)}
+                          className="rounded-xl border border-white/15 bg-white/5 p-2.5 text-slate-300 hover:bg-white/10"
+                          aria-label="Показать или скрыть ключ"
+                        >
+                          {showCloudAnonKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1982,7 +2085,10 @@ export function SettingsStudio({
                         persistCloudInputs();
                         setStatusNotice({
                           kind: 'ok',
-                          text: 'Настройки облачного онлайна сохранены.',
+                          text:
+                            cloudProviderInput === 'relay'
+                              ? 'Настройки релей-сервера Socket.IO сохранены.'
+                              : 'Настройки Supabase (облако) сохранены.',
                         });
                       }}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-sky-500 px-4 py-2 text-xs font-bold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
@@ -2002,7 +2108,7 @@ export function SettingsStudio({
                       ) : (
                         <RefreshCw className="h-3.5 w-3.5" />
                       )}
-                      Проверить подключение
+                      {cloudProviderInput === 'relay' ? 'Проверить связь' : 'Проверить подключение'}
                     </button>
                   </div>
 
@@ -2016,7 +2122,9 @@ export function SettingsStudio({
                       }`}
                     >
                       {cloudTestResult.ok
-                        ? `✅ Подключено (${cloudTestResult.latencyMs} мс)`
+                        ? cloudTestResult.provider === 'relay'
+                          ? `✅ Релей доступен (${cloudTestResult.latencyMs} мс${cloudTestResult.buildId ? ` · build ${cloudTestResult.buildId}` : ''}${typeof cloudTestResult.rooms === 'number' ? ` · комнат: ${cloudTestResult.rooms}` : ''})`
+                          : `✅ Подключено (${cloudTestResult.latencyMs} мс)`
                         : `❌ ${cloudTestResult.error}`}
                     </span>
                   )}

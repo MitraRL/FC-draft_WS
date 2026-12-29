@@ -12,6 +12,8 @@
     "typecheck": "tsc --noEmit",
     "build:electron": "node scripts/build-electron.mjs",
     "build:web": "tsc --noEmit && vite build",
+    "build:relay": "npm run build:web && node scripts/build-relay.mjs",
+    "start:relay": "node scripts/start-relay.mjs",
     "build": "tsc --noEmit && vite build && node scripts/build-electron.mjs",
     "build:exe": "npm run build && node scripts/build-exe.mjs",
     "build:exe:single": "npm run build && node scripts/build-exe.mjs --portable",
