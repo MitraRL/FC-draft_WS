@@ -4,6 +4,7 @@ import {
   CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS,
   CloudClientTransport,
   CloudHostTransport,
+  isRawSocketClosedError,
 } from '../shared/cloudRealtime';
 import { generateDraftPack } from '../shared/data/mockCards';
 import {
@@ -24,6 +25,7 @@ interface MockChannelRecord {
   id: number;
   name: string;
   listeners: Map<string, (payload: unknown) => void>;
+  statusCallback?: (status: string, err?: Error) => void;
   removed: boolean;
 }
 
@@ -34,6 +36,8 @@ const bus = vi.hoisted(() => ({
   dropAllSnapshotsUntilCount: 0,
   snapshotSendCount: 0,
   blockHostToClient: false,
+  wsSendFail: false,
+  fireClosedOnRemove: false,
   sentEvents: [] as Array<{ via: 'ws' | 'http'; event: string; payload: unknown }>,
   reset() {
     this.nextId = 1;
@@ -42,6 +46,8 @@ const bus = vi.hoisted(() => ({
     this.dropAllSnapshotsUntilCount = 0;
     this.snapshotSendCount = 0;
     this.blockHostToClient = false;
+    this.wsSendFail = false;
+    this.fireClosedOnRemove = false;
     this.sentEvents = [];
   },
   deliver(sender: MockChannelRecord, via: 'ws' | 'http', event: string, payload: unknown) {
@@ -80,7 +86,12 @@ vi.mock('@supabase/supabase-js', () => ({
   createClient: () => ({
     realtime: { disconnect() {} },
     removeChannel: async (ch: { __rec?: MockChannelRecord }) => {
-      if (ch?.__rec) ch.__rec.removed = true;
+      if (ch?.__rec) {
+        ch.__rec.removed = true;
+        if (bus.fireClosedOnRemove) {
+          ch.__rec.statusCallback?.('CLOSED');
+        }
+      }
     },
     channel: (name: string) => {
       const rec: MockChannelRecord = {
@@ -97,6 +108,7 @@ vi.mock('@supabase/supabase-js', () => ({
           return api;
         },
         subscribe(cb: (status: string, err?: Error) => void) {
+          rec.statusCallback = cb;
           cb('SUBSCRIBED');
           return api;
         },
@@ -104,6 +116,9 @@ vi.mock('@supabase/supabase-js', () => ({
         untrack: async () => 'ok',
         presenceState: () => ({}),
         async send(message: { event: string; payload: unknown }) {
+          if (bus.wsSendFail) {
+            return 'timed out';
+          }
           bus.deliver(rec, 'ws', message.event, message.payload);
           return 'ok';
         },
@@ -598,6 +613,163 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
       }
     } finally {
       await guest.disconnect();
+      await host.closeRoom();
+    }
+  });
+
+  it('не роняет сессию при socket closed: 1006, переподключается (1s -> 2s -> 4s), игнорирует CLOSED старого канала и авто-переключает отправку на HTTPS/REST', async () => {
+    vi.useFakeTimers();
+    bus.reset();
+    bus.fireClosedOnRemove = true;
+
+    const hostLogs: string[] = [];
+    const hostStatuses: Array<{ status: string; error?: string }> = [];
+    const clientStatuses: Array<{ status: string; error?: string }> = [];
+    let guestReceivedRev = -1;
+    let rev = 1;
+
+    const host = new CloudHostTransport({
+      config: testConfig,
+      roomId: ROOM,
+      playerPin: PIN,
+      hostName: 'Host',
+      hostClientId: 'host-1006',
+      hostBuildId: 'b100600',
+      callbacks: {
+        onLogLine: (line) => hostLogs.push(line),
+        onStatusChanged: (status, error) => hostStatuses.push({ status, error }),
+        buildSnapshot: (hostNow) =>
+          buildPublicDraftSnapshot(null, {
+            roomId: ROOM,
+            hostNow,
+            stateVersion: rev,
+            hostBuildId: 'b100600',
+          }),
+        onPresenceChanged() {},
+        onPlayerJoin() {},
+        onPlayerReady() {},
+        onPlayerAction() {},
+      },
+    });
+
+    const client = new CloudClientTransport({
+      config: testConfig,
+      roomId: ROOM,
+      role: 'player',
+      clientId: 'guest-1006',
+      pin: PIN,
+      playerName: 'Guest',
+      clientBuildId: 'b100600',
+      callbacks: {
+        onRoomClosed() {},
+        onStatusChanged: (status, error) => clientStatuses.push({ status, error }),
+        onSnapshot: (snap) => {
+          guestReceivedRev = snap.rev ?? snap.stateVersion;
+        },
+      },
+    });
+
+    try {
+      expect(CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS).toBe(2_800);
+      const hostCh1 = bus.channels[0]!;
+      const clientCh1 = bus.channels[1]!;
+
+      // 1) Клиент получает первый обрыв socket closed: 1006 ДО прихода снапшота -> НЕ уходит в ERROR и не показывает сырой "socket closed: 1006"!
+      clientCh1.statusCallback?.('CHANNEL_ERROR', new Error('socket closed: 1006'));
+      expect(clientStatuses.some((s) => s.status === 'ERROR')).toBe(false);
+      expect(clientStatuses.some((s) => isRawSocketClosedError(s.error))).toBe(false);
+      expect(client.getDiagnostics().transportMode).toBe('HTTPS/REST');
+
+      // 2) Хост получает socket closed: 1006 -> НЕ пробрасывает сырую ошибку, переключается на HTTPS/REST и переподключается ровно через 1000ms (без двойного CLOSED-реконнекта!)
+      hostCh1.statusCallback?.('CHANNEL_ERROR', new Error('socket closed: 1006'));
+      expect(hostStatuses.some((s) => isRawSocketClosedError(s.error))).toBe(false);
+      expect(host.getDiagnostics().transportMode).toBe('HTTPS/REST');
+      expect(hostLogs.some((l) => l.includes('transport switched: WS -> HTTPS/REST'))).toBe(true);
+      expect(hostLogs.some((l) => l.includes('scheduled in 1000ms'))).toBe(true);
+
+      // Пока WS хоста отключён, broadcastSnapshot всё равно доставляет по HTTPS/REST (httpSend) без ожидания WS-таймаута!
+      rev = 2;
+      host.broadcastSnapshot(true);
+      await vi.advanceTimersByTimeAsync(1_150);
+
+      // Оба канала переподписались после 1000ms и не породили дублирующий CLOSED-реконнект
+      expect(host.getDiagnostics().channelStatus).toBe('SUBSCRIBED');
+      expect(host.getDiagnostics().transportMode).toBe('WS');
+      expect(hostLogs.filter((l) => l.includes('host reconnect scheduled')).length).toBe(1);
+      expect(client.getDiagnostics().channelStatus).toBe('SUBSCRIBED');
+      expect(guestReceivedRev).toBeGreaterThanOrEqual(2);
+    } finally {
+      await client.disconnect();
+      await host.closeRoom();
+    }
+  });
+
+  it('последовательно отправляет чанки 2.8 КБ с pacing без burst и отменяет устаревший rev при новом обновлении', async () => {
+    vi.useFakeTimers();
+    bus.reset();
+
+    const pack = generateDraftPack('3-5-2', { seed: 555 }, realCards);
+    const state = createInitialDraftState({
+      settings: { ...DEFAULT_DRAFT_SETTINGS, formationId: '3-5-2', appMode: 'ONLINE' },
+      pack,
+      seed: 555,
+    });
+    let rev = 10;
+    let guestReceivedRev = -1;
+    let guestCardsCount = 0;
+
+    const host = new CloudHostTransport({
+      config: testConfig,
+      roomId: ROOM,
+      playerPin: PIN,
+      hostName: 'Host',
+      hostClientId: 'host-paced',
+      hostBuildId: 'b777777',
+      chunkPacingMs: 65,
+      callbacks: {
+        buildSnapshot: (hostNow) =>
+          buildPublicDraftSnapshot(state, { roomId: ROOM, hostNow, stateVersion: rev, hostBuildId: 'b777777' }),
+        onPresenceChanged() {},
+        onPlayerJoin() {},
+        onPlayerReady() {},
+        onPlayerAction() {},
+      },
+    });
+
+    const client = new CloudClientTransport({
+      config: testConfig,
+      roomId: ROOM,
+      role: 'player',
+      clientId: 'guest-paced',
+      pin: PIN,
+      playerName: 'Guest',
+      clientBuildId: 'b777777',
+      callbacks: {
+        onRoomClosed() {},
+        onStatusChanged() {},
+        onSnapshot: (snap) => {
+          guestReceivedRev = snap.rev ?? snap.stateVersion;
+          guestCardsCount = snap.draft?.rounds[0]?.cards.length ?? 0;
+        },
+      },
+    });
+
+    try {
+      // На t=0 ушёл только chunk #0 (нет параллельного burst всех чанков сразу!)
+      const rev10InitialChunks = bus.sentEvents.filter(
+        (e) => e.event === 'SNAPSHOT_CHUNK' && (e.payload as { rev?: number }).rev === 10,
+      );
+      expect(rev10InitialChunks.length).toBeLessThanOrEqual(1);
+
+      // До завершения rev=10 приходит новый rev=11 -> старый rev=10 отменяется, а rev=11 собирается целиком после pacing
+      rev = 11;
+      host.broadcastSnapshot(true);
+      await vi.advanceTimersByTimeAsync(600);
+
+      expect(guestReceivedRev).toBe(11);
+      expect(guestCardsCount).toBe(30);
+    } finally {
+      await client.disconnect();
       await host.closeRoom();
     }
   });

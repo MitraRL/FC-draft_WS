@@ -16,7 +16,7 @@ import type {
   TunnelState,
 } from '../shared/types';
 import { CardImageCache } from './cardImageCache';
-import { Fc27DatabaseSyncService, type Fc27DbPaths } from './fc27Sync';
+import { Fc27DatabaseSyncService, type Fc27DbPaths, type LoadedFc27Db } from './fc27Sync';
 import { FutDbSyncService, type FutDbAssetKind } from './futdbSync';
 import { DraftRoomServer } from './server';
 import { getFutggR2SyncStatus, syncFutggR2Data } from './futggR2Sync';
@@ -132,13 +132,15 @@ function resolveFc27DbPaths(): Fc27DbPaths {
   const execDir = path.dirname(process.execPath);
   const distDir = path.join(__dirname, '../dist');
   const projectRoot = path.join(__dirname, '..');
+  const appPath = app.getAppPath();
+  const resourcesDir = process.resourcesPath;
   const baseDir = resolveAppBaseDir();
 
   const savePath = !app.isPackaged
     ? path.join(process.cwd(), 'public', 'data', 'fc27_cards_db.json')
     : path.join(baseDir, 'data', 'fc27_cards_db.json');
 
-  const searchPaths: Fc27DbPaths['searchPaths'] = [
+  const rawSearchPaths: Fc27DbPaths['searchPaths'] = [
     ...(portableDir
       ? [
           {
@@ -163,6 +165,15 @@ function resolveFc27DbPaths(): Fc27DbPaths {
       writable: true,
       fallbackLabel: 'EA FC 27 (75+ OVR · локальная база)',
     },
+    ...(resourcesDir
+      ? [
+          {
+            filePath: path.join(resourcesDir, 'data', 'fc27_cards_db.json'),
+            writable: false,
+            fallbackLabel: 'EA FC 27 (75+ OVR · ресурсы приложения)',
+          },
+        ]
+      : []),
     {
       filePath: path.join(process.cwd(), 'data', 'fc27_cards_db.json'),
       writable: !app.isPackaged,
@@ -179,13 +190,48 @@ function resolveFc27DbPaths(): Fc27DbPaths {
       fallbackLabel: 'EA FC 27 (75+ OVR · встроенная база)',
     },
     {
+      filePath: path.join(appPath, 'dist', 'data', 'fc27_cards_db.json'),
+      writable: false,
+      fallbackLabel: 'EA FC 27 (75+ OVR · встроенная база)',
+    },
+    {
+      filePath: path.join(appPath, 'public', 'data', 'fc27_cards_db.json'),
+      writable: false,
+      fallbackLabel: 'EA FC 27 (75+ OVR · встроенная база)',
+    },
+    {
       filePath: path.join(projectRoot, 'public', 'data', 'fc27_cards_db.json'),
       writable: !app.isPackaged,
       fallbackLabel: 'EA FC 27 (75+ OVR · встроенная база)',
     },
   ];
 
+  const seen = new Set<string>();
+  const searchPaths: Fc27DbPaths['searchPaths'] = [];
+  for (const entry of rawSearchPaths) {
+    const key = path.resolve(entry.filePath).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    searchPaths.push(entry);
+  }
+
   return { savePath, searchPaths };
+}
+
+function logDatabaseLoadResult(
+  stage: 'warmup' | 'ipc',
+  loaded: LoadedFc27Db | null,
+  diagnostics: string[],
+): void {
+  if (loaded) {
+    appendOnlineSyncLogLine(
+      `[DB:${stage}] loaded ${loaded.cards.length} cards (icons=${loaded.stats.iconCount}, heroes=${loaded.stats.heroCount}, promo=${loaded.stats.promoCount}, totw=${loaded.stats.totwCount}) from ${loaded.filePath}`,
+    );
+    return;
+  }
+  const summary = `[DB:${stage}] FAILED to load fc27_cards_db.json (fallback to 80 MOCK_CARDS). Checked: ${diagnostics.join(' | ')}`;
+  console.warn(summary);
+  appendOnlineSyncLogLine(summary);
 }
 
 function getFc27SyncService(): Fc27DatabaseSyncService {
@@ -555,9 +601,18 @@ function registerIpcHandlers(): void {
     return pendingR2;
   });
   ipcMain.handle('cards:readLocalDb', () => {
-    const loaded = getFc27SyncService().loadLocal();
+    const service = getFc27SyncService();
+    let loaded = service.loadLocal();
     if (!loaded) {
-      return { ok: false as const };
+      loaded = service.loadLocal(true);
+    }
+    const diagnostics = service.getLastLoadDiagnostics();
+    logDatabaseLoadResult('ipc', loaded, diagnostics);
+    if (!loaded) {
+      return {
+        ok: false as const,
+        error: diagnostics.join(' | '),
+      };
     }
     registerCardsInCaches(loaded.cards);
     return {
@@ -567,6 +622,7 @@ function registerIpcHandlers(): void {
       tierThresholds: loaded.tierThresholds,
       ovrThresholds: loaded.ovrThresholds,
       droppedBelow75: loaded.droppedBelow75,
+      filePath: loaded.filePath,
     };
   });
 
@@ -753,7 +809,9 @@ void app.whenReady().then(() => {
 
   // Асинхронно прогреваем локальную базу 75+ и кэш URL портретов/эмблем, не блокируя показ окна
   setImmediate(() => {
-    const preloaded = getFc27SyncService().warmUp();
+    const service = getFc27SyncService();
+    const preloaded = service.warmUp();
+    logDatabaseLoadResult('warmup', preloaded, service.getLastLoadDiagnostics());
     if (preloaded) {
       registerCardsInCaches(preloaded.cards);
     }

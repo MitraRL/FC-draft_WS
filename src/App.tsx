@@ -136,6 +136,9 @@ export function App() {
 
   // Активная база карт EA FC 27 (строго 75+ OVR) и текущий собранный пак
   const [cardDatabase, setCardDatabase] = useState<DraftCard[]>(() => [...MOCK_CARDS]);
+  const [isLoadingLocalDb, setIsLoadingLocalDb] = useState<boolean>(() =>
+    typeof window !== 'undefined' && Boolean(window.electronBridge?.readLocalCardsDb),
+  );
   const [dbStats, setDbStats] = useState<CardsDatabaseStats>(() =>
     computeCardsDatabaseStats(MOCK_CARDS, {
       updatedAt: null,
@@ -270,47 +273,73 @@ export function App() {
     };
 
     const loadInitialCards = async () => {
-      if (window.electronBridge?.readLocalCardsDb) {
+      try {
+        if (window.electronBridge?.readLocalCardsDb) {
+          const retryDelaysMs = [0, 350, 900];
+          let lastError = 'unknown';
+          for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+            if (!active) return;
+            if (retryDelaysMs[attempt]! > 0) {
+              await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]!));
+              if (!active) return;
+            }
+            try {
+              const res = await window.electronBridge.readLocalCardsDb();
+              if (res.ok) {
+                applyLoadedDatabase(res.cards, res.stats, res.tierThresholds, res.ovrThresholds);
+                return;
+              }
+              lastError = res.error ?? 'ok=false';
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+          }
+          void window.electronBridge.appendOnlineSyncLog?.(
+            `[DB:renderer] readLocalCardsDb failed after 3 attempts (${lastError}) -> trying ./data/fc27_cards_db.json`,
+          );
+        }
+
+        if (!window.electronBridge) return;
         try {
-          const res = await window.electronBridge.readLocalCardsDb();
-          if (res.ok) {
-            applyLoadedDatabase(res.cards, res.stats, res.tierThresholds, res.ovrThresholds);
+          const resp = await fetch('./data/fc27_cards_db.json');
+          if (!resp.ok) {
+            void window.electronBridge.appendOnlineSyncLog?.(
+              `[DB:renderer] fetch ./data/fc27_cards_db.json HTTP ${resp.status} -> fallback to 80 MOCK_CARDS`,
+            );
             return;
           }
-        } catch {
-          // Переходим к HTTP-фоллбэку
-        }
-      }
-
-      try {
-        if (!window.electronBridge) return;
-        const resp = await fetch('./data/fc27_cards_db.json');
-        if (!resp.ok) return;
-        const raw = await resp.text();
-        const parsed = parseExternalCardsDatabase(raw);
-        if (parsed.ok) {
-          let meta: { updatedAt?: string; sourceLabel?: string; minGoldOvr?: number } = {};
-          try {
-            const obj = JSON.parse(raw) as Record<string, unknown>;
-            if (obj && !Array.isArray(obj)) {
-              meta = {
-                updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
-                sourceLabel: typeof obj.sourceLabel === 'string' ? obj.sourceLabel : undefined,
-                minGoldOvr: typeof obj.minGoldOvr === 'number' ? obj.minGoldOvr : undefined,
-              };
+          const raw = await resp.text();
+          const parsed = parseExternalCardsDatabase(raw);
+          if (parsed.ok) {
+            let meta: { updatedAt?: string; sourceLabel?: string; minGoldOvr?: number } = {};
+            try {
+              const obj = JSON.parse(raw) as Record<string, unknown>;
+              if (obj && !Array.isArray(obj)) {
+                meta = {
+                  updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : undefined,
+                  sourceLabel: typeof obj.sourceLabel === 'string' ? obj.sourceLabel : undefined,
+                  minGoldOvr: typeof obj.minGoldOvr === 'number' ? obj.minGoldOvr : undefined,
+                };
+              }
+            } catch {
+              // Игнорируем ошибку метаданных
             }
-          } catch {
-            // Игнорируем ошибку метаданных
+            const stats = computeCardsDatabaseStats(parsed.cards, {
+              updatedAt: meta.updatedAt ?? null,
+              sourceLabel: meta.sourceLabel ?? 'EA FC 27 (75+ OVR · база приложения)',
+              minGoldOvr: meta.minGoldOvr ?? HARD_MIN_OVR,
+            });
+            applyLoadedDatabase(parsed.cards, stats);
           }
-          const stats = computeCardsDatabaseStats(parsed.cards, {
-            updatedAt: meta.updatedAt ?? null,
-            sourceLabel: meta.sourceLabel ?? 'EA FC 27 (75+ OVR · база приложения)',
-            minGoldOvr: meta.minGoldOvr ?? HARD_MIN_OVR,
-          });
-          applyLoadedDatabase(parsed.cards, stats);
+        } catch (err) {
+          void window.electronBridge.appendOnlineSyncLog?.(
+            `[DB:renderer] fetch fallback failed (${err instanceof Error ? err.message : String(err)}) -> staying on 80 MOCK_CARDS`,
+          );
         }
-      } catch {
-        // Остаётся встроенная база MOCK_CARDS (все 75+ OVR)
+      } finally {
+        if (active) {
+          setIsLoadingLocalDb(false);
+        }
       }
     };
 
@@ -1174,6 +1203,7 @@ export function App() {
           session={session}
           studioSettings={studioSettings}
           cardDatabase={cardDatabase}
+          isLoadingLocalDb={isLoadingLocalDb}
           draftPack={draftPack}
           historyCount={matchHistory.length}
           onChangeSettings={handleChangeStudioSettings}

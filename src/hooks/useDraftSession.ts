@@ -5,9 +5,11 @@ import {
   CloudClientTransport,
   CloudHostTransport,
   buildCloudInviteUrls,
+  formatCloudSocketError,
   generateCloudPlayerPin,
   generateCloudRoomId,
   isCloudSupabaseConfigured,
+  isRawSocketClosedError,
   parseCloudUrlParams,
   resolveCloudOnlineConfig,
   type CloudChannelSocketStatus,
@@ -491,20 +493,26 @@ export function useDraftSession(
     joinPayloadRef.current = null;
   }, []);
 
-  const teardownCloudTransports = useCallback(async (closeHostRoom = false) => {
-    const hostRuntime = cloudHostRef.current;
-    cloudHostRef.current = null;
-    if (hostRuntime) {
-      await hostRuntime.transport.closeRoom(
-        closeHostRoom ? 'Хост закрыл комнату.' : 'Комната переключена.',
-      );
-    }
-    const client = cloudClientRef.current;
-    cloudClientRef.current = null;
-    if (client) {
-      await client.disconnect();
-    }
-  }, []);
+  const teardownCloudTransports = useCallback(
+    async (closeHostRoom = false, invalidateClientSeq = true) => {
+      if (invalidateClientSeq) {
+        cloudConnectSeqRef.current += 1;
+      }
+      const hostRuntime = cloudHostRef.current;
+      cloudHostRef.current = null;
+      if (hostRuntime) {
+        await hostRuntime.transport.closeRoom(
+          closeHostRoom ? 'Хост закрыл комнату.' : 'Комната переключена.',
+        );
+      }
+      const client = cloudClientRef.current;
+      cloudClientRef.current = null;
+      if (client) {
+        await client.disconnect();
+      }
+    },
+    [],
+  );
 
   /** Применяет авторитарный снимок комнаты (для Socket.IO или гидрированного облачного снапшота) */
   const applyRoomSnapshot = useCallback((snapshot: RoomSnapshot) => {
@@ -840,7 +848,7 @@ export function useDraftSession(
       }
 
       const connectSeq = ++cloudConnectSeqRef.current;
-      await teardownCloudTransports(false);
+      await teardownCloudTransports(false, false);
       if (cloudConnectSeqRef.current !== connectSeq) {
         return false;
       }
@@ -905,7 +913,9 @@ export function useDraftSession(
               }
             } else if (status === 'ERROR') {
               setIsBusy(false);
-              if (err) setErrorMessage(err);
+              if (err) {
+                setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
+              }
             }
           },
           onPresenceChanged: (summary) => {
@@ -1469,12 +1479,15 @@ export function useDraftSession(
               });
             },
             onStatusChanged: (status, err) => {
+              if (!cloudHostRef.current || cloudHostRef.current.roomId !== roomId) return;
               setConnectionStatus(status);
               if (status === 'CONNECTED') {
                 setIsBusy(false);
               } else if (status === 'ERROR') {
                 setIsBusy(false);
-                if (err) setErrorMessage(err);
+                if (err) {
+                  setErrorMessage(isRawSocketClosedError(err) ? formatCloudSocketError(err) : err);
+                }
               }
             },
             onPresenceChanged: (summary) => {
@@ -1499,6 +1512,20 @@ export function useDraftSession(
               if (!rt) return;
               const guestSide = getOppositeSide(rt.lobbyState.hostSide);
               const existingGuest = rt.lobbyState.participants.find((p) => p.role === 'GUEST');
+              const unchangedJoin =
+                Boolean(existingGuest) &&
+                existingGuest!.clientId === clientId &&
+                existingGuest!.name === name &&
+                existingGuest!.side === guestSide &&
+                existingGuest!.connected === true &&
+                rt.lobbyState.guestName === name &&
+                (!rt.draftState || rt.draftState.players[guestSide].name === name);
+              if (unchangedJoin) {
+                // Повторный player_join от уже зарегистрированного гостя:
+                // не увеличиваем rev (чтобы не обрывать сборку чанков), а только инициируем дебаунс-синхронизацию
+                rt.transport.triggerSyncResponse();
+                return;
+              }
               if (existingGuest) {
                 if (existingGuest.clientId !== clientId && rt.lobbyState.phase === 'LOBBY') existingGuest.ready = false;
                 existingGuest.clientId = clientId;

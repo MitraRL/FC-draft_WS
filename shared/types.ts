@@ -1301,8 +1301,9 @@ export interface ElectronBridgeApi {
         tierThresholds: TierPriceThresholds;
         ovrThresholds: OvrTierThresholds;
         droppedBelow75: number;
+        filePath?: string;
       }
-    | { ok: false }
+    | { ok: false; error?: string }
   >;
   /** Сохранение базы fc27_cards_db.json на диск (после импорта, промо-патча или пересчёта тиров) */
   saveLocalCardsDb: (payload: {

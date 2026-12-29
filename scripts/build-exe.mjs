@@ -74,6 +74,31 @@ async function main() {
       }
       fs.cpSync(path.join(source, name), target, { recursive: true, force: true });
     }
+
+    // Гарантируем наличие полной базы карт и кэша позиционных GG в data/ (не затирая существующие файлы пользователя)
+    const releaseDataDir = path.join(appDir, 'data');
+    fs.mkdirSync(releaseDataDir, { recursive: true });
+    const seedPairs = [
+      [path.join(rootDir, 'public', 'data', 'fc27_cards_db.json'), path.join(releaseDataDir, 'fc27_cards_db.json')],
+      [path.join(rootDir, 'futgg_positional_ggr.json'), path.join(releaseDataDir, 'futgg_positional_ggr.json')],
+    ];
+    for (const [srcFile, dstFile] of seedPairs) {
+      if (!fs.existsSync(dstFile) && fs.existsSync(srcFile)) {
+        fs.copyFileSync(srcFile, dstFile);
+        console.log('[build-exe] Подсеян отсутствующий файл данных: ' + path.basename(dstFile));
+      }
+    }
+    const releaseDbPath = path.join(releaseDataDir, 'fc27_cards_db.json');
+    if (fs.existsSync(releaseDbPath)) {
+      try {
+        const db = JSON.parse(fs.readFileSync(releaseDbPath, 'utf8'));
+        const count = Array.isArray(db?.cards) ? db.cards.length : Array.isArray(db) ? db.length : 0;
+        console.log('[build-exe] База в релизе проверена: ' + count + ' карт (' + releaseDbPath + ')');
+      } catch (err) {
+        console.warn('[build-exe] Внимание: не удалось прочитать ' + releaseDbPath + ':', err);
+      }
+    }
+
     createWindowsShortcut(path.join(appDir, exe));
     console.log('[build-exe] Готово: ' + appDir);
   } finally {

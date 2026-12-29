@@ -27,10 +27,14 @@ export const CLOUD_SYNC_JITTER_MAX_MS = 600;
 export const CLOUD_COMMAND_RETRY_1_MS = 1_000;
 export const CLOUD_COMMAND_RETRY_2_MS = 2_100;
 export const CLOUD_COMMAND_TIMEOUT_MS = 4_800;
-export const CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS = 4_800;
-export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 700;
+export const CLOUD_SNAPSHOT_CHUNK_THRESHOLD_CHARS = 4_000;
+export const CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS = 2_800;
+export const CLOUD_CHUNK_PACING_MS = 65;
+export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 1_200;
 export const CLOUD_LOBBY_PING_INTERVAL_MS = 2_500;
 export const CLOUD_TRANSITION_BURST_DELAYS_MS = [600, 1_500] as const;
+export const CLOUD_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000] as const;
+const CLOUD_WS_FALLBACK_FAILURE_STREAK = 2;
 
 const SAFE_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const SAFE_PIN_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
@@ -76,6 +80,7 @@ export interface CloudDiagnosticsSnapshot {
   roomCode: string;
   channelName: string;
   channelStatus: CloudChannelSocketStatus;
+  transportMode?: 'WS' | 'HTTPS/REST';
   lastAction: string | null;
   lastSendResult: string;
   lastHttpError: string | null;
@@ -673,6 +678,37 @@ export function createCloudSupabaseClient(config: CloudOnlineConfig): SupabaseCl
   });
 }
 
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export function isRawSocketClosedError(message?: string | null): boolean {
+  if (!message) return false;
+  return /socket\s+closed/i.test(message);
+}
+
+export function formatCloudSocketError(rawMessage?: string, status?: string): string {
+  const msg = String(rawMessage ?? '').trim();
+  const codeMatch = /socket\s+closed:\s*(\d+)/i.exec(msg);
+  if (codeMatch) {
+    return `Обрыв WebSocket Supabase (код ${codeMatch[1]}). Проверьте интернет или VPN — клиент автоматически повторит попытку через HTTPS.`;
+  }
+  if (isRawSocketClosedError(msg)) {
+    return 'Обрыв WebSocket-соединения с Supabase. Проверьте интернет или VPN.';
+  }
+  if (status === 'TIMED_OUT') {
+    return 'Таймаут WebSocket-подключения к Supabase. Проверьте сеть или VPN.';
+  }
+  return msg || `Ошибка канала Supabase (${status ?? 'ERROR'}).`;
+}
+
+function getReconnectDelayMs(attempt: number): number {
+  const idx = Math.max(0, Math.min(attempt - 1, CLOUD_RECONNECT_DELAYS_MS.length - 1));
+  return CLOUD_RECONNECT_DELAYS_MS[idx]!;
+}
+
 /** Быстрая проверка работоспособности Supabase Realtime из Настроек хоста */
 export async function testSupabaseRealtimeConnection(
   config: CloudOnlineConfig,
@@ -715,7 +751,7 @@ export async function testSupabaseRealtimeConnection(
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         finish({
           ok: false,
-          error: err?.message || `Ошибка канала Supabase (${status}).`,
+          error: formatCloudSocketError(err?.message, status),
         });
       }
     });
@@ -907,7 +943,7 @@ async function sendReliableBroadcast(options: {
   subscribed: boolean;
   event: string;
   payload: Record<string, unknown>;
-  mode: 'ws_with_http_fallback' | 'dual_ws_and_http';
+  mode: 'ws_with_http_fallback' | 'http_with_ws_fallback' | 'dual_ws_and_http';
   wsTimeoutMs?: number;
   httpTimeoutMs?: number;
 }): Promise<ReliableBroadcastResult> {
@@ -922,6 +958,40 @@ async function sendReliableBroadcast(options: {
     wsTimeoutMs = 2200,
     httpTimeoutMs = 3000,
   } = options;
+
+  if (mode === 'http_with_ws_fallback') {
+    const httpResult = await sendBroadcastViaHttp({
+      channel,
+      config,
+      channelName,
+      event,
+      payload,
+      timeoutMs: httpTimeoutMs,
+    });
+    if (httpResult.ok) {
+      return {
+        ok: true,
+        wsResult: 'skipped_http_primary',
+        httpResult,
+        detail: `http:${httpResult.detail}`,
+      };
+    }
+    if (subscribed) {
+      const wsResult = await sendWsBroadcast(channel, event, payload, wsTimeoutMs);
+      return {
+        ok: wsResult === 'ok',
+        wsResult,
+        httpResult,
+        detail: `${httpResult.detail} -> ws:${wsResult}`,
+      };
+    }
+    return {
+      ok: false,
+      wsResult: 'unsubscribed',
+      httpResult,
+      detail: `http:${httpResult.detail}`,
+    };
+  }
 
   if (mode === 'dual_ws_and_http') {
     const [wsResult, httpResult] = await Promise.all([
@@ -1102,6 +1172,11 @@ export class CloudHostTransport {
   } | null = null;
   private subscribed = false;
   private closed = false;
+  private channelGeneration = 0;
+  private wsFailureStreak = 0;
+  private preferHttpTransport = false;
+  private readonly chunkPacingMs: number;
+  private activeChunkSend: { rev: number; cancelled: boolean } | null = null;
   private channelStatus: CloudChannelSocketStatus = 'CONNECTING';
   private lastActionLabel: string | null = null;
   private lastSendResult = '—';
@@ -1116,6 +1191,7 @@ export class CloudHostTransport {
     hostName: string;
     hostClientId: string;
     hostBuildId?: string;
+    chunkPacingMs?: number;
     callbacks: CloudHostTransportCallbacks;
   }) {
     this.config = options.config;
@@ -1125,6 +1201,12 @@ export class CloudHostTransport {
     this.hostClientId = options.hostClientId;
     this.hostBuildId = (options.hostBuildId ?? getClientBuildId()).trim() || 'dev';
     this.playerPin = options.playerPin;
+    this.chunkPacingMs =
+      typeof options.chunkPacingMs === 'number'
+        ? Math.max(0, options.chunkPacingMs)
+        : isLiveSupabaseRestEndpoint(options.config)
+          ? CLOUD_CHUNK_PACING_MS
+          : 0;
     this.callbacks = options.callbacks;
     this.supabase = createCloudSupabaseClient(options.config);
     this.channel = this.createChannel();
@@ -1186,6 +1268,7 @@ export class CloudHostTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
+      transportMode: this.preferHttpTransport ? 'HTTPS/REST' : 'WS',
       lastAction: this.lastActionLabel,
       lastSendResult: this.lastSendResult,
       lastHttpError: this.lastHttpError,
@@ -1195,16 +1278,45 @@ export class CloudHostTransport {
     };
   }
 
+  private recordWsFailure(reason: string): void {
+    this.wsFailureStreak += 1;
+    if (
+      !this.preferHttpTransport &&
+      (this.wsFailureStreak >= CLOUD_WS_FALLBACK_FAILURE_STREAK || !this.subscribed)
+    ) {
+      this.preferHttpTransport = true;
+      this.pushLog(
+        `transport switched: WS -> HTTPS/REST (reason=${reason}, streak=${this.wsFailureStreak})`,
+      );
+    }
+  }
+
+  private recordWsHealthy(): void {
+    this.wsFailureStreak = 0;
+    if (this.preferHttpTransport) {
+      this.preferHttpTransport = false;
+      this.pushLog('transport restored: HTTPS/REST -> WS (SUBSCRIBED)');
+    }
+  }
+
+  public triggerSyncResponse(): void {
+    if (!this.closed) {
+      this.syncResponder.trigger();
+    }
+  }
+
   private scheduleReconnect(reason: string): void {
     if (this.closed || this.reconnectTimer !== null) return;
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(4000, 1200 * this.reconnectAttempts);
-    this.pushLog(`host reconnect scheduled in ${delayMs}ms (${reason})`);
+    const delay = getReconnectDelayMs(this.reconnectAttempts);
+    this.pushLog(`host reconnect scheduled in ${delay}ms (${reason}, attempt=${this.reconnectAttempts})`);
     this.callbacks.onStatusChanged?.('RECONNECTING');
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed) return;
       const stale = this.channel;
+      // Инвалидируем поколение ДО removeChannel(stale), чтобы CLOSED старого канала не запускал дубль-реконнект
+      this.channelGeneration += 1;
       this.channelStatus = 'JOINING';
       this.emitDiagnostics();
       void Promise.resolve(this.supabase.removeChannel(stale))
@@ -1214,12 +1326,16 @@ export class CloudHostTransport {
           this.channel = this.createChannel();
           this.attachAndSubscribe(this.channel);
         });
-    }, delayMs);
+    }, delay);
   }
 
   private attachAndSubscribe(activeChannel: RealtimeChannel): void {
+    const generation = this.channelGeneration;
+    const isStale = () =>
+      this.closed || this.channel !== activeChannel || this.channelGeneration !== generation;
+
     const emitPresence = () => {
-      if (this.closed || this.channel !== activeChannel) return;
+      if (isStale()) return;
       const state = activeChannel.presenceState<Record<string, unknown>>();
       this.callbacks.onPresenceChanged(summarizeCloudPresence(state));
     };
@@ -1229,19 +1345,19 @@ export class CloudHostTransport {
       .on('presence', { event: 'join' }, emitPresence)
       .on('presence', { event: 'leave' }, emitPresence)
       .on('broadcast', { event: 'request_sync' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const req = payload as Partial<CloudRequestSyncMessage> | undefined;
         this.pushLog(`recv request_sync (role=${req?.role ?? '?'} lastRev=${req?.lastVersion ?? '?'}) -> forced snapshot`);
         this.syncResponder.trigger();
       })
       .on('broadcast', { event: 'PING_PHASE' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const ping = payload as Partial<CloudPingPhaseMessage> | undefined;
         this.pushLog(`recv PING_PHASE (role=${ping?.role ?? '?'} phase=${ping?.phase ?? '?'} rev=${ping?.lastRev ?? '?'}) -> forced snapshot`);
         this.syncResponder.trigger();
       })
       .on('broadcast', { event: 'REQUEST_CHUNKS' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const req = payload as Partial<CloudRequestChunksMessage> | undefined;
         const requestedRev = typeof req?.rev === 'number' ? req.rev : -1;
         const missing = Array.isArray(req?.missing)
@@ -1249,21 +1365,51 @@ export class CloudHostTransport {
           : [];
         const cached = this.lastChunkedSnapshot;
         if (cached && cached.rev === requestedRev && missing.length > 0) {
-          this.pushLog(`recv REQUEST_CHUNKS rev=${requestedRev} missing=[${missing.join(',')}] -> resend`);
-          for (const idx of missing) {
-            const chunkPayload = cached.chunks[idx];
-            if (typeof chunkPayload !== 'string') continue;
-            void this.sendFromHost(
-              'SNAPSHOT_CHUNK',
-              {
-                rev: cached.rev,
-                index: idx,
-                total: cached.total,
-                payload: chunkPayload,
-                hostBuildId: this.hostBuildId,
-              } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
-              'dual_ws_and_http',
-            );
+          this.pushLog(`recv REQUEST_CHUNKS rev=${requestedRev} missing=[${missing.join(',')}] -> sequential resend`);
+          const resendMode =
+            this.preferHttpTransport || !this.subscribed
+              ? 'http_with_ws_fallback'
+              : 'dual_ws_and_http';
+          if (this.chunkPacingMs <= 0) {
+            for (const idx of missing) {
+              const chunkPayload = cached.chunks[idx];
+              if (typeof chunkPayload !== 'string') continue;
+              void this.sendFromHost(
+                'SNAPSHOT_CHUNK',
+                {
+                  rev: cached.rev,
+                  index: idx,
+                  total: cached.total,
+                  payload: chunkPayload,
+                  hostBuildId: this.hostBuildId,
+                } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
+                resendMode,
+              );
+            }
+          } else {
+            void (async () => {
+              for (let i = 0; i < missing.length; i += 1) {
+                if (this.closed || this.lastChunkedSnapshot !== cached) return;
+                if (i > 0) {
+                  await delayMs(this.chunkPacingMs);
+                  if (this.closed || this.lastChunkedSnapshot !== cached) return;
+                }
+                const idx = missing[i]!;
+                const chunkPayload = cached.chunks[idx];
+                if (typeof chunkPayload !== 'string') continue;
+                await this.sendFromHost(
+                  'SNAPSHOT_CHUNK',
+                  {
+                    rev: cached.rev,
+                    index: idx,
+                    total: cached.total,
+                    payload: chunkPayload,
+                    hostBuildId: this.hostBuildId,
+                  } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
+                  resendMode,
+                );
+              }
+            })();
           }
           return;
         }
@@ -1271,7 +1417,7 @@ export class CloudHostTransport {
         this.syncResponder.trigger();
       })
       .on('broadcast', { event: 'CLIENT_DIAG' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const diag = payload as Partial<CloudClientDiagMessage> | undefined;
         if (!diag) return;
         const errText = diag.lastError ? String(diag.lastError).slice(0, 140) : 'none';
@@ -1280,7 +1426,7 @@ export class CloudHostTransport {
         );
       })
       .on('broadcast', { event: 'player_join' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const auth = authorizeCloudPlayerJoin(payload, this.playerPin);
         if (!auth.ok) {
           this.pushLog(`reject player_join (${auth.error})`);
@@ -1291,7 +1437,7 @@ export class CloudHostTransport {
         void this.sendFromHost('player_joined', { clientId: auth.payload.clientId });
       })
       .on('broadcast', { event: 'player_ready' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const auth = authorizeCloudPlayerReady(payload, this.playerPin);
         this.handleCommand(
           payload,
@@ -1300,7 +1446,7 @@ export class CloudHostTransport {
         );
       })
       .on('broadcast', { event: 'player_action' }, ({ payload }) => {
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const auth = authorizeCloudPlayerAction(payload, this.playerPin);
         this.handleCommand(
           payload,
@@ -1314,7 +1460,7 @@ export class CloudHostTransport {
     this.emitDiagnostics();
 
     activeChannel.subscribe(async (status, err) => {
-      if (this.closed || this.channel !== activeChannel) return;
+      if (isStale()) return;
       console.info('[OnlineSync] host channel status', status);
       this.channelStatus = normalizeChannelStatus(status);
       this.pushLog(`channel status ${status}${err?.message ? ` (${err.message})` : ''}`);
@@ -1322,6 +1468,7 @@ export class CloudHostTransport {
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
         this.reconnectAttempts = 0;
+        this.recordWsHealthy();
         if (this.reconnectTimer !== null) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
@@ -1338,17 +1485,16 @@ export class CloudHostTransport {
           console.warn('[OnlineSync] host presence track failed');
           this.pushLog('host presence track failed');
         }
-        if (this.closed || this.channel !== activeChannel) return;
+        if (isStale()) return;
         this.broadcastSnapshot(true);
         this.startHeartbeat();
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
         this.subscribed = false;
         this.stopHeartbeat();
         if (status !== 'CLOSED') {
-          this.callbacks.onStatusChanged?.(
-            'RECONNECTING',
-            err?.message || `Переподключение канала Supabase (${status})...`,
-          );
+          this.recordWsFailure(err?.message || status);
+          // Никогда не пробрасываем сырой "socket closed: 1006" в красную ошибку UI — тихо переподключаемся и шлём по HTTPS/REST
+          this.callbacks.onStatusChanged?.('RECONNECTING');
         }
         this.scheduleReconnect(status);
       }
@@ -1358,9 +1504,13 @@ export class CloudHostTransport {
   private async sendFromHost(
     event: string,
     payload: Record<string, unknown>,
-    mode: 'ws_with_http_fallback' | 'dual_ws_and_http' = 'ws_with_http_fallback',
+    mode: 'ws_with_http_fallback' | 'http_with_ws_fallback' | 'dual_ws_and_http' = 'ws_with_http_fallback',
   ): Promise<ReliableBroadcastResult | null> {
     if (this.closed) return null;
+    const effectiveMode =
+      mode === 'ws_with_http_fallback' && (this.preferHttpTransport || !this.subscribed)
+        ? 'http_with_ws_fallback'
+        : mode;
     const res = await sendReliableBroadcast({
       channel: this.channel,
       config: this.config,
@@ -1368,8 +1518,16 @@ export class CloudHostTransport {
       subscribed: this.subscribed,
       event,
       payload,
-      mode,
+      mode: effectiveMode,
     });
+    if (res.wsResult === 'ok') {
+      this.wsFailureStreak = 0;
+    } else if (
+      res.wsResult !== 'skipped_http_primary' &&
+      res.wsResult !== 'unsubscribed'
+    ) {
+      this.recordWsFailure(res.wsResult);
+    }
     this.lastSendResult = res.detail;
     if (res.httpResult && !res.httpResult.ok && res.httpResult.via !== 'skipped') {
       this.lastHttpError = res.httpResult.detail;
@@ -1536,7 +1694,7 @@ export class CloudHostTransport {
     if (!this.closed && (this.subscribed || isLiveSupabaseRestEndpoint(this.config))) {
       const jsonStr = JSON.stringify(snapshotToSend);
       const sizeBytes = getCloudPayloadByteLength(jsonStr);
-      const shouldChunk = jsonStr.length > CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS;
+      const shouldChunk = jsonStr.length > CLOUD_SNAPSHOT_CHUNK_THRESHOLD_CHARS;
       const chunks = shouldChunk
         ? splitSnapshotIntoChunks(jsonStr, CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS)
         : null;
@@ -1580,7 +1738,7 @@ export class CloudHostTransport {
             );
           }
         });
-      } else {
+      } else if (this.chunkPacingMs <= 0) {
         void Promise.all(
           chunks.map((chunkPayload, index) =>
             this.sendFromHost(
@@ -1603,6 +1761,56 @@ export class CloudHostTransport {
             );
           }
         });
+      } else {
+        if (
+          this.activeChunkSend &&
+          !this.activeChunkSend.cancelled &&
+          this.activeChunkSend.rev === sendRev &&
+          !force
+        ) {
+          return snapshotToSend;
+        }
+        if (this.activeChunkSend) {
+          this.activeChunkSend.cancelled = true;
+        }
+        const sendOp = { rev: sendRev, cancelled: false };
+        this.activeChunkSend = sendOp;
+        void (async () => {
+          let okCount = 0;
+          let lastDetail = '—';
+          let firstFailDetail: string | undefined;
+          for (let index = 0; index < chunks.length; index += 1) {
+            if (this.closed || sendOp.cancelled) return;
+            if (index > 0) {
+              await delayMs(this.chunkPacingMs);
+              if (this.closed || sendOp.cancelled) return;
+            }
+            const res = await this.sendFromHost(
+              'SNAPSHOT_CHUNK',
+              {
+                rev: sendRev,
+                index,
+                total: totalChunks,
+                payload: chunks[index]!,
+                hostBuildId: this.hostBuildId,
+              } satisfies CloudSnapshotChunkMessage as unknown as Record<string, unknown>,
+            );
+            if (res?.ok) {
+              okCount += 1;
+              lastDetail = res.detail;
+            } else if (!firstFailDetail && res?.detail) {
+              firstFailDetail = res.detail;
+            }
+          }
+          if (this.activeChunkSend === sendOp) {
+            this.activeChunkSend = null;
+          }
+          if (isNewPublish && !sendOp.cancelled) {
+            this.pushLog(
+              `pub snap phase=${sendPhase} rev=${sendRev} bytes=${sizeBytes} chunks=${okCount}/${totalChunks} send=${firstFailDetail ?? lastDetail}`,
+            );
+          }
+        })();
       }
     }
     return snapshotToSend;
@@ -1615,6 +1823,11 @@ export class CloudHostTransport {
 
   public async closeRoom(reason = 'Хост закрыл комнату.'): Promise<void> {
     this.closed = true;
+    this.channelGeneration += 1;
+    if (this.activeChunkSend) {
+      this.activeChunkSend.cancelled = true;
+      this.activeChunkSend = null;
+    }
     this.syncResponder.cancel();
     this.clearTransitionBursts();
     this.stopHeartbeat();
@@ -1722,6 +1935,9 @@ export class CloudClientTransport {
   private commandSequence = 0;
   private subscribed = false;
   private disconnected = false;
+  private channelGeneration = 0;
+  private wsFailureStreak = 0;
+  private preferHttpTransport = false;
 
   constructor(options: {
     config: CloudOnlineConfig;
@@ -1802,6 +2018,13 @@ export class CloudClientTransport {
     this.lastSnapshotAtMono = monotonicNow();
     this.waitingForPhase = snap.phase === 'LOBBY' || snap.draft?.status === 'FORMATION_VETO';
     this.phase = nextPhase;
+    if (
+      this.role === 'player' &&
+      this.playerName &&
+      snap.lobby.participants.some((p) => p.role === 'GUEST' && p.connected)
+    ) {
+      this.guestRegistered = true;
+    }
 
     if (this.pendingMeta && rev >= this.pendingMeta.rev) {
       this.clearPendingMeta();
@@ -1887,19 +2110,15 @@ export class CloudClientTransport {
         }
         if (missing.length > 0) {
           this.pushLog(`chunks missing for rev=${meta.rev} [${missing.join(',')}] -> REQUEST_CHUNKS`);
-          void sendReliableBroadcast({
-            channel: this.channel,
-            config: this.config,
-            channelName: this.channelName,
-            subscribed: this.subscribed,
-            event: 'REQUEST_CHUNKS',
-            payload: {
+          void this.sendFromClient(
+            'REQUEST_CHUNKS',
+            {
               role: this.role,
               rev: meta.rev!,
               missing,
             } satisfies CloudRequestChunksMessage as unknown as Record<string, unknown>,
-            mode: 'dual_ws_and_http',
-          });
+            'dual_ws_and_http',
+          );
           this.sendClientDiag('missing_chunks', `rev=${meta.rev} missing=${missing.join(',')}`);
           return;
         }
@@ -1982,6 +2201,7 @@ export class CloudClientTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
+      transportMode: this.preferHttpTransport ? 'HTTPS/REST' : 'WS',
       lastAction: this.lastActionLabel,
       lastSendResult: this.lastSend,
       lastHttpError: this.lastHttpError,
@@ -1991,15 +2211,64 @@ export class CloudClientTransport {
     };
   }
 
+  private recordWsFailure(reason: string): void {
+    this.wsFailureStreak += 1;
+    if (
+      !this.preferHttpTransport &&
+      (this.wsFailureStreak >= CLOUD_WS_FALLBACK_FAILURE_STREAK || !this.subscribed)
+    ) {
+      this.preferHttpTransport = true;
+      this.pushLog(
+        `transport switched: WS -> HTTPS/REST (reason=${reason}, streak=${this.wsFailureStreak})`,
+      );
+    }
+  }
+
+  private recordWsHealthy(): void {
+    this.wsFailureStreak = 0;
+    if (this.preferHttpTransport) {
+      this.preferHttpTransport = false;
+      this.pushLog('transport restored: HTTPS/REST -> WS (SUBSCRIBED)');
+    }
+  }
+
+  private async sendFromClient(
+    event: string,
+    payload: Record<string, unknown>,
+    preferredMode: 'ws_with_http_fallback' | 'dual_ws_and_http' = 'ws_with_http_fallback',
+  ): Promise<ReliableBroadcastResult> {
+    const effectiveMode =
+      this.preferHttpTransport || !this.subscribed ? 'http_with_ws_fallback' : preferredMode;
+    const res = await sendReliableBroadcast({
+      channel: this.channel,
+      config: this.config,
+      channelName: this.channelName,
+      subscribed: this.subscribed,
+      event,
+      payload,
+      mode: effectiveMode,
+    });
+    if (res.wsResult === 'ok') {
+      this.wsFailureStreak = 0;
+    } else if (
+      res.wsResult !== 'skipped_http_primary' &&
+      res.wsResult !== 'unsubscribed'
+    ) {
+      this.recordWsFailure(res.wsResult);
+    }
+    return res;
+  }
+
   private scheduleReconnect(reason: string): void {
     if (this.disconnected || this.reconnectTimer !== null) return;
     this.reconnectAttempts += 1;
-    const delayMs = Math.min(4000, 1200 * this.reconnectAttempts);
-    this.pushLog(`client reconnect scheduled in ${delayMs}ms (${reason})`);
+    const delay = getReconnectDelayMs(this.reconnectAttempts);
+    this.pushLog(`client reconnect scheduled in ${delay}ms (${reason}, attempt=${this.reconnectAttempts})`);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.disconnected) return;
       const stale = this.channel;
+      this.channelGeneration += 1;
       this.channelStatus = 'JOINING';
       this.emitDiagnostics();
       void Promise.resolve(this.supabase.removeChannel(stale))
@@ -2009,12 +2278,16 @@ export class CloudClientTransport {
           this.channel = this.createChannel();
           this.attachAndSubscribe(this.channel);
         });
-    }, delayMs);
+    }, delay);
   }
 
   private attachAndSubscribe(activeChannel: RealtimeChannel): void {
+    const generation = this.channelGeneration;
+    const isStale = () =>
+      this.disconnected || this.channel !== activeChannel || this.channelGeneration !== generation;
+
     const emitPresence = () => {
-      if (this.disconnected || this.channel !== activeChannel) return;
+      if (isStale()) return;
       const state = activeChannel.presenceState<Record<string, unknown>>();
       const summary = summarizeCloudPresence(state);
       this.callbacks.onPresenceChanged?.(summary);
@@ -2028,7 +2301,7 @@ export class CloudClientTransport {
       .on('presence', { event: 'join' }, emitPresence)
       .on('presence', { event: 'leave' }, emitPresence)
       .on('broadcast', { event: 'ACTION_ACK' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const p = payload as { clientId?: string; actionId?: string; hostBuildId?: string } | undefined;
         if (p?.hostBuildId) this.hostBuildId = p.hostBuildId;
         if (p?.clientId !== this.clientId || p?.actionId !== this.pending?.actionId) return;
@@ -2038,7 +2311,7 @@ export class CloudClientTransport {
         this.requestSync();
       })
       .on('broadcast', { event: 'ACTION_REJECT' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const p = payload as { clientId?: string; actionId?: string; error?: string; hostBuildId?: string } | undefined;
         if (p?.hostBuildId) this.hostBuildId = p.hostBuildId;
         if (p?.clientId !== this.clientId || p?.actionId !== this.pending?.actionId) return;
@@ -2049,35 +2322,35 @@ export class CloudClientTransport {
         this.requestSync();
       })
       .on('broadcast', { event: 'player_joined' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         if ((payload as { clientId?: string } | undefined)?.clientId === this.clientId) {
           this.guestRegistered = true;
           this.pushLog('recv player_joined');
         }
       })
       .on('broadcast', { event: 'SNAPSHOT_META' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         this.handleSnapshotMeta(payload as Partial<CloudSnapshotMetaMessage> | undefined);
       })
       .on('broadcast', { event: 'SNAPSHOT_CHUNK' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         this.handleSnapshotChunk(payload as Partial<CloudSnapshotChunkMessage> | undefined);
       })
       .on('broadcast', { event: 'state_snapshot' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const snap = (payload as { snapshot?: PublicDraftSnapshot } | undefined)?.snapshot;
         if (!snap || snap.version !== 1) return;
         this.applyIncomingSnapshot(snap);
       })
       .on('broadcast', { event: 'event_toast' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const toast = payload as PublicEventToast | undefined;
         if (toast && typeof toast.message === 'string') {
           this.callbacks.onToast?.(toast);
         }
       })
       .on('broadcast', { event: 'room_closed' }, ({ payload }) => {
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         const reason =
           (payload as { reason?: string } | undefined)?.reason ?? 'Хост закрыл комнату.';
         this.pushLog(`recv room_closed: ${reason}`);
@@ -2089,7 +2362,7 @@ export class CloudClientTransport {
     this.emitDiagnostics();
 
     activeChannel.subscribe(async (status, err) => {
-      if (this.disconnected || this.channel !== activeChannel) return;
+      if (isStale()) return;
       console.info('[OnlineSync] client channel status', status);
       this.channelStatus = normalizeChannelStatus(status);
       this.pushLog(`channel status ${status}${err?.message ? ` (${err.message})` : ''}`);
@@ -2098,6 +2371,7 @@ export class CloudClientTransport {
         this.subscribed = true;
         this.reconnectAttempts = 0;
         this.syncRetryAttempts = 0;
+        this.recordWsHealthy();
         if (this.reconnectTimer !== null) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
@@ -2115,7 +2389,7 @@ export class CloudClientTransport {
           this.pushLog('client presence track failed');
         }
 
-        if (this.disconnected || this.channel !== activeChannel) return;
+        if (isStale()) return;
         this.guestRegistered = false;
         this.scheduleRequestSync();
         this.scheduleHostPresenceCheck();
@@ -2138,12 +2412,14 @@ export class CloudClientTransport {
         }, CLOUD_LOBBY_PING_INTERVAL_MS);
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         this.subscribed = false;
-        this.callbacks.onStatusChanged(
-          this.receivedSnapshot ? 'RECONNECTING' : 'ERROR',
-          this.receivedSnapshot
-            ? undefined
-            : err?.message || `Не удалось подключиться к облачному каналу (${status}).`,
-        );
+        this.recordWsFailure(err?.message || status);
+        // Не ломаем сессию на первом/повторном обрыве (например, socket closed: 1006):
+        // выполняем чистый реконнект 1s -> 2s -> 4s и переключаем исходящие отправки на HTTPS/REST
+        if (this.receivedSnapshot || this.reconnectAttempts < 3) {
+          this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
+        } else {
+          this.callbacks.onStatusChanged('ERROR', formatCloudSocketError(err?.message, status));
+        }
         this.scheduleReconnect(status);
       } else if (status === 'CLOSED') {
         this.subscribed = false;
@@ -2164,19 +2440,15 @@ export class CloudClientTransport {
   public sendPingPhase(): void {
     if (this.disconnected) return;
     if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
-    void sendReliableBroadcast({
-      channel: this.channel,
-      config: this.config,
-      channelName: this.channelName,
-      subscribed: this.subscribed,
-      event: 'PING_PHASE',
-      payload: {
+    void this.sendFromClient(
+      'PING_PHASE',
+      {
         role: this.role,
         phase: this.phase,
         lastRev: this.lastVersion,
       } satisfies CloudPingPhaseMessage as unknown as Record<string, unknown>,
-      mode: 'ws_with_http_fallback',
-    });
+      'ws_with_http_fallback',
+    );
   }
 
   public sendClientDiag(reason: string, customError?: string): void {
@@ -2198,15 +2470,11 @@ export class CloudClientTransport {
       lastSendResult: this.lastSend,
       reason,
     };
-    void sendReliableBroadcast({
-      channel: this.channel,
-      config: this.config,
-      channelName: this.channelName,
-      subscribed: this.subscribed,
-      event: 'CLIENT_DIAG',
-      payload: payload as unknown as Record<string, unknown>,
-      mode: 'ws_with_http_fallback',
-    });
+    void this.sendFromClient(
+      'CLIENT_DIAG',
+      payload as unknown as Record<string, unknown>,
+      'ws_with_http_fallback',
+    );
   }
 
   public requestSync(preferDual = false): void {
@@ -2215,15 +2483,11 @@ export class CloudClientTransport {
     if (this.role === 'player' && this.playerName && !this.guestRegistered) {
       this.sendPlayerJoin(this.playerName);
     }
-    void sendReliableBroadcast({
-      channel: this.channel,
-      config: this.config,
-      channelName: this.channelName,
-      subscribed: this.subscribed,
-      event: 'request_sync',
-      payload: { role: this.role, lastVersion: this.lastVersion },
-      mode: preferDual ? 'dual_ws_and_http' : 'ws_with_http_fallback',
-    });
+    void this.sendFromClient(
+      'request_sync',
+      { role: this.role, lastVersion: this.lastVersion },
+      preferDual ? 'dual_ws_and_http' : 'ws_with_http_fallback',
+    );
   }
 
   public requestSyncWithFeedback(timeoutMs = 2500): Promise<ManualSyncFeedbackResult> {
@@ -2274,15 +2538,7 @@ export class CloudClientTransport {
     this.lastSend = `${tag}:sending`;
     console.info('[OnlineSync] send action', cmd.label, tag, mode);
     this.pushLog(`send ${cmd.label} (${tag}/${mode})`);
-    const res = await sendReliableBroadcast({
-      channel: this.channel,
-      config: this.config,
-      channelName: this.channelName,
-      subscribed: this.subscribed,
-      event: cmd.event,
-      payload: cmd.payload,
-      mode,
-    });
+    const res = await this.sendFromClient(cmd.event, cmd.payload, mode);
     if (this.pending?.actionId === cmd.actionId) {
       this.lastSend = res.detail;
       if (res.httpResult && !res.httpResult.ok && res.httpResult.via !== 'skipped') {
@@ -2423,19 +2679,15 @@ export class CloudClientTransport {
     }
     if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
     this.pushLog(`send player_join (${this.playerName})`);
-    void sendReliableBroadcast({
-      channel: this.channel,
-      config: this.config,
-      channelName: this.channelName,
-      subscribed: this.subscribed,
-      event: 'player_join',
-      payload: {
+    void this.sendFromClient(
+      'player_join',
+      {
         pin: this.pin,
         clientId: this.clientId,
         name: this.playerName,
       } satisfies CloudPlayerJoinMessage,
-      mode: 'ws_with_http_fallback',
-    });
+      'ws_with_http_fallback',
+    );
   }
 
   public sendPlayerReady(ready: boolean): void {
@@ -2448,6 +2700,7 @@ export class CloudClientTransport {
 
   public async disconnect(): Promise<void> {
     this.disconnected = true;
+    this.channelGeneration += 1;
     clearInterval(this.recoveryTimer);
     this.clearPending();
     this.clearPendingMeta();

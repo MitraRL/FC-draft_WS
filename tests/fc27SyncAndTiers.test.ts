@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CardImageCache } from '../electron/cardImageCache';
 import {
+  Fc27DatabaseSyncService,
   loadLocalFc27Database,
   mapEaOfficialPlayerToDraftCard,
   saveLocalFc27Database,
@@ -574,5 +575,35 @@ describe('EA FC 27 75+ OVR база, автотиры, Промо-патчи и 
     });
     expect(saved.cards).toHaveLength(5);
     expect(saved.droppedBelow75).toBe(1);
+  });
+
+  it('Fc27DatabaseSyncService.loadLocal() не кеширует null навсегда при временной недоступности файла и собирает диагностику путей', () => {
+    const dir = makeTempDir();
+    const primaryPath = path.join(dir, 'data', 'fc27_cards_db.json');
+    const missingBackupPath = path.join(dir, 'resources', 'data', 'fc27_cards_db.json');
+
+    const service = new Fc27DatabaseSyncService({
+      savePath: primaryPath,
+      searchPaths: [
+        { filePath: primaryPath, writable: true, fallbackLabel: 'Локальная база' },
+        { filePath: missingBackupPath, writable: false, fallbackLabel: 'Ресурсы' },
+      ],
+    });
+
+    // 1) При старте файла ещё нет / временно недоступен -> возвращается null, диагностика записана, но null НЕ залипает в кэше!
+    expect(service.warmUp()).toBeNull();
+    expect(service.getLastLoadDiagnostics().some((line) => line.startsWith('missing:'))).toBe(true);
+
+    // 2) Файл появляется на диске -> повторный loadLocal() без forceReload обязан сразу загрузить полную базу
+    saveLocalFc27Database(primaryPath, {
+      cards: MOCK_CARDS.slice(0, 12),
+      sourceLabel: 'EA FC 27 Test DB',
+    });
+
+    const loaded = service.loadLocal();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.cards).toHaveLength(12);
+    expect(loaded!.filePath).toBe(primaryPath);
+    expect(service.getLastLoadDiagnostics().some((line) => line.startsWith('loaded:'))).toBe(true);
   });
 });

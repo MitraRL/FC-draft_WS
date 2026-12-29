@@ -67,6 +67,11 @@ export interface LoadedFc27Db {
   filePath: string;
 }
 
+export interface LoadedFc27DbWithDiagnostics {
+  loaded: LoadedFc27Db | null;
+  diagnostics: string[];
+}
+
 /** Структура одного официального JSON-объекта игрока с EA.com FC 27 Ratings */
 export interface EaOfficialPlayerItem {
   id: number;
@@ -313,21 +318,52 @@ function sanitizeLoadedCard(card: DraftCard): { card: DraftCard; mutated: boolea
   return { card: next, mutated };
 }
 
+function readUtf8FileWithLockRetry(filePath: string): string {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      const isTransientLock = code === 'EBUSY' || code === 'EPERM' || code === 'EACCES';
+      if (!isTransientLock || attempt === 1) {
+        throw err;
+      }
+      try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+      } catch {
+        // Игнорируем в средах без SharedArrayBuffer
+      }
+    }
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
 /**
- * Читает локальную базу `fc27_cards_db.json`.
+ * Читает локальную базу `fc27_cards_db.json` и возвращает подробную диагностику по всем проверенным путям.
  * Автоматически отсеивает:
  * - любые карты с рейтингом ниже 75 OVR;
  * - любые удалённые из FC 27 карты (например, Лев Яшин) и устаревшие синтетические заглушки (`*_WW_*`, `*_TS_*`, `*_FC27_ICON_*` и т.д.).
  * Если пользовательская база осталась от старой версии (`version < 5`) без официальных `clubSourceImageUrl`/`nationSourceImageUrl`,
  * приоритетно подгружает свежую встроенную базу `version: 5` (сохраняя только реальные пользовательские спецкарты, если они были импортированы).
  */
-export function loadLocalFc27Database(paths: Fc27DbPaths): LoadedFc27Db | null {
+export function loadLocalFc27DatabaseWithDiagnostics(
+  paths: Fc27DbPaths,
+): LoadedFc27DbWithDiagnostics {
   let bestFallbackLegacy: LoadedFc27Db | null = null;
+  const diagnostics: string[] = [];
+  const seenPaths = new Set<string>();
 
   for (const candidate of paths.searchPaths) {
+    const normalizedKey = path.resolve(candidate.filePath).toLowerCase();
+    if (seenPaths.has(normalizedKey)) continue;
+    seenPaths.add(normalizedKey);
+
     try {
-      if (!fs.existsSync(candidate.filePath)) continue;
-      const raw = fs.readFileSync(candidate.filePath, 'utf8');
+      if (!fs.existsSync(candidate.filePath)) {
+        diagnostics.push(`missing:${candidate.filePath}`);
+        continue;
+      }
+      const raw = readUtf8FileWithLockRetry(candidate.filePath);
       const parsed = JSON.parse(raw) as Partial<Fc27CardsDatabaseFile> | DraftCard[];
 
       const rawCards = Array.isArray(parsed)
@@ -337,11 +373,17 @@ export function loadLocalFc27Database(paths: Fc27DbPaths): LoadedFc27Db | null {
           : [];
 
       const { cards: clean75, droppedBelow75 } = enforceHardMinOvr75(rawCards);
-      if (clean75.length === 0) continue;
+      if (clean75.length === 0) {
+        diagnostics.push(`empty75:${candidate.filePath}(raw=${rawCards.length})`);
+        continue;
+      }
 
       const withoutForbidden = clean75.filter((c) => !isForbiddenLegacyCard(c));
       const droppedForbidden = clean75.length - withoutForbidden.length;
-      if (withoutForbidden.length === 0) continue;
+      if (withoutForbidden.length === 0) {
+        diagnostics.push(`allForbidden:${candidate.filePath}(clean75=${clean75.length})`);
+        continue;
+      }
 
       let mutatedAny = droppedBelow75 > 0 || droppedForbidden > 0;
       const upgradedCards = withoutForbidden.map((c) => {
@@ -386,6 +428,7 @@ export function loadLocalFc27Database(paths: Fc27DbPaths): LoadedFc27Db | null {
 
       if (!isFreshV5OrFutDb && !bestFallbackLegacy) {
         bestFallbackLegacy = loadedResult;
+        diagnostics.push(`legacyV${version}:${candidate.filePath}(cards=${upgradedCards.length})`);
         // Очистим старый файл от удалённых/синтетических карт на всякий случай
         if (mutatedAny && candidate.writable) {
           try {
@@ -428,13 +471,22 @@ export function loadLocalFc27Database(paths: Fc27DbPaths): LoadedFc27Db | null {
         }
       }
 
-      return loadedResult;
-    } catch {
-      // Переходим к следующему кандидату
+      diagnostics.push(
+        `loaded:${candidate.filePath}(cards=${upgradedCards.length},icons=${stats.iconCount},heroes=${stats.heroCount},v=${version})`,
+      );
+      return { loaded: loadedResult, diagnostics };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      const msg = err instanceof Error ? err.message : String(err);
+      diagnostics.push(`error:${candidate.filePath}(${code || msg.slice(0, 80)})`);
     }
   }
 
-  return bestFallbackLegacy;
+  return { loaded: bestFallbackLegacy, diagnostics };
+}
+
+export function loadLocalFc27Database(paths: Fc27DbPaths): LoadedFc27Db | null {
+  return loadLocalFc27DatabaseWithDiagnostics(paths).loaded;
 }
 
 /** Сохраняет базу EA FC 27 в `fc27_cards_db.json` со строгой гарантией отсутствия карт < 75 OVR и запрещённых заглушек */
@@ -511,6 +563,7 @@ export class Fc27DatabaseSyncService {
   private stopRequested = false;
   private memoryCache: LoadedFc27Db | null = null;
   private memoryCacheLoaded = false;
+  private lastLoadDiagnostics: string[] = [];
 
   constructor(paths: Fc27DbPaths, fetchImpl: typeof fetch = fetch) {
     this.paths = paths;
@@ -530,16 +583,23 @@ export class Fc27DatabaseSyncService {
     return this.paths.savePath;
   }
 
+  public getLastLoadDiagnostics(): string[] {
+    return [...this.lastLoadDiagnostics];
+  }
+
   public warmUp(): LoadedFc27Db | null {
     return this.loadLocal();
   }
 
   public loadLocal(forceReload = false): LoadedFc27Db | null {
-    if (this.memoryCacheLoaded && !forceReload) {
+    if (this.memoryCacheLoaded && this.memoryCache && !forceReload) {
       return this.memoryCache;
     }
-    this.memoryCache = loadLocalFc27Database(this.paths);
-    this.memoryCacheLoaded = true;
+    const { loaded, diagnostics } = loadLocalFc27DatabaseWithDiagnostics(this.paths);
+    this.lastLoadDiagnostics = diagnostics;
+    this.memoryCache = loaded;
+    // Никогда не кешируем null навсегда: при временной блокировке файла следующий вызов перечитает базу с диска
+    this.memoryCacheLoaded = Boolean(loaded);
     return this.memoryCache;
   }
 

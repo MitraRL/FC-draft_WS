@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { getClientBuildId } from '@shared/buildInfo';
+import { isRawSocketClosedError } from '@shared/cloudRealtime';
 import { generateDraftPack } from '@shared/data/mockCards';
 import {
   evaluateLeaguePool,
@@ -80,6 +81,7 @@ interface LobbyScreenProps {
   session: DraftSessionController;
   studioSettings: DraftSettings;
   cardDatabase: DraftCard[];
+  isLoadingLocalDb?: boolean;
   draftPack: GeneratedDraftPack;
   historyCount: number;
   onChangeSettings?: (nextSettings: DraftSettings) => void;
@@ -92,6 +94,7 @@ export function LobbyScreen({
   session,
   studioSettings,
   cardDatabase,
+  isLoadingLocalDb = false,
   draftPack,
   historyCount,
   onChangeSettings,
@@ -1895,6 +1898,10 @@ export function LobbyScreen({
   // ==================== СТАРТОВОЕ МЕНЮ (3 КАРТОЧКИ) ====================
   const redStartPts = resolvePlayerStartingBudget(studioSettings, 'RED');
   const blueStartPts = resolvePlayerStartingBudget(studioSettings, 'BLUE');
+  const visibleStartError =
+    session.errorMessage && !(session.phase === 'START' && !session.isBusy && isRawSocketClosedError(session.errorMessage))
+      ? session.errorMessage
+      : null;
 
   return (
     <div className="min-h-screen bg-[radial-gradient(ellipse_at_top_left,_rgba(244,63,94,0.16),_transparent_42%),radial-gradient(ellipse_at_top_right,_rgba(56,189,248,0.16),_transparent_42%),#080c16] px-4 py-8 text-slate-100 sm:px-6">
@@ -1921,9 +1928,17 @@ export function LobbyScreen({
             >
               build {session.clientBuildId ?? getClientBuildId()}
             </span>
-            <span className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-300 backdrop-blur-xl">
-              База: <strong className="text-emerald-300">{cardDatabase.length} карт 75+</strong> · Бюджеты:{' '}
-              <strong className="text-rose-300">{redStartPts}</strong> /{' '}
+            <span
+              data-testid="start-db-badge"
+              className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-slate-300 backdrop-blur-xl"
+            >
+              База:{' '}
+              {isLoadingLocalDb ? (
+                <strong className="text-sky-300">Загрузка FC 27…</strong>
+              ) : (
+                <strong className="text-emerald-300">{cardDatabase.length} карт 75+</strong>
+              )}{' '}
+              · Бюджеты: <strong className="text-rose-300">{redStartPts}</strong> /{' '}
               <strong className="text-sky-300">{blueStartPts}</strong> PTS
             </span>
             <button
@@ -1945,11 +1960,11 @@ export function LobbyScreen({
           </div>
         </header>
 
-        {session.errorMessage && (
+        {visibleStartError && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/15 px-4 py-3 text-sm text-rose-100 backdrop-blur-xl">
             <div className="flex min-w-0 items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
-              <span className="break-words">{session.errorMessage}</span>
+              <span className="break-words">{visibleStartError}</span>
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} />
@@ -1966,30 +1981,37 @@ export function LobbyScreen({
         )}
 
         {/* Фильтр пула по лигам и минимальной скорости (применяется к онлайну и локальному режиму) */}
-        <div className="space-y-3">
-          <LeagueFilterPanel
-            cards={cardDatabase}
-            value={studioLeagueFilter}
-            paceFilter={studioPaceFilter}
-            formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
-            excludeUntradeableCards={studioSettings.excludeUntradeableCards}
-            compact
-            onChange={(nextFilter, nextLabel) =>
-              handleLeagueFilterChange(nextFilter, nextLabel, false)
-            }
-          />
-          <PaceFilterPanel
-            cards={cardDatabase}
-            value={studioPaceFilter}
-            leagueFilter={studioLeagueFilter}
-            formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
-            excludeUntradeableCards={studioSettings.excludeUntradeableCards}
-            compact
-            onChange={(nextPace, nextLabel) =>
-              handlePaceFilterChange(nextPace, nextLabel, false)
-            }
-          />
-        </div>
+        {isLoadingLocalDb ? (
+          <div className="flex items-center gap-2.5 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-3 text-xs text-slate-300 backdrop-blur-xl">
+            <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+            <span>Загружаем локальную базу карточек EA FC 27 (75+ OVR)…</span>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <LeagueFilterPanel
+              cards={cardDatabase}
+              value={studioLeagueFilter}
+              paceFilter={studioPaceFilter}
+              formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
+              excludeUntradeableCards={studioSettings.excludeUntradeableCards}
+              compact
+              onChange={(nextFilter, nextLabel) =>
+                handleLeagueFilterChange(nextFilter, nextLabel, false)
+              }
+            />
+            <PaceFilterPanel
+              cards={cardDatabase}
+              value={studioPaceFilter}
+              leagueFilter={studioLeagueFilter}
+              formationOrVeto={studioFormationMode === 'veto' ? 'veto' : localFormation}
+              excludeUntradeableCards={studioSettings.excludeUntradeableCards}
+              compact
+              onChange={(nextPace, nextLabel) =>
+                handlePaceFilterChange(nextPace, nextLabel, false)
+              }
+            />
+          </div>
+        )}
 
         {/* Три карточки старта */}
         <div className="grid gap-5 lg:grid-cols-3">
