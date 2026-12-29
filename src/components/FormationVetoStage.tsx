@@ -570,6 +570,16 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               </button>
             )}
 
+            {session.appMode === 'ONLINE' && session.cloudTransportMode === 'https_fallback' && (
+              <span
+                data-testid="veto-https-fallback-pill"
+                title="WebSocket нестабилен — синхронизация идёт напрямую через HTTPS (резерв)"
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[11px] font-bold text-sky-100"
+              >
+                HTTPS (резерв)
+              </span>
+            )}
+
             {session.isHost && watchShareUrl && (
               <button
                 type="button"

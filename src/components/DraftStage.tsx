@@ -1355,6 +1355,16 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
               </button>
             )}
 
+            {session.appMode === 'ONLINE' && session.cloudTransportMode === 'https_fallback' && (
+              <span
+                data-testid="draft-https-fallback-pill"
+                title="WebSocket нестабилен — синхронизация идёт напрямую через HTTPS (резерв)"
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-bold text-sky-100"
+              >
+                HTTPS (резерв)
+              </span>
+            )}
+
             {session.appMode === 'ONLINE' && !session.isWatchSpectator && (
               <span
                 title={

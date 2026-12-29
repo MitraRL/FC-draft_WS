@@ -923,14 +923,16 @@ export function LobbyScreen({
                   <span
                     data-testid="lobby-channel-status"
                     className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                      session.cloudChannelStatus === 'SUBSCRIBED'
-                        ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
-                        : session.cloudChannelStatus === 'JOINING' || session.cloudChannelStatus === 'CONNECTING'
-                          ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
-                          : 'border-rose-400/45 bg-rose-500/20 text-rose-200'
+                      session.cloudTransportMode === 'https_fallback'
+                        ? 'border-sky-400/45 bg-sky-500/20 text-sky-100'
+                        : session.cloudChannelStatus === 'SUBSCRIBED'
+                          ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
+                          : session.cloudChannelStatus === 'JOINING' || session.cloudChannelStatus === 'CONNECTING'
+                            ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                            : 'border-rose-400/45 bg-rose-500/20 text-rose-200'
                     }`}
                   >
-                    {session.cloudChannelStatus}
+                    {session.cloudTransportMode === 'https_fallback' ? 'HTTPS' : session.cloudChannelStatus}
                   </span>
                 )}
               </span>
@@ -944,18 +946,23 @@ export function LobbyScreen({
               </span>
 
               <span
+                data-testid="lobby-transport-pill"
                 className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                  session.connectionStatus === 'CONNECTED'
-                    ? 'border-emerald-400/30 bg-emerald-500/15 text-emerald-200'
-                    : 'border-amber-400/30 bg-amber-500/15 text-amber-200'
+                  lobby.transportMode === 'CLOUD' && session.cloudTransportMode === 'https_fallback'
+                    ? 'border-sky-400/40 bg-sky-500/15 text-sky-100'
+                    : session.connectionStatus === 'CONNECTED'
+                      ? 'border-emerald-400/30 bg-emerald-500/15 text-emerald-200'
+                      : 'border-amber-400/30 bg-amber-500/15 text-amber-200'
                 }`}
               >
                 <Wifi className="h-3.5 w-3.5" />
-                {session.connectionStatus === 'CONNECTED'
-                  ? lobby.transportMode === 'CLOUD'
-                    ? 'Supabase Realtime'
-                    : `Порт ${lobby.port}`
-                  : 'Переподключение...'}
+                {lobby.transportMode === 'CLOUD' && session.cloudTransportMode === 'https_fallback'
+                  ? 'HTTPS (резерв)'
+                  : session.connectionStatus === 'CONNECTED'
+                    ? lobby.transportMode === 'CLOUD'
+                      ? 'Supabase Realtime'
+                      : `Порт ${lobby.port}`
+                    : 'Переподключение...'}
               </span>
 
               {lobby.transportMode === 'CLOUD' && session.isHost && (

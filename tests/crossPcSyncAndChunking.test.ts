@@ -670,7 +670,7 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
     });
 
     try {
-      expect(CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS).toBe(2_800);
+      expect(CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS).toBe(2_400);
       const hostCh1 = bus.channels[0]!;
       const clientCh1 = bus.channels[1]!;
 
@@ -678,12 +678,12 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
       clientCh1.statusCallback?.('CHANNEL_ERROR', new Error('socket closed: 1006'));
       expect(clientStatuses.some((s) => s.status === 'ERROR')).toBe(false);
       expect(clientStatuses.some((s) => isRawSocketClosedError(s.error))).toBe(false);
-      expect(client.getDiagnostics().transportMode).toBe('HTTPS/REST');
+      expect(client.getDiagnostics().transportMode).toBe('https_fallback');
 
       // 2) Хост получает socket closed: 1006 -> НЕ пробрасывает сырую ошибку, переключается на HTTPS/REST и переподключается ровно через 1000ms (без двойного CLOSED-реконнекта!)
       hostCh1.statusCallback?.('CHANNEL_ERROR', new Error('socket closed: 1006'));
       expect(hostStatuses.some((s) => isRawSocketClosedError(s.error))).toBe(false);
-      expect(host.getDiagnostics().transportMode).toBe('HTTPS/REST');
+      expect(host.getDiagnostics().transportMode).toBe('https_fallback');
       expect(hostLogs.some((l) => l.includes('transport switched: WS -> HTTPS/REST'))).toBe(true);
       expect(hostLogs.some((l) => l.includes('scheduled in 1000ms'))).toBe(true);
 
@@ -694,7 +694,7 @@ describe('Кросс-ПК синхронизация: < 20 КБ снапшот, 
 
       // Оба канала переподписались после 1000ms и не породили дублирующий CLOSED-реконнект
       expect(host.getDiagnostics().channelStatus).toBe('SUBSCRIBED');
-      expect(host.getDiagnostics().transportMode).toBe('WS');
+      expect(host.getDiagnostics().transportMode).toBe('ws');
       expect(hostLogs.filter((l) => l.includes('host reconnect scheduled')).length).toBe(1);
       expect(client.getDiagnostics().channelStatus).toBe('SUBSCRIBED');
       expect(guestReceivedRev).toBeGreaterThanOrEqual(2);

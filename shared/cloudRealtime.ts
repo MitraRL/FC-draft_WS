@@ -28,10 +28,13 @@ export const CLOUD_COMMAND_RETRY_1_MS = 1_000;
 export const CLOUD_COMMAND_RETRY_2_MS = 2_100;
 export const CLOUD_COMMAND_TIMEOUT_MS = 4_800;
 export const CLOUD_SNAPSHOT_CHUNK_THRESHOLD_CHARS = 4_000;
-export const CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS = 2_800;
-export const CLOUD_CHUNK_PACING_MS = 65;
-export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 1_200;
+export const CLOUD_SNAPSHOT_CHUNK_SIZE_CHARS = 2_400;
+export const CLOUD_CHUNK_PACING_MS = 40;
+export const CLOUD_CHUNK_MISSING_TIMEOUT_MS = 700;
 export const CLOUD_LOBBY_PING_INTERVAL_MS = 2_500;
+export const CLOUD_DB_POLL_HEALTHY_MS = 2_500;
+export const CLOUD_DB_POLL_FALLBACK_MS = 1_000;
+export const CLOUD_DB_ACTION_FALLBACK_MS = 900;
 export const CLOUD_TRANSITION_BURST_DELAYS_MS = [600, 1_500] as const;
 export const CLOUD_RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 const CLOUD_WS_FALLBACK_FAILURE_STREAK = 2;
@@ -73,6 +76,8 @@ export type CloudChannelSocketStatus =
   | 'CHANNEL_ERROR'
   | 'CLOSED';
 
+export type CloudTransportMode = 'ws' | 'https_fallback';
+
 export interface CloudDiagnosticsSnapshot {
   buildId: string;
   hostBuildId: string | null;
@@ -80,7 +85,9 @@ export interface CloudDiagnosticsSnapshot {
   roomCode: string;
   channelName: string;
   channelStatus: CloudChannelSocketStatus;
-  transportMode?: 'WS' | 'HTTPS/REST';
+  transportMode: CloudTransportMode;
+  lastDbSyncRev: number;
+  lastDbError: string | null;
   lastAction: string | null;
   lastSendResult: string;
   lastHttpError: string | null;
@@ -709,6 +716,58 @@ function getReconnectDelayMs(attempt: number): number {
   return CLOUD_RECONNECT_DELAYS_MS[idx]!;
 }
 
+interface DraftRoomDbRow {
+  room_code: string;
+  rev: number;
+  phase: string;
+  host_build_id?: string | null;
+  snapshot?: PublicDraftSnapshot | null;
+  updated_at?: string;
+}
+
+interface DraftActionDbRow {
+  id: number;
+  room_code: string;
+  action_id: string;
+  sender_role: string;
+  payload: Record<string, unknown>;
+  created_at?: string;
+}
+
+function hasSupabaseDbClient(supabase: SupabaseClient): boolean {
+  return typeof (supabase as unknown as { from?: unknown }).from === 'function';
+}
+
+function isMissingTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; status?: unknown; message?: unknown; details?: unknown };
+  const code = String(obj.code ?? '').toUpperCase();
+  const status = Number(obj.status ?? 0);
+  const msg = `${String(obj.message ?? '')} ${String(obj.details ?? '')}`;
+  if (code === '42P01' || code === 'PGRST205' || code === 'PGRST204' || status === 404) {
+    return true;
+  }
+  return /relation\s+["']?[\w.]+["']?\s+does not exist|could not find the table|schema cache/i.test(msg);
+}
+
+function isDuplicateKeyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const obj = err as { code?: unknown; message?: unknown };
+  return String(obj.code ?? '') === '23505' || /duplicate key/i.test(String(obj.message ?? ''));
+}
+
+function formatDbError(err: unknown): string {
+  if (!err) return 'db_error';
+  if (typeof err === 'string') return err.slice(0, 120);
+  if (typeof err === 'object') {
+    const obj = err as { code?: unknown; status?: unknown; message?: unknown };
+    const code = obj.code ? String(obj.code) : obj.status ? String(obj.status) : '';
+    const msg = obj.message ? String(obj.message) : '';
+    return [code, msg].filter(Boolean).join(': ').slice(0, 140) || 'db_error';
+  }
+  return String(err).slice(0, 120);
+}
+
 /** Быстрая проверка работоспособности Supabase Realtime из Настроек хоста */
 export async function testSupabaseRealtimeConnection(
   config: CloudOnlineConfig,
@@ -1175,6 +1234,14 @@ export class CloudHostTransport {
   private channelGeneration = 0;
   private wsFailureStreak = 0;
   private preferHttpTransport = false;
+  private httpsFallbackAvailable = true;
+  private lastDbSyncRev = -1;
+  private lastDbSyncActionId: string | undefined;
+  private lastDbError: string | null = null;
+  private lastProcessedDbActionId = 0;
+  private readonly processedDbActionRowIds = new Set<number>();
+  private dbActionPollTimer: ReturnType<typeof setInterval> | null = null;
+  private dbActionPollInFlight = false;
   private readonly chunkPacingMs: number;
   private activeChunkSend: { rev: number; cancelled: boolean } | null = null;
   private channelStatus: CloudChannelSocketStatus = 'CONNECTING';
@@ -1215,6 +1282,7 @@ export class CloudHostTransport {
       this.broadcastSnapshot(true);
     }, CLOUD_SYNC_DEBOUNCE_MS);
 
+    this.startDbActionPolling();
     this.attachAndSubscribe(this.channel);
   }
 
@@ -1268,7 +1336,9 @@ export class CloudHostTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
-      transportMode: this.preferHttpTransport ? 'HTTPS/REST' : 'WS',
+      transportMode: this.preferHttpTransport ? 'https_fallback' : 'ws',
+      lastDbSyncRev: this.lastDbSyncRev,
+      lastDbError: this.lastDbError,
       lastAction: this.lastActionLabel,
       lastSendResult: this.lastSendResult,
       lastHttpError: this.lastHttpError,
@@ -1276,6 +1346,165 @@ export class CloudHostTransport {
       lastSnapshotRev: this.lastPublishedVersion,
       last10Logs: this.logs.slice(-10),
     };
+  }
+
+  private disableDbFallbackUnavailable(context: string): void {
+    if (!this.httpsFallbackAvailable) return;
+    this.httpsFallbackAvailable = false;
+    this.lastDbError = 'httpsFallback: unavailable';
+    this.stopDbActionPolling();
+    this.pushLog(`httpsFallback: unavailable (${context})`);
+  }
+
+  private startDbActionPolling(): void {
+    if (!hasSupabaseDbClient(this.supabase) || !this.httpsFallbackAvailable || this.closed) return;
+    this.stopDbActionPolling();
+    this.dbActionPollTimer = setInterval(() => {
+      void this.pollDbActions();
+    }, CLOUD_DB_ACTION_FALLBACK_MS);
+  }
+
+  private stopDbActionPolling(): void {
+    if (this.dbActionPollTimer !== null) {
+      clearInterval(this.dbActionPollTimer);
+      this.dbActionPollTimer = null;
+    }
+  }
+
+  private async upsertRoomSnapshotToDb(
+    snapshot: PublicDraftSnapshot,
+    rev: number,
+    phase: string,
+  ): Promise<boolean> {
+    if (this.closed || !this.httpsFallbackAvailable || !hasSupabaseDbClient(this.supabase)) {
+      return false;
+    }
+    try {
+      const row: DraftRoomDbRow = {
+        room_code: this.roomId,
+        rev,
+        phase,
+        host_build_id: this.hostBuildId,
+        snapshot,
+        updated_at: new Date().toISOString(),
+      };
+      const { error } = await this.supabase
+        .from('draft_rooms')
+        .upsert(row, { onConflict: 'room_code' });
+      if (error) {
+        if (isMissingTableError(error)) {
+          this.disableDbFallbackUnavailable('draft_rooms upsert');
+          return false;
+        }
+        this.lastDbError = formatDbError(error);
+        this.pushLog(`db room upsert err rev=${rev}: ${this.lastDbError}`);
+        return false;
+      }
+      this.lastDbSyncRev = Math.max(this.lastDbSyncRev, rev);
+      this.lastDbSyncActionId = snapshot.lastActionId;
+      this.lastDbError = null;
+      this.emitDiagnostics();
+      return true;
+    } catch (err) {
+      if (isMissingTableError(err)) {
+        this.disableDbFallbackUnavailable('draft_rooms upsert');
+        return false;
+      }
+      this.lastDbError = formatDbError(err);
+      this.pushLog(`db room upsert exc rev=${rev}: ${this.lastDbError}`);
+      return false;
+    }
+  }
+
+  public async pollDbActions(): Promise<void> {
+    if (
+      this.closed ||
+      !this.httpsFallbackAvailable ||
+      !hasSupabaseDbClient(this.supabase) ||
+      this.dbActionPollInFlight
+    ) {
+      return;
+    }
+    this.dbActionPollInFlight = true;
+    try {
+      const { data, error } = await this.supabase
+        .from('draft_actions')
+        .select('*')
+        .eq('room_code', this.roomId)
+        .gt('id', this.lastProcessedDbActionId)
+        .order('id', { ascending: true });
+      if (error) {
+        if (isMissingTableError(error)) {
+          this.disableDbFallbackUnavailable('draft_actions select');
+          return;
+        }
+        this.lastDbError = formatDbError(error);
+        this.emitDiagnostics();
+        return;
+      }
+      if (!Array.isArray(data) || data.length === 0) {
+        return;
+      }
+      for (const rawRow of data as DraftActionDbRow[]) {
+        if (this.closed) return;
+        const rowId = typeof rawRow.id === 'number' ? rawRow.id : Number(rawRow.id);
+        if (Number.isFinite(rowId)) {
+          if (rowId > this.lastProcessedDbActionId) {
+            this.lastProcessedDbActionId = rowId;
+          }
+          if (this.processedDbActionRowIds.has(rowId)) {
+            continue;
+          }
+          this.processedDbActionRowIds.add(rowId);
+          if (this.processedDbActionRowIds.size > 256) {
+            this.processedDbActionRowIds.delete(this.processedDbActionRowIds.values().next().value!);
+          }
+        }
+        const rawPayload =
+          rawRow.payload && typeof rawRow.payload === 'object'
+            ? (rawRow.payload as Record<string, unknown>)
+            : null;
+        if (!rawPayload) continue;
+        const eventType = typeof rawPayload.event === 'string' ? rawPayload.event : '';
+        const mergedPayload: Record<string, unknown> = {
+          ...rawPayload,
+          ...(rawRow.action_id && !rawPayload.actionId ? { actionId: rawRow.action_id } : {}),
+        };
+        if (eventType === 'player_join') {
+          const auth = authorizeCloudPlayerJoin(mergedPayload, this.playerPin);
+          if (!auth.ok) {
+            this.pushLog(`db reject player_join (${auth.error})`);
+            continue;
+          }
+          this.pushLog(`db recv player_join (${auth.payload.name})`);
+          this.callbacks.onPlayerJoin(auth.payload);
+          void this.sendFromHost('player_joined', { clientId: auth.payload.clientId });
+        } else if (eventType === 'player_ready') {
+          const auth = authorizeCloudPlayerReady(mergedPayload, this.playerPin);
+          this.handleCommand(
+            mergedPayload,
+            'SET_READY',
+            auth.ok ? () => this.callbacks.onPlayerReady(auth.payload) : auth.error,
+          );
+        } else if (eventType === 'player_action') {
+          const auth = authorizeCloudPlayerAction(mergedPayload, this.playerPin);
+          this.handleCommand(
+            mergedPayload,
+            auth.ok ? auth.payload.action.type : 'ACTION',
+            auth.ok ? () => this.callbacks.onPlayerAction(auth.payload) : auth.error,
+          );
+        }
+      }
+    } catch (err) {
+      if (isMissingTableError(err)) {
+        this.disableDbFallbackUnavailable('draft_actions select');
+        return;
+      }
+      this.lastDbError = formatDbError(err);
+      this.emitDiagnostics();
+    } finally {
+      this.dbActionPollInFlight = false;
+    }
   }
 
   private recordWsFailure(reason: string): void {
@@ -1468,11 +1697,12 @@ export class CloudHostTransport {
       if (status === 'SUBSCRIBED') {
         this.subscribed = true;
         this.reconnectAttempts = 0;
-        this.recordWsHealthy();
         if (this.reconnectTimer !== null) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
+          this.pushLog('host reconnect timer cancelled (SUBSCRIBED)');
         }
+        this.recordWsHealthy();
         this.callbacks.onStatusChanged?.('CONNECTED');
         try {
           await activeChannel.track({
@@ -1493,9 +1723,12 @@ export class CloudHostTransport {
         this.stopHeartbeat();
         if (status !== 'CLOSED') {
           this.recordWsFailure(err?.message || status);
-          // Никогда не пробрасываем сырой "socket closed: 1006" в красную ошибку UI — тихо переподключаемся и шлём по HTTPS/REST
-          this.callbacks.onStatusChanged?.('RECONNECTING');
+          // При активном HTTPS-резерве не роняем комнату красной ошибкой
+          this.callbacks.onStatusChanged?.(
+            this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase) ? 'CONNECTED' : 'RECONNECTING',
+          );
         }
+        void this.pollDbActions();
         this.scheduleReconnect(status);
       }
     });
@@ -1691,6 +1924,26 @@ export class CloudHostTransport {
       this.scheduleTransitionBursts(sendPhase);
     }
 
+    const isNewPublish =
+      this.lastPublishedVersion !== sendRev ||
+      this.lastPublishedActionId !== snapshotToSend.lastActionId ||
+      force;
+
+    if (!this.closed && this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase)) {
+      const needsDbUpsert =
+        sendRev > this.lastDbSyncRev ||
+        snapshotToSend.lastActionId !== this.lastDbSyncActionId ||
+        isPhaseTransition ||
+        force;
+      if (needsDbUpsert) {
+        if (isNewPublish) {
+          this.lastPublishedVersion = sendRev;
+          this.lastPublishedActionId = snapshotToSend.lastActionId;
+        }
+        void this.upsertRoomSnapshotToDb(snapshotToSend, sendRev, sendPhase);
+      }
+    }
+
     if (!this.closed && (this.subscribed || isLiveSupabaseRestEndpoint(this.config))) {
       const jsonStr = JSON.stringify(snapshotToSend);
       const sizeBytes = getCloudPayloadByteLength(jsonStr);
@@ -1710,10 +1963,6 @@ export class CloudHostTransport {
         };
       }
 
-      const isNewPublish =
-        this.lastPublishedVersion !== sendRev ||
-        this.lastPublishedActionId !== snapshotToSend.lastActionId ||
-        force;
       if (isNewPublish) {
         this.lastPublishedVersion = sendRev;
         this.lastPublishedActionId = snapshotToSend.lastActionId;
@@ -1831,6 +2080,7 @@ export class CloudHostTransport {
     this.syncResponder.cancel();
     this.clearTransitionBursts();
     this.stopHeartbeat();
+    this.stopDbActionPolling();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1841,6 +2091,19 @@ export class CloudHostTransport {
         await this.channel.untrack();
       } catch {
         // Игнорируем сетевые ошибки при закрытии
+      }
+    }
+    if (this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase)) {
+      try {
+        await Promise.race([
+          Promise.all([
+            this.supabase.from('draft_actions').delete().eq('room_code', this.roomId),
+            this.supabase.from('draft_rooms').delete().eq('room_code', this.roomId),
+          ]),
+          delayMs(1200),
+        ]);
+      } catch {
+        // Очистка best-effort — не блокируем выход
       }
     }
     this.subscribed = false;
@@ -1870,6 +2133,7 @@ interface PendingClientCommand {
   timer: ReturnType<typeof setTimeout>;
   retry1: ReturnType<typeof setTimeout>;
   retry2: ReturnType<typeof setTimeout>;
+  dbFallbackTimer?: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -1938,6 +2202,12 @@ export class CloudClientTransport {
   private channelGeneration = 0;
   private wsFailureStreak = 0;
   private preferHttpTransport = false;
+  private httpsFallbackAvailable = true;
+  private lastDbSyncRev = -1;
+  private lastDbError: string | null = null;
+  private dbPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private dbFetchInFlight = false;
+  private lastDbJoinKey: string | null = null;
 
   constructor(options: {
     config: CloudOnlineConfig;
@@ -1962,6 +2232,10 @@ export class CloudClientTransport {
     this.channel = this.createChannel();
 
     this.attachAndSubscribe(this.channel);
+    if (hasSupabaseDbClient(this.supabase)) {
+      void this.fetchSnapshotFromDb('initial_connect', true);
+      this.scheduleDbPoll();
+    }
   }
 
   private createChannel(): RealtimeChannel {
@@ -2021,7 +2295,8 @@ export class CloudClientTransport {
     if (
       this.role === 'player' &&
       this.playerName &&
-      snap.lobby.participants.some((p) => p.role === 'GUEST' && p.connected)
+      (snap.phase === 'DRAFTING' ||
+        snap.lobby.participants.some((p) => p.role === 'GUEST' && p.connected))
     ) {
       this.guestRegistered = true;
     }
@@ -2096,17 +2371,24 @@ export class CloudClientTransport {
       if (this.receivedSnapshot && this.lastVersion >= meta.rev! && this.phase === targetPhase) {
         return;
       }
-      if (
+      const hasMissingAssembly =
         chunked &&
         this.chunkAssembly &&
         this.chunkAssembly.rev === meta.rev &&
-        this.chunkAssembly.chunks.size > 0
-      ) {
-        const missing: number[] = [];
+        this.chunkAssembly.chunks.size > 0;
+      const missing: number[] = [];
+      if (hasMissingAssembly && this.chunkAssembly) {
         for (let i = 0; i < this.chunkAssembly.total; i += 1) {
           if (!this.chunkAssembly.chunks.has(i)) {
             missing.push(i);
           }
+        }
+      }
+
+      const fallbackWsRequest = () => {
+        if (this.disconnected) return;
+        if (this.receivedSnapshot && this.lastVersion >= meta.rev! && this.phase === targetPhase) {
+          return;
         }
         if (missing.length > 0) {
           this.pushLog(`chunks missing for rev=${meta.rev} [${missing.join(',')}] -> REQUEST_CHUNKS`);
@@ -2122,10 +2404,27 @@ export class CloudClientTransport {
           this.sendClientDiag('missing_chunks', `rev=${meta.rev} missing=${missing.join(',')}`);
           return;
         }
+        this.pushLog(`meta timeout rev=${meta.rev} phase=${targetPhase} -> request_sync`);
+        this.requestSync(true);
+        this.sendClientDiag('meta_timeout', `expected rev=${meta.rev} phase=${targetPhase}`);
+      };
+
+      // При потере чанков за 700ms приоритетно забираем готовый снапшот из draft_rooms по HTTPS!
+      if (this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase)) {
+        this.pushLog(
+          missing.length > 0
+            ? `chunks missing for rev=${meta.rev} [${missing.join(',')}] -> HTTPS draft_rooms fetch`
+            : `meta timeout rev=${meta.rev} phase=${targetPhase} -> HTTPS draft_rooms fetch`,
+        );
+        void this.fetchSnapshotFromDb('missing_chunks', true).then((applied) => {
+          if (!applied) {
+            fallbackWsRequest();
+          }
+        });
+        return;
       }
-      this.pushLog(`meta timeout rev=${meta.rev} phase=${targetPhase} -> request_sync`);
-      this.requestSync(true);
-      this.sendClientDiag('meta_timeout', `expected rev=${meta.rev} phase=${targetPhase}`);
+
+      fallbackWsRequest();
     }, CLOUD_CHUNK_MISSING_TIMEOUT_MS);
 
     this.pendingMeta = {
@@ -2201,7 +2500,9 @@ export class CloudClientTransport {
       roomCode: this.roomId,
       channelName: this.channelName,
       channelStatus: this.channelStatus,
-      transportMode: this.preferHttpTransport ? 'HTTPS/REST' : 'WS',
+      transportMode: this.preferHttpTransport ? 'https_fallback' : 'ws',
+      lastDbSyncRev: this.lastDbSyncRev,
+      lastDbError: this.lastDbError,
       lastAction: this.lastActionLabel,
       lastSendResult: this.lastSend,
       lastHttpError: this.lastHttpError,
@@ -2209,6 +2510,187 @@ export class CloudClientTransport {
       lastSnapshotRev: this.lastVersion,
       last10Logs: this.logs.slice(-10),
     };
+  }
+
+  private disableDbFallbackUnavailable(context: string): void {
+    if (!this.httpsFallbackAvailable) return;
+    this.httpsFallbackAvailable = false;
+    this.lastDbError = 'httpsFallback: unavailable';
+    this.stopDbPoll();
+    this.pushLog(`httpsFallback: unavailable (${context})`);
+  }
+
+  private stopDbPoll(): void {
+    if (this.dbPollTimer !== null) {
+      clearTimeout(this.dbPollTimer);
+      this.dbPollTimer = null;
+    }
+  }
+
+  private scheduleDbPoll(): void {
+    this.stopDbPoll();
+    if (this.disconnected || !this.httpsFallbackAvailable || !hasSupabaseDbClient(this.supabase)) {
+      return;
+    }
+    const isFallback = this.preferHttpTransport || !this.subscribed;
+    const intervalMs = isFallback ? CLOUD_DB_POLL_FALLBACK_MS : CLOUD_DB_POLL_HEALTHY_MS;
+    this.dbPollTimer = setTimeout(() => {
+      this.dbPollTimer = null;
+      if (this.disconnected) return;
+      void this.fetchSnapshotFromDb(
+        isFallback ? 'https_poll' : 'safety_poll',
+        !this.receivedSnapshot,
+      ).finally(() => {
+        if (!this.disconnected) {
+          this.scheduleDbPoll();
+        }
+      });
+    }, intervalMs);
+  }
+
+  public async fetchSnapshotFromDb(reason = 'manual', forceFull = true): Promise<boolean> {
+    if (
+      this.disconnected ||
+      !this.httpsFallbackAvailable ||
+      !hasSupabaseDbClient(this.supabase) ||
+      this.dbFetchInFlight
+    ) {
+      return false;
+    }
+    this.dbFetchInFlight = true;
+    try {
+      let needFullFetch = forceFull || !this.receivedSnapshot;
+      if (!needFullFetch) {
+        const headerRes = await this.supabase
+          .from('draft_rooms')
+          .select('rev, phase')
+          .eq('room_code', this.roomId)
+          .maybeSingle();
+        if (headerRes.error) {
+          if (isMissingTableError(headerRes.error)) {
+            this.disableDbFallbackUnavailable('draft_rooms header');
+            return false;
+          }
+          this.lastDbError = formatDbError(headerRes.error);
+          this.emitDiagnostics();
+          return false;
+        }
+        const header = headerRes.data as { rev?: number; phase?: string } | null;
+        if (!header || typeof header.rev !== 'number') {
+          return false;
+        }
+        const headerPhase = String(header.phase ?? '').toLowerCase();
+        this.lastDbError = null;
+        if (header.rev > this.lastVersion || (header.rev === this.lastVersion && headerPhase !== this.phase)) {
+          needFullFetch = true;
+        } else {
+          this.lastDbSyncRev = Math.max(this.lastDbSyncRev, header.rev);
+          return false;
+        }
+      }
+
+      const fullRes = await this.supabase
+        .from('draft_rooms')
+        .select('*')
+        .eq('room_code', this.roomId)
+        .maybeSingle();
+      if (fullRes.error) {
+        if (isMissingTableError(fullRes.error)) {
+          this.disableDbFallbackUnavailable('draft_rooms select');
+          return false;
+        }
+        this.lastDbError = formatDbError(fullRes.error);
+        this.emitDiagnostics();
+        return false;
+      }
+
+      const row = fullRes.data as DraftRoomDbRow | null;
+      if (!row || !row.snapshot || row.snapshot.version !== 1) {
+        return false;
+      }
+      const snap = row.snapshot;
+      const snapRev = typeof row.rev === 'number' ? row.rev : (snap.rev ?? snap.stateVersion);
+      const snapPhase = normalizeSnapshotPhase(snap);
+      this.lastDbSyncRev = Math.max(this.lastDbSyncRev, snapRev);
+      this.lastDbError = null;
+
+      const shouldApply =
+        !this.receivedSnapshot ||
+        snapRev > this.lastVersion ||
+        (snapRev === this.lastVersion && snapPhase !== this.phase);
+      if (shouldApply) {
+        this.pushLog(`db sync rev=${snapRev} (${snapPhase}, reason=${reason})`);
+        this.applyIncomingSnapshot(snap);
+        return true;
+      }
+      if (reason === 'manual_sync') {
+        this.resolvePendingSyncRequests({ ok: true, phase: this.phase, rev: this.lastVersion });
+        this.emitDiagnostics();
+        return true;
+      }
+      this.emitDiagnostics();
+      return false;
+    } catch (err) {
+      if (isMissingTableError(err)) {
+        this.disableDbFallbackUnavailable('draft_rooms fetch');
+        return false;
+      }
+      this.lastDbError = formatDbError(err);
+      this.emitDiagnostics();
+      return false;
+    } finally {
+      this.dbFetchInFlight = false;
+    }
+  }
+
+  private async insertActionToDb(
+    actionId: string,
+    event: 'player_join' | 'player_ready' | 'player_action',
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; detail: string }> {
+    if (this.disconnected || !this.httpsFallbackAvailable || !hasSupabaseDbClient(this.supabase)) {
+      return { ok: false, detail: 'db:unavailable' };
+    }
+    try {
+      const { error } = await this.supabase.from('draft_actions').insert({
+        room_code: this.roomId,
+        action_id: actionId,
+        sender_role: this.role,
+        payload: {
+          ...payload,
+          event,
+          actionId,
+        },
+      });
+      if (error) {
+        if (isDuplicateKeyError(error)) {
+          this.lastDbError = null;
+          return { ok: true, detail: 'db:dup_ok' };
+        }
+        if (isMissingTableError(error)) {
+          this.disableDbFallbackUnavailable('draft_actions insert');
+          return { ok: false, detail: 'db:unavailable' };
+        }
+        this.lastDbError = formatDbError(error);
+        this.pushLog(`db insert ${event} err: ${this.lastDbError}`);
+        return { ok: false, detail: `db:${this.lastDbError}` };
+      }
+      this.lastDbError = null;
+      this.lastSend = 'db:insert_ok';
+      this.pushLog(`db insert ${event} [${actionId}]`);
+      return { ok: true, detail: 'db:insert_ok' };
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        return { ok: true, detail: 'db:dup_ok' };
+      }
+      if (isMissingTableError(err)) {
+        this.disableDbFallbackUnavailable('draft_actions insert');
+        return { ok: false, detail: 'db:unavailable' };
+      }
+      this.lastDbError = formatDbError(err);
+      this.pushLog(`db insert ${event} exc: ${this.lastDbError}`);
+      return { ok: false, detail: `db:${this.lastDbError}` };
+    }
   }
 
   private recordWsFailure(reason: string): void {
@@ -2219,8 +2701,9 @@ export class CloudClientTransport {
     ) {
       this.preferHttpTransport = true;
       this.pushLog(
-        `transport switched: WS -> HTTPS/REST (reason=${reason}, streak=${this.wsFailureStreak})`,
+        `transport switched: ws -> https_fallback (reason=${reason}, streak=${this.wsFailureStreak})`,
       );
+      this.scheduleDbPoll();
     }
   }
 
@@ -2228,7 +2711,8 @@ export class CloudClientTransport {
     this.wsFailureStreak = 0;
     if (this.preferHttpTransport) {
       this.preferHttpTransport = false;
-      this.pushLog('transport restored: HTTPS/REST -> WS (SUBSCRIBED)');
+      this.pushLog('transport restored: https_fallback -> ws (SUBSCRIBED)');
+      this.scheduleDbPoll();
     }
   }
 
@@ -2371,11 +2855,12 @@ export class CloudClientTransport {
         this.subscribed = true;
         this.reconnectAttempts = 0;
         this.syncRetryAttempts = 0;
-        this.recordWsHealthy();
         if (this.reconnectTimer !== null) {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
+          this.pushLog('client reconnect timer cancelled (SUBSCRIBED)');
         }
+        this.recordWsHealthy();
         this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
         try {
           await activeChannel.track({
@@ -2390,7 +2875,9 @@ export class CloudClientTransport {
         }
 
         if (isStale()) return;
-        this.guestRegistered = false;
+        if (!this.receivedSnapshot) {
+          this.guestRegistered = false;
+        }
         this.scheduleRequestSync();
         this.scheduleHostPresenceCheck();
         // Если во время переподключения висела команда — немедленно досылаем её
@@ -2413,9 +2900,13 @@ export class CloudClientTransport {
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
         this.subscribed = false;
         this.recordWsFailure(err?.message || status);
-        // Не ломаем сессию на первом/повторном обрыве (например, socket closed: 1006):
-        // выполняем чистый реконнект 1s -> 2s -> 4s и переключаем исходящие отправки на HTTPS/REST
-        if (this.receivedSnapshot || this.reconnectAttempts < 3) {
+        const hasDbFallback = this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase);
+        if (hasDbFallback) {
+          // Мгновенно переходим в рабочий HTTPS-режим (draft_rooms + draft_actions) без фатальной ошибки 1006!
+          this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
+          void this.fetchSnapshotFromDb('ws_error', true);
+          this.scheduleDbPoll();
+        } else if (this.receivedSnapshot || this.reconnectAttempts < 3) {
           this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
         } else {
           this.callbacks.onStatusChanged('ERROR', formatCloudSocketError(err?.message, status));
@@ -2424,7 +2915,13 @@ export class CloudClientTransport {
       } else if (status === 'CLOSED') {
         this.subscribed = false;
         if (!this.disconnected) {
-          if (this.receivedSnapshot) {
+          const hasDbFallback = this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase);
+          if (hasDbFallback) {
+            this.recordWsFailure('CLOSED');
+            this.callbacks.onStatusChanged(this.receivedSnapshot ? 'CONNECTED' : 'CONNECTING');
+            void this.fetchSnapshotFromDb('ws_closed', true);
+            this.scheduleDbPoll();
+          } else if (this.receivedSnapshot) {
             this.callbacks.onStatusChanged('RECONNECTING');
           }
           this.scheduleReconnect('CLOSED');
@@ -2500,6 +2997,7 @@ export class CloudClientTransport {
       });
     }
     this.requestSync(true);
+    const hasDbFallback = this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase);
     return new Promise<ManualSyncFeedbackResult>((resolve) => {
       const entry = {
         resolve,
@@ -2516,6 +3014,9 @@ export class CloudClientTransport {
         }, timeoutMs),
       };
       this.pendingSyncResolvers.push(entry);
+      if (hasDbFallback) {
+        void this.fetchSnapshotFromDb('manual_sync', true);
+      }
     });
   }
 
@@ -2524,6 +3025,9 @@ export class CloudClientTransport {
     clearTimeout(this.pending.timer);
     clearTimeout(this.pending.retry1);
     clearTimeout(this.pending.retry2);
+    if (this.pending.dbFallbackTimer !== undefined) {
+      clearTimeout(this.pending.dbFallbackTimer);
+    }
     this.pending = undefined;
     this.callbacks.onPending?.(false, error);
     this.emitDiagnostics();
@@ -2571,7 +3075,8 @@ export class CloudClientTransport {
     const canTryHttp =
       typeof (this.channel as RealtimeChannel & { httpSend?: unknown }).httpSend === 'function' ||
       isLiveSupabaseRestEndpoint(this.config);
-    if (!this.subscribed && !canTryHttp) {
+    const canUseDb = this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase);
+    if (!this.subscribed && !canTryHttp && !canUseDb) {
       this.callbacks.onPending?.(
         false,
         `Нет связи с комнатой (WS: ${this.channelStatus}). Повторите после подключения.`,
@@ -2593,20 +3098,35 @@ export class CloudClientTransport {
       ...body,
     };
 
+    const wsBroken = !this.subscribed || this.preferHttpTransport;
     const cmd: PendingClientCommand = {
       actionId,
       event,
       label,
       payload,
       matchesSnapshot: (snap) => snapshotSatisfiesGuestCommand(snap, event, body),
+      dbFallbackTimer:
+        canUseDb && !wsBroken
+          ? setTimeout(() => {
+              if (this.pending?.actionId === actionId) {
+                void this.insertActionToDb(actionId, event, payload);
+              }
+            }, CLOUD_DB_ACTION_FALLBACK_MS)
+          : undefined,
       retry1: setTimeout(() => {
         if (this.pending?.actionId === actionId) {
           void this.dispatchAttempt(cmd, 'dual_ws_and_http', 'retry1');
+          if (canUseDb) {
+            void this.insertActionToDb(actionId, event, payload);
+          }
         }
       }, CLOUD_COMMAND_RETRY_1_MS),
       retry2: setTimeout(() => {
         if (this.pending?.actionId === actionId) {
           void this.dispatchAttempt(cmd, 'dual_ws_and_http', 'retry2');
+          if (canUseDb) {
+            void this.fetchSnapshotFromDb('retry2', true);
+          }
         }
       }, CLOUD_COMMAND_RETRY_2_MS),
       timer: setTimeout(() => {
@@ -2616,12 +3136,22 @@ export class CloudClientTransport {
         this.clearPending(msg);
         this.sendClientDiag('command_timeout', msg);
         this.requestSync(true);
+        if (canUseDb) {
+          void this.fetchSnapshotFromDb('command_timeout', true);
+        }
       }, CLOUD_COMMAND_TIMEOUT_MS),
     };
 
     this.pending = cmd;
     this.callbacks.onPending?.(true);
-    void this.dispatchAttempt(cmd, 'ws_with_http_fallback', 'try1');
+    if (wsBroken && canUseDb) {
+      // Если WS мёртв/в резервном режиме — пишем команду в draft_actions немедленно по HTTPS!
+      void this.insertActionToDb(actionId, event, payload);
+      this.scheduleDbPoll();
+    }
+    if (this.subscribed || canTryHttp) {
+      void this.dispatchAttempt(cmd, 'ws_with_http_fallback', 'try1');
+    }
   }
 
   private scheduleRequestSync(): void {
@@ -2677,15 +3207,23 @@ export class CloudClientTransport {
           this.pushLog('presence track failed');
         });
     }
+    const joinPayload: CloudPlayerJoinMessage = {
+      pin: this.pin,
+      clientId: this.clientId,
+      name: this.playerName,
+    };
+    const joinKey = `join:${this.roomId}:${this.clientId}:${this.playerName}`;
+    const canUseDb = this.httpsFallbackAvailable && hasSupabaseDbClient(this.supabase);
+    if (canUseDb && (!this.subscribed || this.preferHttpTransport || this.lastDbJoinKey !== joinKey)) {
+      this.lastDbJoinKey = joinKey;
+      void this.insertActionToDb(joinKey, 'player_join', joinPayload as unknown as Record<string, unknown>);
+      void this.fetchSnapshotFromDb('player_join', true);
+    }
     if (!this.subscribed && !isLiveSupabaseRestEndpoint(this.config)) return;
     this.pushLog(`send player_join (${this.playerName})`);
     void this.sendFromClient(
       'player_join',
-      {
-        pin: this.pin,
-        clientId: this.clientId,
-        name: this.playerName,
-      } satisfies CloudPlayerJoinMessage,
+      joinPayload as unknown as Record<string, unknown>,
       'ws_with_http_fallback',
     );
   }
@@ -2702,6 +3240,7 @@ export class CloudClientTransport {
     this.disconnected = true;
     this.channelGeneration += 1;
     clearInterval(this.recoveryTimer);
+    this.stopDbPoll();
     this.clearPending();
     this.clearPendingMeta();
     this.chunkAssembly = null;

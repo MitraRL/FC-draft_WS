@@ -14,6 +14,7 @@ import {
   resolveCloudOnlineConfig,
   type CloudChannelSocketStatus,
   type CloudDiagnosticsSnapshot,
+  type CloudTransportMode,
   type GuestAllowedDraftAction,
 } from '@shared/cloudRealtime';
 import {
@@ -207,6 +208,7 @@ export interface DraftSessionController {
   hostBuildId?: string | null;
   isBuildMismatch?: boolean;
   cloudChannelStatus?: CloudChannelSocketStatus;
+  cloudTransportMode?: CloudTransportMode;
   cloudRoomCode?: string | null;
   getDiagnosticsReport?: () => string;
   getShortStatusSummary?: () => string;
@@ -324,6 +326,7 @@ export function useDraftSession(
 
   const [commandPending, setCommandPending] = useState(false);
   const [cloudChannelStatus, setCloudChannelStatus] = useState<CloudChannelSocketStatus>('IDLE');
+  const [cloudTransportMode, setCloudTransportMode] = useState<CloudTransportMode>('ws');
   const [cloudRoomCode, setCloudRoomCode] = useState<string | null>(() =>
     !isElectron && parsedCloudUrl.role !== 'none' ? parsedCloudUrl.roomId : null,
   );
@@ -388,15 +391,17 @@ export function useDraftSession(
     const revVal = live?.lastSnapshotRev ?? draftRef.current?.stateVersion ?? -1;
     const room = live?.roomCode ?? cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—';
     const ch = live?.channelStatus ?? cloudChannelStatus;
-    const err = errorMessage ?? live?.lastRejectReason ?? live?.lastHttpError ?? 'none';
+    const mode = live?.transportMode ?? cloudTransportMode;
+    const dbRev = live?.lastDbSyncRev ?? -1;
+    const err = errorMessage ?? live?.lastRejectReason ?? live?.lastDbError ?? live?.lastHttpError ?? 'none';
     return [
       `build: ${clientBuildId} | hostBuild: ${hostBuildId ?? live?.hostBuildId ?? '—'}`,
-      `room: ${room} | channel: ${ch} | conn: ${connectionStatus}`,
-      `phase: ${activePhase} | rev: ${revVal}`,
+      `room: ${room} | channel: ${ch} | transport: ${mode} | conn: ${connectionStatus}`,
+      `phase: ${activePhase} | rev: ${revVal} | dbRev: ${dbRev}`,
       `lastSend: ${live?.lastSendResult ?? '—'}`,
       `lastError: ${err}`,
     ].join('\n');
-  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, connectionStatus, errorMessage, hostBuildId, phase]);
+  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, cloudTransportMode, connectionStatus, errorMessage, hostBuildId, phase]);
   const getDiagnosticsReport = useCallback((): string => {
     const live =
       cloudClientRef.current?.getDiagnostics() ??
@@ -405,6 +410,9 @@ export function useDraftSession(
     const payload = live
       ? {
           ...live,
+          transportMode: live.transportMode ?? cloudTransportMode,
+          lastDbSyncRev: live.lastDbSyncRev ?? -1,
+          lastDbError: live.lastDbError ?? null,
           errorMessage,
           phase,
           connectionStatus,
@@ -415,6 +423,9 @@ export function useDraftSession(
           role: identityRef.current?.role?.toLowerCase() ?? 'unknown',
           roomCode: cloudRoomCode ?? lobbyRef.current?.roomId ?? lobbyRef.current?.cloudLinks?.roomId ?? '—',
           channelStatus: cloudChannelStatus,
+          transportMode: cloudTransportMode,
+          lastDbSyncRev: -1,
+          lastDbError: null,
           lastAction: null,
           lastSendResult: '—',
           lastRejectReason: errorMessage,
@@ -422,7 +433,7 @@ export function useDraftSession(
           last10Logs: [],
         };
     return JSON.stringify(payload, null, 2);
-  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, connectionStatus, errorMessage, hostBuildId, phase]);
+  }, [clientBuildId, cloudChannelStatus, cloudRoomCode, cloudTransportMode, connectionStatus, errorMessage, hostBuildId, phase]);
   const [identity, setIdentity] = useState<SessionIdentity | null>(null);
   const [lobby, setLobby] = useState<LobbyState | null>(null);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -861,6 +872,7 @@ export function useDraftSession(
       const normalizedRoomId = options.roomId.trim().toUpperCase();
       setCloudRoomCode(normalizedRoomId);
       setCloudChannelStatus('JOINING');
+      setCloudTransportMode('ws');
       setHostBuildId(null);
       const clientId = getOrCreateClientId();
       if (options.role === 'spectator') {
@@ -901,6 +913,7 @@ export function useDraftSession(
             if (cloudConnectSeqRef.current !== connectSeq) return;
             cloudDiagnosticsRef.current = diag;
             setCloudChannelStatus(diag.channelStatus);
+            setCloudTransportMode(diag.transportMode);
             setCloudRoomCode(diag.roomCode);
             if (diag.hostBuildId) setHostBuildId(diag.hostBuildId);
           },
@@ -1063,7 +1076,9 @@ export function useDraftSession(
 
     if (cloudClientRef.current) {
       cloudClientRef.current.sendPlayerJoin(cleanName);
-      if (lobbyRef.current) {
+      if (draftRef.current) {
+        setPhase('DRAFTING');
+      } else if (lobbyRef.current) {
         setPhase(lobbyRef.current.phase);
       }
       return true;
@@ -1436,6 +1451,7 @@ export function useDraftSession(
 
         setCloudRoomCode(roomId);
         setCloudChannelStatus('JOINING');
+        setCloudTransportMode('ws');
         setHostBuildId(clientBuildId);
         void window.electronBridge?.appendOnlineSyncLog?.(
           `--- ROOM ${roomId} (build=${clientBuildId}, formation=${formationId}, mode=${mergedSettings.formationSelectionMode ?? 'fixed'}) ---`,
@@ -1455,6 +1471,7 @@ export function useDraftSession(
             onDiagnosticsChanged: (diag) => {
               cloudDiagnosticsRef.current = diag;
               setCloudChannelStatus(diag.channelStatus);
+              setCloudTransportMode(diag.transportMode);
               setCloudRoomCode(diag.roomCode);
             },
             buildSnapshot: (hostNow) => {
@@ -2441,6 +2458,7 @@ export function useDraftSession(
     hostBuildId,
     isBuildMismatch,
     cloudChannelStatus,
+    cloudTransportMode,
     cloudRoomCode,
     getDiagnosticsReport,
     getShortStatusSummary,
