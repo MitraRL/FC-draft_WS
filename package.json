@@ -17,6 +17,8 @@
     "build": "tsc --noEmit && vite build && node scripts/build-electron.mjs",
     "build:exe": "npm run build && node scripts/build-exe.mjs",
     "build:exe:single": "npm run build && node scripts/build-exe.mjs --portable",
+    "db:sync:fast": "node scripts/sync-positional-ggr.mjs --mode=delta",
+    "db:sync:full": "node scripts/sync-positional-ggr.mjs --mode=full",
     "test": "vitest run",
     "test:watch": "vitest"
   },
