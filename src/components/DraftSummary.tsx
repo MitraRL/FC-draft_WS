@@ -1,5 +1,5 @@
 import { averageGg } from '@shared/engine/averageGg';
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeft,
   Undo2,
@@ -274,6 +274,79 @@ export interface DraftSummaryProps {
  * сравнение PTS/монет/химии, бейдж +7 PTS, сворачиваемая нижняя панель с ролевым чек-листом
  * (строго своя сторона для RED/BLUE; скрыт для ведущего и ?watch=) и вводом счёта 2 матчей.
  */
+type SummaryHoveredPlayer = (PitchCardHoverPayload & { side: PlayerSide }) | null;
+
+interface SummaryHoverStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => SummaryHoveredPlayer;
+  setHover: (payload: PitchCardHoverPayload, side: PlayerSide) => void;
+  clearHover: (cardId: string) => void;
+}
+
+function createSummaryHoverStore(): SummaryHoverStore {
+  let current: SummaryHoveredPlayer = null;
+  const listeners = new Set<() => void>();
+  const notify = () => listeners.forEach((l) => l());
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return current;
+    },
+    setHover(payload, side) {
+      if (current && current.card.id === payload.card.id && current.side === side && current.slotLabel === payload.slotLabel) {
+        current.anchor.x = payload.anchor.x;
+        current.anchor.y = payload.anchor.y;
+        return;
+      }
+      current = { ...payload, side };
+      notify();
+    },
+    clearHover(cardId) {
+      if (!current || current.card.id !== cardId) return;
+      current = null;
+      notify();
+    },
+  };
+}
+
+const EMPTY_ROUND_SLOT_IDS: readonly string[] = [];
+
+const SummaryHoverTooltipLayer = memo(function SummaryHoverTooltipLayer({
+  hoverStore,
+  showGgRating,
+  redName,
+  blueName,
+}: {
+  hoverStore: SummaryHoverStore;
+  showGgRating?: boolean;
+  redName: string;
+  blueName: string;
+}) {
+  const hoveredPlayer = useSyncExternalStore(
+    hoverStore.subscribe,
+    hoverStore.getSnapshot,
+    hoverStore.getSnapshot,
+  );
+  if (!hoveredPlayer) return null;
+  return (
+    <CardHoverTooltip
+      card={hoveredPlayer.card}
+      showGgRating={showGgRating}
+      anchor={hoveredPlayer.anchor}
+      preview={null}
+      previewSide={hoveredPlayer.side}
+      previewOwnerName={hoveredPlayer.side === 'RED' ? redName : blueName}
+      pitchChemistry={hoveredPlayer}
+      isWaitingOpponentTurn={false}
+    />
+  );
+});
+
 export function DraftSummary({
   draft,
   mySide,
@@ -302,10 +375,31 @@ export function DraftSummary({
     () => initialBottomCollapsed ?? loadSummaryBottomCollapsedFlag(),
   );
   const [checkedCardIds, setCheckedCardIds] = useState<Record<string, boolean>>({});
-  const [hoveredPlayer, setHoveredPlayer] = useState<(PitchCardHoverPayload & { side: PlayerSide }) | null>(null);
-  const leavePlayer = (id: string) => {
-    setHoveredPlayer((current) => current?.card.id === id ? null : current);
-  };
+  const summaryHoverStoreRef = useRef<SummaryHoverStore | null>(null);
+  if (!summaryHoverStoreRef.current) {
+    summaryHoverStoreRef.current = createSummaryHoverStore();
+  }
+  const summaryHoverStore = summaryHoverStoreRef.current;
+  const hoverRedPlayer = useCallback(
+    (player: PitchCardHoverPayload) => summaryHoverStore.setHover(player, 'RED'),
+    [summaryHoverStore],
+  );
+  const hoverBluePlayer = useCallback(
+    (player: PitchCardHoverPayload) => summaryHoverStore.setHover(player, 'BLUE'),
+    [summaryHoverStore],
+  );
+  const leavePlayer = useCallback(
+    (id: string) => summaryHoverStore.clearHover(id),
+    [summaryHoverStore],
+  );
+  const handleSwapRed = useCallback(
+    (fromSlotId: string, toSlotId: string) => onSwapSlots?.('RED', fromSlotId, toSlotId),
+    [onSwapSlots],
+  );
+  const handleSwapBlue = useCallback(
+    (fromSlotId: string, toSlotId: string) => onSwapSlots?.('BLUE', fromSlotId, toSlotId),
+    [onSwapSlots],
+  );
 
   const viewerRole: SummaryViewerRole = useMemo(
     () =>
@@ -653,23 +747,19 @@ export function DraftSummary({
                   isStageWinner: stageWinnerSide === 'RED',
                   leadsGg: redLeadsGg,
                 }}
-                currentRoundSlotIds={[]}
+                currentRoundSlotIds={EMPTY_ROUND_SLOT_IDS}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'RED'}
                 highlightedLinks={emptyLinks}
                 hoveredCard={null}
-                onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'RED' })}
+                onPitchCardHover={hoverRedPlayer}
                 onPitchCardLeave={leavePlayer}
                 canSwapSlots={
                   Boolean(onSwapSlots) &&
                   !isWatchSpectator &&
                   (!isOnline || (draft.controlMode === 'HOST_ONLY' ? isHost : mySide === 'RED'))
                 }
-                onSwapSlots={
-                  onSwapSlots
-                    ? (fromSlotId, toSlotId) => onSwapSlots('RED', fromSlotId, toSlotId)
-                    : undefined
-                }
+                onSwapSlots={onSwapSlots ? handleSwapRed : undefined}
               />
 
               <TacticalPitch
@@ -688,38 +778,28 @@ export function DraftSummary({
                   isStageWinner: stageWinnerSide === 'BLUE',
                   leadsGg: blueLeadsGg,
                 }}
-                currentRoundSlotIds={[]}
+                currentRoundSlotIds={EMPTY_ROUND_SLOT_IDS}
                 isActiveTurn={false}
                 isMySide={isOnline && !isWatchSpectator && mySide === 'BLUE'}
                 highlightedLinks={emptyLinks}
                 hoveredCard={null}
-                onPitchCardHover={(player) => setHoveredPlayer({ ...player, side: 'BLUE' })}
+                onPitchCardHover={hoverBluePlayer}
                 onPitchCardLeave={leavePlayer}
                 canSwapSlots={
                   Boolean(onSwapSlots) &&
                   !isWatchSpectator &&
                   (!isOnline || (draft.controlMode === 'HOST_ONLY' ? isHost : mySide === 'BLUE'))
                 }
-                onSwapSlots={
-                  onSwapSlots
-                    ? (fromSlotId, toSlotId) => onSwapSlots('BLUE', fromSlotId, toSlotId)
-                    : undefined
-                }
+                onSwapSlots={onSwapSlots ? handleSwapBlue : undefined}
               />
             </section>
 
-            {hoveredPlayer && (
-              <CardHoverTooltip
-                card={hoveredPlayer.card}
-                showGgRating={draft.settings.showGgRating}
-                anchor={hoveredPlayer.anchor}
-                preview={null}
-                previewSide={hoveredPlayer.side}
-                previewOwnerName={draft.players[hoveredPlayer.side].name}
-                pitchChemistry={hoveredPlayer}
-                isWaitingOpponentTurn={false}
-              />
-            )}
+            <SummaryHoverTooltipLayer
+              hoverStore={summaryHoverStore}
+              showGgRating={draft.settings.showGgRating}
+              redName={draft.players.RED.name}
+              blueName={draft.players.BLUE.name}
+            />
 
             {/* СТРОКА 3: Сворачиваемая нижняя панель (ролевой Чек-лист + Результат 2 матчей H2H; скрыта у ?watch=) */}
             {hasBottomPanel && (

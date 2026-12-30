@@ -91,8 +91,7 @@
   padding: 4px 10px;
   border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(12, 18, 34, 0.88);
-  backdrop-filter: blur(18px);
+  background: rgba(12, 18, 34, 0.95);
 }
 
 @media (min-width: 1024px) {
@@ -128,10 +127,8 @@
   padding: 5px 6px;
   border-radius: 16px;
   border: var(--obs-col-border) solid rgba(255, 255, 255, 0.09);
-  background: rgba(12, 18, 34, 0.72);
-  backdrop-filter: blur(18px);
+  background: rgba(12, 18, 34, 0.92);
   overflow: visible;
-  transition: border-color 200ms ease, box-shadow 200ms ease;
 }
 
 @media (min-width: 1024px) {
@@ -341,11 +338,10 @@
 /* Строгое центрирование каждого слота от геометрического центра карты */
 .summary-pitch-slot {
   position: absolute;
-  transform: translate(-50%, -50%);
+  transform: translate3d(-50%, -50%, 0);
   transform-origin: center center;
   z-index: 10;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), filter 150ms ease;
-  will-change: transform;
+  transition: transform 140ms ease-out;
 }
 
 .summary-pitch-slot--empty {
@@ -354,8 +350,8 @@
 
 .summary-pitch-slot--filled:hover {
   z-index: 45;
-  transform: translate(-50%, -50%) scale(1.16);
-  filter: drop-shadow(0 10px 22px rgba(0, 0, 0, 0.75));
+  transform: translate3d(-50%, -50%, 0) scale(1.16);
+  will-change: transform;
 }
 
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] {
@@ -485,8 +481,7 @@
   padding: 8px 10px;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(12, 18, 34, 0.76);
-  backdrop-filter: blur(18px);
+  background: rgba(12, 18, 34, 0.93);
   overflow: hidden;
 }
 
@@ -506,10 +501,9 @@
   padding: 0 12px;
   border-radius: 11px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(12, 18, 34, 0.84);
-  backdrop-filter: blur(18px);
+  background: rgba(12, 18, 34, 0.94);
   color: #e2e8f0;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition: opacity 140ms ease-out;
   cursor: pointer;
 }
 

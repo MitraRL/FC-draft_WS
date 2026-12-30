@@ -1,7 +1,7 @@
 import { averageGg } from '@shared/engine/averageGg';
 import { isCardInSlotPosition } from '@shared/engine/chemistryEngine';
 import { getSummaryPitchLayout, getSummaryPitchMaxWidthRatio } from '@shared/formations';
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeftRight, Clock, Coins, Sparkles, Video } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
@@ -74,13 +74,7 @@ function EmptyPositionShield({
   return (
     <div
       className={`draft-empty-shield ${standard ? 'draft-empty-shield--standard' : ''} ${
-        matchesHoveredPos
-          ? 'scale-110 drop-shadow-[0_0_12px_rgba(52,211,153,0.6)]'
-          : isRoundSlot
-            ? isRed
-              ? 'drop-shadow-[0_0_8px_rgba(244,63,94,0.28)]'
-              : 'drop-shadow-[0_0_8px_rgba(56,189,248,0.28)]'
-            : ''
+        matchesHoveredPos ? 'scale-110' : ''
       }`}
     >
       <svg
@@ -165,7 +159,7 @@ export interface TacticalPitchProps {
  * Тактическое футбольное поле игрока с 11 позициями схемы, ромбами личной химии (0–3),
  * выделенным слотом 12-го игрока (Ящик Пандоры / скамейка ради макс. химии) и HUD.
  */
-export function TacticalPitch({
+export const TacticalPitch = memo(function TacticalPitch({
   side,
   player,
   formation,
@@ -296,7 +290,7 @@ export function TacticalPitch({
         {pitchSvgMarkings}
 
         {/* Верхний левый бейдж прогресса состава и схемы */}
-        <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#080c16]/80 px-2 py-1 text-[10px] font-bold text-slate-200 backdrop-blur-md draft-tabular">
+        <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#080c16]/[0.92] px-2 py-1 text-[10px] font-bold text-slate-200 draft-tabular">
           <span className={isRed ? 'text-rose-300' : 'text-sky-300'}>{formation.name}</span>
           <span className="text-slate-600">·</span>
           <span>
@@ -318,7 +312,7 @@ export function TacticalPitch({
 
         {/* Подсказка режима ручной перестановки слотов */}
         {selectedSwapSlotId && (
-          <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg backdrop-blur-md">
+          <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/[0.94] px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg">
             <ArrowLeftRight className="h-3 w-3 text-amber-300" />
             <span>Выберите слот для обмена</span>
           </div>
@@ -392,7 +386,7 @@ export function TacticalPitch({
         {/* Встроенный слот 12-го игрока (Пандора / запас) в правом нижнем углу поля */}
         {sideSlotCard && (
           <div
-            className={`draft-pitch-bench-card absolute bottom-1.5 right-1.5 z-20 flex flex-col items-center rounded-xl border bg-[#080c16]/88 p-1.5 shadow-lg backdrop-blur-md ${
+            className={`draft-pitch-bench-card absolute bottom-1.5 right-1.5 z-20 flex flex-col items-center rounded-xl border bg-[#080c16]/[0.95] p-1.5 shadow-lg ${
               selectedSwapSlotId === 'BENCH'
                 ? 'border-amber-300 ring-2 ring-amber-400/70'
                 : 'border-amber-400/35'
@@ -674,7 +668,7 @@ export function TacticalPitch({
           <div className="summary-pitch-surface">{pitchSvgMarkings}</div>
 
           {selectedSwapSlotId && (
-            <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg backdrop-blur-md">
+            <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/[0.94] px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg">
               <ArrowLeftRight className="h-3 w-3 text-amber-300" />
               <span>Выберите слот для обмена</span>
             </div>
@@ -812,4 +806,4 @@ export function TacticalPitch({
       </div>
     </section>
   );
-}
+});

@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+} from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -34,9 +44,11 @@ import {
   getRemainingPicksAfterCurrent,
 } from '@shared/engine/draftEngine';
 import type {
+  CardImpactPreview,
   ChemLinkType,
   DraftCard,
   DraftRoundState,
+  PlayerDraftState,
   PlayerSide,
   Position,
   TierCost,
@@ -81,6 +93,406 @@ function formatRoundPositions(positions: readonly Position[]): string {
     .join(' + ');
 }
 
+const EMPTY_LINKS_MAP: ReadonlyMap<string, ChemLinkType[]> = new Map();
+
+interface DraftHoverState {
+  hoveredCard: DraftCard | null;
+  hoveredPitchPayload: PitchCardHoverPayload | null;
+  anchor: { x: number; y: number };
+}
+
+interface DraftHoverStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => DraftHoverState;
+  setBoardHover: (card: DraftCard, x: number, y: number) => void;
+  clearBoardHover: (cardId: string) => void;
+  setPitchHover: (payload: PitchCardHoverPayload) => void;
+  clearPitchHover: (cardId: string) => void;
+  reset: () => void;
+}
+
+/**
+ * Изолированное pub-sub хранилище hover-состояния без useState в DraftStage:
+ * наведение и движение курсора по 30 картам раунда дают 0 ререндеров родителя и сетки.
+ */
+function createDraftHoverStore(): DraftHoverStore {
+  let state: DraftHoverState = {
+    hoveredCard: null,
+    hoveredPitchPayload: null,
+    anchor: { x: 0, y: 0 },
+  };
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    listeners.forEach((listener) => listener());
+  };
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot() {
+      return state;
+    },
+    setBoardHover(card, x, y) {
+      if (state.hoveredCard?.id === card.id && state.hoveredPitchPayload === null) {
+        state.anchor.x = x;
+        state.anchor.y = y;
+        return;
+      }
+      state = {
+        hoveredCard: card,
+        hoveredPitchPayload: null,
+        anchor: { x, y },
+      };
+      notify();
+    },
+    clearBoardHover(cardId) {
+      if (state.hoveredCard?.id !== cardId) return;
+      state = {
+        hoveredCard: null,
+        hoveredPitchPayload: state.hoveredPitchPayload,
+        anchor: state.anchor,
+      };
+      notify();
+    },
+    setPitchHover(payload) {
+      if (
+        state.hoveredCard === null &&
+        state.hoveredPitchPayload?.card.id === payload.card.id &&
+        state.hoveredPitchPayload?.slotLabel === payload.slotLabel
+      ) {
+        state.anchor.x = payload.anchor.x;
+        state.anchor.y = payload.anchor.y;
+        return;
+      }
+      state = {
+        hoveredCard: null,
+        hoveredPitchPayload: payload,
+        anchor: { x: payload.anchor.x, y: payload.anchor.y },
+      };
+      notify();
+    },
+    clearPitchHover(cardId) {
+      if (state.hoveredPitchPayload?.card.id !== cardId) return;
+      state = {
+        hoveredCard: state.hoveredCard,
+        hoveredPitchPayload: null,
+        anchor: state.anchor,
+      };
+      notify();
+    },
+    reset() {
+      if (state.hoveredCard === null && state.hoveredPitchPayload === null) return;
+      state = {
+        hoveredCard: null,
+        hoveredPitchPayload: null,
+        anchor: state.anchor,
+      };
+      notify();
+    },
+  };
+}
+
+function computeBoardCardImpactPreview(
+  hoveredCard: DraftCard | null,
+  currentRound: DraftRoundState,
+  targetPlayer: PlayerDraftState,
+  side: PlayerSide,
+): CardImpactPreview | null {
+  if (!hoveredCard) return null;
+  if (
+    currentRound.bannedCardIds.includes(hoveredCard.id) ||
+    Boolean(currentRound.pickedCardIds[hoveredCard.id])
+  ) {
+    return null;
+  }
+  const currentCards = getPlayerAllCards(targetPlayer);
+  const roundSlotIds = currentRound.slotIdsBySide?.[side] ?? currentRound.slotIds;
+  return previewCardImpact(currentCards, hoveredCard, targetPlayer.formation, {
+    currentSlots: targetPlayer.slots,
+    roundSlotIds,
+    manualSlotArrangement: targetPlayer.manualSlotArrangement,
+    benchedCard: targetPlayer.optimalSquad.benchedCard,
+  });
+}
+
+type BoardCardEvaluation = {
+  visualState: FutCardVisualState;
+  reason: string | null;
+  lockLabel?: string;
+};
+
+interface DraftBoardShowcaseProps {
+  boardTiers: readonly TierCost[];
+  tierCardsByTier: ReadonlyMap<TierCost, readonly DraftCard[]>;
+  cardEvalById: ReadonlyMap<string, BoardCardEvaluation>;
+  pickedCardIds: Readonly<Record<string, PlayerSide>>;
+  tierBlockedByTier: ReadonlyMap<TierCost, boolean>;
+  activeOnlyCostOneCap: number | null;
+  activePickBudgetCap: number | null;
+  isWatchSpectator: boolean;
+  onCardClick: (card: DraftCard) => void;
+  onCardMouseEnter: (card: DraftCard, event: ReactMouseEvent<HTMLElement>) => void;
+  onCardMouseLeave: (cardId: string) => void;
+}
+
+/** Мемоизированная центральная витрина из 30 карт: не ререндерится при hover/mousemove */
+const DraftBoardShowcase = memo(function DraftBoardShowcase({
+  boardTiers,
+  tierCardsByTier,
+  cardEvalById,
+  pickedCardIds,
+  tierBlockedByTier,
+  activeOnlyCostOneCap,
+  activePickBudgetCap,
+  isWatchSpectator,
+  onCardClick,
+  onCardMouseEnter,
+  onCardMouseLeave,
+}: DraftBoardShowcaseProps) {
+  return (
+    <section className="draft-board-panel rounded-2xl border border-white/[0.08] bg-[#0c1222]/[0.92]">
+      <div className="draft-board-rows">
+        {boardTiers.map((tier) => {
+          const tierCards = tierCardsByTier.get(tier) ?? [];
+          const tierBlocked = Boolean(tierBlockedByTier.get(tier));
+
+          return (
+            <div
+              key={tier}
+              className={`draft-board-row ${tierBlocked ? 'opacity-45' : ''}`}
+            >
+              {/* Узкий вертикальный бейдж цены тира слева */}
+              <div
+                title={
+                  tierBlocked
+                    ? activeOnlyCostOneCap !== null && tier > activeOnlyCostOneCap
+                      ? `⏰ Время вышло! Доступны только игроки за ${activeOnlyCostOneCap} балл`
+                      : `Резерв на пики · Макс. цена сейчас: ${activePickBudgetCap} PTS`
+                    : `Тир ${tier} ${tier === 1 ? 'PT' : 'PTS'}`
+                }
+                className={`flex h-[88%] flex-col items-center justify-center rounded-lg border px-0.5 text-center draft-tabular ${
+                  TIER_STYLES[tier]
+                } ${tierBlocked ? 'grayscale' : ''}`}
+              >
+                <span className="text-sm font-black leading-none xl:text-base">{tier}</span>
+                <span className="mt-0.5 text-[7px] font-extrabold uppercase tracking-wider opacity-80 xl:text-[8px]">
+                  {tier === 1 ? 'PT' : 'PTS'}
+                </span>
+              </div>
+
+              {/* 5 крупных карт ряда (вратари первыми слева, подпись цены/GG — в hover-тултипе) */}
+              <div className="draft-board-cards">
+                {tierCards.map((card) => {
+                  const evalRes = cardEvalById.get(card.id) ?? { visualState: 'available' as const, reason: null };
+                  return (
+                    <FutCard
+                      key={card.id}
+                      card={card}
+                      size="board"
+                      showGgRating={false}
+                      visualState={evalRes.visualState}
+                      allowInspectClick={isWatchSpectator}
+                      pickedBySide={pickedCardIds[card.id]}
+                      disabledReason={evalRes.reason ?? undefined}
+                      lockLabel={evalRes.lockLabel}
+                      onCardClick={onCardClick}
+                      onCardMouseEnter={onCardMouseEnter}
+                      onCardMouseLeave={onCardMouseLeave}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+});
+
+/** Изолированный бейдж дельты химии в полосе статуса: обновляется только при смене hoveredCard */
+const DraftSideChemDelta = memo(function DraftSideChemDelta({
+  hoverStore,
+  isPreviewSide,
+  currentRound,
+  player,
+  side,
+}: {
+  hoverStore: DraftHoverStore;
+  isPreviewSide: boolean;
+  currentRound: DraftRoundState;
+  player: PlayerDraftState;
+  side: PlayerSide;
+}) {
+  const hoveredCard = useSyncExternalStore(
+    hoverStore.subscribe,
+    () => (isPreviewSide ? hoverStore.getSnapshot().hoveredCard : null),
+    () => null,
+  );
+  const preview = useMemo(
+    () => (isPreviewSide ? computeBoardCardImpactPreview(hoveredCard, currentRound, player, side) : null),
+    [currentRound, hoveredCard, isPreviewSide, player, side],
+  );
+  const chemDelta = preview?.chemistryDelta ?? null;
+  if (chemDelta === null || chemDelta === 0) return null;
+  return (
+    <span
+      className={`ml-0.5 rounded px-1 text-[9px] font-black ${
+        chemDelta > 0
+          ? 'bg-emerald-500/25 text-emerald-300'
+          : 'bg-rose-500/25 text-rose-300'
+      }`}
+    >
+      {chemDelta > 0 ? `+${chemDelta}` : chemDelta}
+    </span>
+  );
+});
+
+/** Изолированная обёртка TacticalPitch: подписывается на hover только целевой стороны превью */
+const DraftSidePitch = memo(function DraftSidePitch({
+  hoverStore,
+  isPreviewSide,
+  side,
+  player,
+  currentRound,
+  currentRoundSlotIds,
+  isPaused,
+  isActiveTurn,
+  isMySide,
+  canSwapSlots,
+  onPitchCardHover,
+  onPitchCardLeave,
+  onSwapSlots,
+}: {
+  hoverStore: DraftHoverStore;
+  isPreviewSide: boolean;
+  side: PlayerSide;
+  player: PlayerDraftState;
+  currentRound: DraftRoundState;
+  currentRoundSlotIds: readonly string[];
+  isPaused: boolean;
+  isActiveTurn: boolean;
+  isMySide: boolean;
+  canSwapSlots: boolean;
+  onPitchCardHover: (payload: PitchCardHoverPayload) => void;
+  onPitchCardLeave: (cardId: string) => void;
+  onSwapSlots: (fromSlotId: string, toSlotId: string) => void;
+}) {
+  const hoveredCard = useSyncExternalStore(
+    hoverStore.subscribe,
+    () => (isPreviewSide ? hoverStore.getSnapshot().hoveredCard : null),
+    () => null,
+  );
+  const preview = useMemo(
+    () => (isPreviewSide ? computeBoardCardImpactPreview(hoveredCard, currentRound, player, side) : null),
+    [currentRound, hoveredCard, isPreviewSide, player, side],
+  );
+  const highlightedLinks = useMemo(() => {
+    if (!preview || preview.links.length === 0) return EMPTY_LINKS_MAP;
+    const map = new Map<string, ChemLinkType[]>();
+    for (const item of preview.links) {
+      map.set(item.cardId, item.linkTypes);
+    }
+    return map;
+  }, [preview]);
+
+  return (
+    <TacticalPitch
+      layout="broadcast"
+      side={side}
+      player={player}
+      formation={player.formation}
+      currentRoundSlotIds={currentRoundSlotIds}
+      isPaused={isPaused}
+      isActiveTurn={isActiveTurn}
+      isMySide={isMySide}
+      highlightedLinks={highlightedLinks}
+      hoveredCard={hoveredCard}
+      previewChemDelta={preview?.chemistryDelta ?? null}
+      onPitchCardHover={onPitchCardHover}
+      onPitchCardLeave={onPitchCardLeave}
+      canSwapSlots={canSwapSlots}
+      onSwapSlots={onSwapSlots}
+    />
+  );
+});
+
+/** Изолированный слой всплывающего превью-тултипа: не трогает DraftStage и сетку 30 карт */
+const DraftHoverTooltipLayer = memo(function DraftHoverTooltipLayer({
+  hoverStore,
+  suppressed,
+  showGgRating,
+  currentRound,
+  previewSide,
+  previewPlayer,
+  cardEvalById,
+  evaluateBoardCard,
+  isWaitingOpponentTurn,
+}: {
+  hoverStore: DraftHoverStore;
+  suppressed: boolean;
+  showGgRating: boolean;
+  currentRound: DraftRoundState;
+  previewSide: PlayerSide;
+  previewPlayer: PlayerDraftState;
+  cardEvalById: ReadonlyMap<string, BoardCardEvaluation>;
+  evaluateBoardCard: (card: DraftCard) => BoardCardEvaluation;
+  isWaitingOpponentTurn: boolean;
+}) {
+  const hoverState = useSyncExternalStore(
+    hoverStore.subscribe,
+    hoverStore.getSnapshot,
+    hoverStore.getSnapshot,
+  );
+  const { hoveredCard, hoveredPitchPayload, anchor } = hoverState;
+  const tooltipCard = hoveredCard ?? hoveredPitchPayload?.card ?? null;
+
+  const hoverPreview = useMemo(
+    () => (hoveredCard ? computeBoardCardImpactPreview(hoveredCard, currentRound, previewPlayer, previewSide) : null),
+    [currentRound, hoveredCard, previewPlayer, previewSide],
+  );
+
+  const hoveredCardEvaluation = useMemo(() => {
+    if (!hoveredCard) return null;
+    return cardEvalById.get(hoveredCard.id) ?? evaluateBoardCard(hoveredCard);
+  }, [cardEvalById, evaluateBoardCard, hoveredCard]);
+
+  if (suppressed || !tooltipCard) return null;
+
+  return (
+    <CardHoverTooltip
+      card={tooltipCard}
+      showGgRating={showGgRating}
+      preview={hoveredCard ? hoverPreview : null}
+      previewSide={previewSide}
+      previewOwnerName={previewPlayer.name}
+      anchor={anchor}
+      pitchChemistry={
+        hoveredPitchPayload
+          ? {
+              chemistry: hoveredPitchPayload.chemistry,
+              inPosition: hoveredPitchPayload.inPosition,
+              slotLabel: hoveredPitchPayload.slotLabel,
+            }
+          : null
+      }
+      statusNote={
+        hoveredCard &&
+        (hoveredCardEvaluation?.visualState === 'locked' ||
+          hoveredCardEvaluation?.visualState === 'banned' ||
+          hoveredCardEvaluation?.visualState === 'picked-red' ||
+          hoveredCardEvaluation?.visualState === 'picked-blue')
+          ? hoveredCardEvaluation.reason
+          : null
+      }
+      isWaitingOpponentTurn={Boolean(hoveredCard) && isWaitingOpponentTurn}
+    />
+  );
+});
+
 export interface DraftStageProps {
   session: DraftSessionController;
   onOpenSettings: () => void;
@@ -117,9 +529,11 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
   const turn = draft.currentTurn;
 
   const [obsWebcams, setObsWebcams] = useState<boolean>(loadObsWebcamsFlag);
-  const [hoveredCard, setHoveredCard] = useState<DraftCard | null>(null);
-  const [hoveredPitchPayload, setHoveredPitchPayload] = useState<PitchCardHoverPayload | null>(null);
-  const [hoverAnchor, setHoverAnchor] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const hoverStoreRef = useRef<DraftHoverStore | null>(null);
+  if (!hoverStoreRef.current) {
+    hoverStoreRef.current = createDraftHoverStore();
+  }
+  const hoverStore = hoverStoreRef.current;
   const [softHint, setSoftHint] = useState<string | null>(null);
   const [isMuted, setIsMuted] = useState(() => soundEngine.isMuted());
   const [pandoraModalEvent, setPandoraModalEvent] = useState<PandoraRevealEvent | null>(null);
@@ -383,48 +797,10 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     spectatorPreviewMode,
   ]);
 
-  const hoverPreview = useMemo(() => {
-    if (!hoveredCard) return null;
-    if (
-      currentRound.bannedCardIds.includes(hoveredCard.id) ||
-      Boolean(currentRound.pickedCardIds[hoveredCard.id])
-    ) {
-      return null;
-    }
-    const targetPlayer = draft.players[previewSide];
-    const currentCards = getPlayerAllCards(targetPlayer);
-    const roundSlotIds = currentRound.slotIdsBySide?.[previewSide] ?? currentRound.slotIds;
-    return previewCardImpact(
-      currentCards,
-      hoveredCard,
-      targetPlayer.formation,
-      {
-        currentSlots: targetPlayer.slots,
-        roundSlotIds,
-        manualSlotArrangement: targetPlayer.manualSlotArrangement,
-        benchedCard: targetPlayer.optimalSquad.benchedCard,
-      },
-    );
-  }, [
-    currentRound.bannedCardIds,
-    currentRound.pickedCardIds,
-    currentRound.slotIds,
-    currentRound.slotIdsBySide,
-    draft.players,
-    hoveredCard,
-    previewSide,
-  ]);
-
-  const highlightedLinksMap = useMemo(() => {
-    const map = new Map<string, ChemLinkType[]>();
-    if (!hoverPreview) return map;
-    for (const item of hoverPreview.links) {
-      map.set(item.cardId, item.linkTypes);
-    }
-    return map;
-  }, [hoverPreview]);
-
-  const emptyLinksMap = useMemo(() => new Map<string, ChemLinkType[]>(), []);
+  // Сбрасываем hover при смене раунда или открытии модалки Пандоры
+  useEffect(() => {
+    hoverStore.reset();
+  }, [draft.currentRoundIndex, draft.status, hoverStore, pandoraModalEvent]);
 
   const pickAccess = useMemo(() => resolvePickAccess(draft), [draft]);
   const effectiveChooserSide = pickAccess?.actingSide ?? turn?.side;
@@ -532,30 +908,107 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     ],
   );
 
-  const hoveredCardEvaluation = useMemo(
-    () => (hoveredCard ? evaluateBoardCard(hoveredCard) : null),
-    [evaluateBoardCard, hoveredCard],
+  const tierCardsByTier = useMemo(() => {
+    const map = new Map<TierCost, DraftCard[]>();
+    for (const tier of boardTiers) {
+      map.set(tier, []);
+    }
+    for (const card of currentRound.cards) {
+      const bucket = map.get(card.tierCost);
+      if (bucket) bucket.push(card);
+    }
+    return map;
+  }, [boardTiers, currentRound.cards]);
+
+  const cardEvalById = useMemo(() => {
+    const map = new Map<string, BoardCardEvaluation>();
+    for (const card of currentRound.cards) {
+      map.set(card.id, evaluateBoardCard(card));
+    }
+    return map;
+  }, [currentRound.cards, evaluateBoardCard]);
+
+  const tierBlockedByTier = useMemo(() => {
+    const map = new Map<TierCost, boolean>();
+    const tierEffectiveCap =
+      activeOnlyCostOneCap !== null && activePickBudgetCap !== null
+        ? Math.min(activeOnlyCostOneCap, activePickBudgetCap)
+        : (activeOnlyCostOneCap ?? activePickBudgetCap);
+    for (const tier of boardTiers) {
+      map.set(
+        tier,
+        draft.status === 'IN_PROGRESS' &&
+          !draft.isPaused &&
+          turn?.type === 'PICK' &&
+          tierEffectiveCap !== null &&
+          tier > tierEffectiveCap,
+      );
+    }
+    return map;
+  }, [activeOnlyCostOneCap, activePickBudgetCap, boardTiers, draft.isPaused, draft.status, turn?.type]);
+
+  const handleBoardCardClick = useCallback(
+    (card: DraftCard) => {
+      if (session.isWatchSpectator) {
+        setPinnedSpectatorCard((prev) => (prev?.id === card.id ? null : card));
+        return;
+      }
+      const evaluation = cardEvalById.get(card.id) ?? evaluateBoardCard(card);
+      if (evaluation.visualState !== 'available') {
+        if (evaluation.reason) {
+          setSoftHint(evaluation.reason);
+        }
+        return;
+      }
+      if (!turn) return;
+      if (turn.type === 'BAN') {
+        void session.dispatchDraftAction({ type: 'BAN_CARD', cardId: card.id });
+      } else {
+        void session.dispatchDraftAction({ type: 'PICK_CARD', cardId: card.id });
+      }
+    },
+    [cardEvalById, evaluateBoardCard, session, turn],
   );
 
-  const handleBoardCardClick = (card: DraftCard) => {
-    if (session.isWatchSpectator) {
-      setPinnedSpectatorCard((prev) => (prev?.id === card.id ? null : card));
-      return;
-    }
-    const evaluation = evaluateBoardCard(card);
-    if (evaluation.visualState !== 'available') {
-      if (evaluation.reason) {
-        setSoftHint(evaluation.reason);
-      }
-      return;
-    }
-    if (!turn) return;
-    if (turn.type === 'BAN') {
-      void session.dispatchDraftAction({ type: 'BAN_CARD', cardId: card.id });
-    } else {
-      void session.dispatchDraftAction({ type: 'PICK_CARD', cardId: card.id });
-    }
-  };
+  const handleBoardCardMouseEnter = useCallback(
+    (card: DraftCard, event: ReactMouseEvent<HTMLElement>) => {
+      hoverStore.setBoardHover(card, event.clientX, event.clientY);
+    },
+    [hoverStore],
+  );
+
+  const handleBoardCardMouseLeave = useCallback(
+    (cardId: string) => {
+      hoverStore.clearBoardHover(cardId);
+    },
+    [hoverStore],
+  );
+
+  const handleSwapSlotsRed = useCallback(
+    (fromSlotId: string, toSlotId: string) => {
+      soundEngine.playClick();
+      void session.dispatchDraftAction({
+        type: 'SWAP_SLOTS',
+        side: 'RED',
+        fromSlotId,
+        toSlotId,
+      });
+    },
+    [session],
+  );
+
+  const handleSwapSlotsBlue = useCallback(
+    (fromSlotId: string, toSlotId: string) => {
+      soundEngine.playClick();
+      void session.dispatchDraftAction({
+        type: 'SWAP_SLOTS',
+        side: 'BLUE',
+        fromSlotId,
+        toSlotId,
+      });
+    },
+    [session],
+  );
 
   const pendingCard = useMemo(() => {
     if (!draft.pendingSlotSelection) return null;
@@ -662,15 +1115,19 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     turn,
   ]);
 
-  const handlePitchCardHover = useCallback((payload: PitchCardHoverPayload) => {
-    setHoveredCard(null);
-    setHoveredPitchPayload(payload);
-    setHoverAnchor(payload.anchor);
-  }, []);
+  const handlePitchCardHover = useCallback(
+    (payload: PitchCardHoverPayload) => {
+      hoverStore.setPitchHover(payload);
+    },
+    [hoverStore],
+  );
 
-  const handlePitchCardLeave = useCallback((cardId: string) => {
-    setHoveredPitchPayload((prev) => (prev?.card.id === cardId ? null : prev));
-  }, []);
+  const handlePitchCardLeave = useCallback(
+    (cardId: string) => {
+      hoverStore.clearPitchHover(cardId);
+    },
+    [hoverStore],
+  );
 
   const opponentConnected = Boolean(session.opponentParticipant?.connected);
 
@@ -727,25 +1184,16 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             const card = bannedCards[idx];
             if (card) {
               return (
-                <div
-                  key={card.id}
-                  className="draft-ban-slot"
-                  onMouseEnter={(e) => {
-                    setHoveredPitchPayload(null);
-                    setHoveredCard(card);
-                    setHoverAnchor({ x: e.clientX, y: e.clientY });
-                  }}
-                  onMouseLeave={() => {
-                    setHoveredCard((prev) => (prev?.id === card.id ? null : prev));
-                  }}
-                >
+                <div key={card.id} className="draft-ban-slot">
                   <FutCard
                     card={card}
                     size="board"
                     showGgRating={false}
                     visualState="banned"
                     allowInspectClick={session.isWatchSpectator}
-                    onClick={session.isWatchSpectator ? () => handleBoardCardClick(card) : undefined}
+                    onCardClick={session.isWatchSpectator ? handleBoardCardClick : undefined}
+                    onCardMouseEnter={handleBoardCardMouseEnter}
+                    onCardMouseLeave={handleBoardCardMouseLeave}
                     disabledReason={`Забанил ${player.name}: ${card.name}`}
                   />
                 </div>
@@ -862,7 +1310,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     const chemTotal = player.optimalSquad.totalChemistry;
     const chemColor =
       chemTotal >= 28 ? 'text-emerald-300' : chemTotal >= 18 ? 'text-sky-300' : 'text-amber-300';
-    const chemDelta = previewSide === side ? (hoverPreview?.chemistryDelta ?? null) : null;
 
     const statusStrip = (
       <div className={`draft-status-strip ${obsWebcams ? 'border-t border-white/10' : ''}`}>
@@ -931,17 +1378,13 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           <div className="inline-flex items-center gap-0.5 rounded-md border border-white/12 bg-white/[0.04] px-1.5 py-0.5 text-[11px] font-extrabold">
             <span className={chemColor}>{chemTotal}</span>
             <span className="text-[9px] text-slate-500">/33</span>
-            {chemDelta !== null && chemDelta !== 0 && (
-              <span
-                className={`ml-0.5 rounded px-1 text-[9px] font-black ${
-                  chemDelta > 0
-                    ? 'bg-emerald-500/25 text-emerald-300'
-                    : 'bg-rose-500/25 text-rose-300'
-                }`}
-              >
-                {chemDelta > 0 ? `+${chemDelta}` : chemDelta}
-              </span>
-            )}
+            <DraftSideChemDelta
+              hoverStore={hoverStore}
+              isPreviewSide={previewSide === side}
+              currentRound={currentRound}
+              player={player}
+              side={side}
+            />
           </div>
         </div>
       </div>
@@ -1013,18 +1456,16 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         {renderBansAndPandoraShelf(side)}
 
         {/* 3. Мини-поле состава на всю оставшуюся высоту колонки */}
-        <TacticalPitch
-          layout="broadcast"
+        <DraftSidePitch
+          hoverStore={hoverStore}
+          isPreviewSide={previewSide === side}
           side={side}
           player={player}
-          formation={player.formation}
+          currentRound={currentRound}
           currentRoundSlotIds={currentRound.slotIdsBySide?.[side] ?? currentRound.slotIds}
           isPaused={draft.isPaused}
           isActiveTurn={isChooserActive}
           isMySide={isMySide}
-          highlightedLinks={previewSide === side ? highlightedLinksMap : emptyLinksMap}
-          hoveredCard={previewSide === side ? hoveredCard : null}
-          previewChemDelta={chemDelta}
           onPitchCardHover={handlePitchCardHover}
           onPitchCardLeave={handlePitchCardLeave}
           canSwapSlots={
@@ -1035,34 +1476,17 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
                 ? session.isHost
                 : session.identity?.side === side))
           }
-          onSwapSlots={(fromSlotId, toSlotId) => {
-            soundEngine.playClick();
-            void session.dispatchDraftAction({
-              type: 'SWAP_SLOTS',
-              side,
-              fromSlotId,
-              toSlotId,
-            });
-          }}
+          onSwapSlots={isRed ? handleSwapSlotsRed : handleSwapSlotsBlue}
         />
       </aside>
     );
   };
 
-  const tooltipCard = hoveredCard ?? hoveredPitchPayload?.card ?? null;
-
   return (
-    <div
-      className="draft-broadcast-root"
-      onMouseMove={(e) => {
-        if (hoveredCard || hoveredPitchPayload) {
-          setHoverAnchor({ x: e.clientX, y: e.clientY });
-        }
-      }}
-    >
+    <div className="draft-broadcast-root">
       <div className="draft-broadcast-shell">
         {/* ==================== 1. ВЕЩАТЕЛЬНАЯ ШАПКА (~48px) С КРУПНОЙ ШКАЛОЙ ХОДОВ ПО ЦЕНТРУ ==================== */}
-        <header className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-[#0c1222]/90 px-3 py-1 backdrop-blur-xl lg:h-[48px] lg:flex-nowrap">
+        <header className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-[#0c1222]/[0.96] px-3 py-1 lg:h-[48px] lg:flex-nowrap">
           {/* Слева: Раунд + крупный статус хода / дебаффа */}
           <div className="flex shrink-0 items-center gap-2">
             <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-slate-950/85 px-2.5 py-1 text-xs font-black uppercase tracking-wider text-slate-100 draft-tabular xl:text-[13px]">
@@ -1401,78 +1825,19 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           {renderPlayerColumn('RED')}
 
           {/* ЦЕНТРАЛЬНАЯ ВИТРИНА ПИКА (6 крупных строк карт на всю высоту без лишней подшапки) */}
-          <section className="draft-board-panel rounded-2xl border border-white/[0.08] bg-[#0c1222]/70 backdrop-blur-xl">
-            <div className="draft-board-rows">
-              {boardTiers.map((tier) => {
-                const tierCards = currentRound.cards.filter((c) => c.tierCost === tier);
-                const tierEffectiveCap =
-                  activeOnlyCostOneCap !== null && activePickBudgetCap !== null
-                    ? Math.min(activeOnlyCostOneCap, activePickBudgetCap)
-                    : (activeOnlyCostOneCap ?? activePickBudgetCap);
-                const tierBlocked =
-                  draft.status === 'IN_PROGRESS' &&
-                  !draft.isPaused &&
-                  turn?.type === 'PICK' &&
-                  tierEffectiveCap !== null &&
-                  tier > tierEffectiveCap;
-
-                return (
-                  <div
-                    key={tier}
-                    className={`draft-board-row ${tierBlocked ? 'opacity-45' : ''}`}
-                  >
-                    {/* Узкий вертикальный бейдж цены тира слева */}
-                    <div
-                      title={
-                        tierBlocked
-                          ? activeOnlyCostOneCap !== null && tier > activeOnlyCostOneCap
-                            ? `⏰ Время вышло! Доступны только игроки за ${activeOnlyCostOneCap} балл`
-                            : `Резерв на пики · Макс. цена сейчас: ${activePickBudgetCap} PTS`
-                          : `Тир ${tier} ${tier === 1 ? 'PT' : 'PTS'}`
-                      }
-                      className={`flex h-[88%] flex-col items-center justify-center rounded-lg border px-0.5 text-center transition draft-tabular ${
-                        TIER_STYLES[tier]
-                      } ${tierBlocked ? 'grayscale' : ''}`}
-                    >
-                      <span className="text-sm font-black leading-none xl:text-base">{tier}</span>
-                      <span className="mt-0.5 text-[7px] font-extrabold uppercase tracking-wider opacity-80 xl:text-[8px]">
-                        {tier === 1 ? 'PT' : 'PTS'}
-                      </span>
-                    </div>
-
-                    {/* 5 крупных карт ряда (вратари первыми слева, подпись цены/GG — в hover-тултипе) */}
-                    <div className="draft-board-cards">
-                      {tierCards.map((card) => {
-                        const evalRes = evaluateBoardCard(card);
-                        return (
-                          <FutCard
-                            key={card.id}
-                            card={card}
-                            size="board"
-                            showGgRating={false}
-                            visualState={evalRes.visualState}
-                            allowInspectClick={session.isWatchSpectator}
-                            pickedBySide={currentRound.pickedCardIds[card.id]}
-                            disabledReason={evalRes.reason ?? undefined}
-                            lockLabel={evalRes.lockLabel}
-                            onClick={() => handleBoardCardClick(card)}
-                            onMouseEnter={(e) => {
-                              setHoveredPitchPayload(null);
-                              setHoveredCard(card);
-                              setHoverAnchor({ x: e.clientX, y: e.clientY });
-                            }}
-                            onMouseLeave={() => {
-                              setHoveredCard((prev) => (prev?.id === card.id ? null : prev));
-                            }}
-                          />
-                        );
-                      })}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+          <DraftBoardShowcase
+            boardTiers={boardTiers}
+            tierCardsByTier={tierCardsByTier}
+            cardEvalById={cardEvalById}
+            pickedCardIds={currentRound.pickedCardIds}
+            tierBlockedByTier={tierBlockedByTier}
+            activeOnlyCostOneCap={activeOnlyCostOneCap}
+            activePickBudgetCap={activePickBudgetCap}
+            isWatchSpectator={session.isWatchSpectator}
+            onCardClick={handleBoardCardClick}
+            onCardMouseEnter={handleBoardCardMouseEnter}
+            onCardMouseLeave={handleBoardCardMouseLeave}
+          />
 
           {/* ПРАВЫЙ ИГРОК (СИНИЙ) */}
           {renderPlayerColumn('BLUE')}
@@ -1493,7 +1858,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
       {/* Плавающий тост ошибок / мягких подсказок */}
       {(session.errorMessage || softHint) && (
-        <div className="fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 flex-wrap items-center gap-2.5 rounded-xl border border-rose-400/45 bg-slate-950/95 px-4 py-2 text-xs font-semibold text-rose-100 shadow-2xl backdrop-blur-xl">
+        <div className="fixed bottom-4 left-1/2 z-40 flex max-w-[92vw] -translate-x-1/2 flex-wrap items-center gap-2.5 rounded-xl border border-rose-400/45 bg-slate-950/[0.97] px-4 py-2 text-xs font-semibold text-rose-100 shadow-2xl">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-300" />
           <span>{session.errorMessage ?? softHint}</span>
           {session.errorMessage && (
@@ -1518,42 +1883,24 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
       {/* Плавающий статус выбора слота соперником */}
       {!draft.isPaused && draft.pendingSlotSelection && !session.canActNow && (
-        <div className="pointer-events-none fixed bottom-4 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-sky-400/40 bg-slate-950/95 px-4 py-2 text-center text-xs font-semibold text-sky-100 shadow-2xl backdrop-blur-xl">
+        <div className="pointer-events-none fixed bottom-4 left-1/2 z-40 -translate-x-1/2 rounded-xl border border-sky-400/40 bg-slate-950/[0.97] px-4 py-2 text-center text-xs font-semibold text-sky-100 shadow-2xl">
           {draft.players[draft.pendingSlotSelection.side].name} выбирает позицию на поле для{' '}
           <strong>{pendingCard?.name ?? 'мультипозиционного игрока'}</strong>...
         </div>
       )}
 
-      {/* Всплывающее крупное превью карточки со всеми 6 статами, GG и ценой */}
-      {tooltipCard && !pandoraModalEvent && (draft.isPaused || !draft.pendingSlotSelection) && (
-        <CardHoverTooltip
-          card={tooltipCard}
-          showGgRating={draft.settings.showGgRating}
-          preview={hoveredCard ? hoverPreview : null}
-          previewSide={previewSide}
-          previewOwnerName={draft.players[previewSide].name}
-          anchor={hoverAnchor}
-          pitchChemistry={
-            hoveredPitchPayload
-              ? {
-                  chemistry: hoveredPitchPayload.chemistry,
-                  inPosition: hoveredPitchPayload.inPosition,
-                  slotLabel: hoveredPitchPayload.slotLabel,
-                }
-              : null
-          }
-          statusNote={
-            hoveredCard &&
-            (hoveredCardEvaluation?.visualState === 'locked' ||
-              hoveredCardEvaluation?.visualState === 'banned' ||
-              hoveredCardEvaluation?.visualState === 'picked-red' ||
-              hoveredCardEvaluation?.visualState === 'picked-blue')
-              ? hoveredCardEvaluation.reason
-              : null
-          }
-          isWaitingOpponentTurn={Boolean(hoveredCard) && isWaitingOpponentTurn}
-        />
-      )}
+      {/* Изолированное всплывающее крупное превью карточки со всеми 6 статами, GG и ценой */}
+      <DraftHoverTooltipLayer
+        hoverStore={hoverStore}
+        suppressed={Boolean(pandoraModalEvent) || (!draft.isPaused && Boolean(draft.pendingSlotSelection))}
+        showGgRating={draft.settings.showGgRating !== false}
+        currentRound={currentRound}
+        previewSide={previewSide}
+        previewPlayer={draft.players[previewSide]}
+        cardEvalById={cardEvalById}
+        evaluateBoardCard={evaluateBoardCard}
+        isWaitingOpponentTurn={isWaitingOpponentTurn}
+      />
 
       {draft.pendingSlotSelection && pendingCard && session.canActNow && (
         <SlotSelectionModal
@@ -1602,7 +1949,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             <FutCard
               card={pinnedSpectatorCard}
               size="preview"
-              showGgRating={draft.settings.showGgRating}
+              showGgRating={draft.settings.showGgRating !== false}
             />
             <div className="text-center text-xs text-slate-300">
               <p className="font-bold text-white">

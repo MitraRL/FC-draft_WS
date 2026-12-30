@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { memo, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Coins, Info, Link2, Lock, Shield, Sparkles } from 'lucide-react';
 import { getCardChemistryType } from '@shared/engine/chemistryEngine';
@@ -11,7 +11,7 @@ export interface CardHoverTooltipProps {
   preview: CardImpactPreview | null;
   previewSide: PlayerSide;
   previewOwnerName: string;
-  /** Позиция якоря курсора для аккуратного позиционирования без выхода за экран */
+  /** Стартовая позиция якоря курсора; дальнейшее слежение идёт напрямую через DOM + rAF без setState */
   anchor: { x: number; y: number };
   statusNote?: string | null;
   isWaitingOpponentTurn: boolean;
@@ -19,7 +19,7 @@ export interface CardHoverTooltipProps {
   pitchChemistry?: { chemistry: 0 | 1 | 2 | 3; inPosition: boolean; slotLabel?: string } | null;
 }
 
-export function CardHoverTooltip({
+export const CardHoverTooltip = memo(function CardHoverTooltip({
   showGgRating = true,
   card,
   preview,
@@ -31,32 +31,61 @@ export function CardHoverTooltip({
   pitchChemistry,
 }: CardHoverTooltipProps) {
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const pointerRef = useRef<{ x: number; y: number }>({ x: anchor.x, y: anchor.y });
+  const sizeRef = useRef<{ width: number; height: number }>({ width: 460, height: 340 });
+
+  pointerRef.current.x = anchor.x;
+  pointerRef.current.y = anchor.y;
 
   useLayoutEffect(() => {
     const tooltip = tooltipRef.current;
     if (!tooltip) return;
 
-    const position = () => {
-      const { width, height } = tooltip.getBoundingClientRect();
-      const left = anchor.x + width + 32 <= window.innerWidth
-        ? anchor.x + 20
-        : anchor.x - width - 20;
-      const top = anchor.y + height + 28 <= window.innerHeight
-        ? anchor.y + 16
-        : anchor.y - height - 16;
-      tooltip.style.left = `${Math.max(12, Math.min(left, window.innerWidth - width - 12))}px`;
-      tooltip.style.top = `${Math.max(12, Math.min(top, window.innerHeight - height - 12))}px`;
+    let rafId = 0;
+    const applyTransform = () => {
+      rafId = 0;
+      const { width, height } = sizeRef.current;
+      const { x, y } = pointerRef.current;
+      const winW = window.innerWidth;
+      const winH = window.innerHeight;
+      const rawLeft = x + width + 32 <= winW ? x + 20 : x - width - 20;
+      const rawTop = y + height + 28 <= winH ? y + 16 : y - height - 16;
+      const clampedLeft = Math.round(Math.max(12, Math.min(rawLeft, winW - width - 12)));
+      const clampedTop = Math.round(Math.max(12, Math.min(rawTop, winH - height - 12)));
+      tooltip.style.transform = `translate3d(${clampedLeft}px, ${clampedTop}px, 0)`;
     };
 
-    position();
-    const observer = new ResizeObserver(position);
-    observer.observe(tooltip);
-    window.addEventListener('resize', position);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener('resize', position);
+    const measureAndPosition = () => {
+      const rect = tooltip.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        sizeRef.current = { width: rect.width, height: rect.height };
+      }
+      applyTransform();
     };
-  }, [anchor]);
+
+    const handlePointerMove = (e: MouseEvent) => {
+      pointerRef.current.x = e.clientX;
+      pointerRef.current.y = e.clientY;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(applyTransform);
+      }
+    };
+
+    measureAndPosition();
+    const observer = new ResizeObserver(measureAndPosition);
+    observer.observe(tooltip);
+    window.addEventListener('mousemove', handlePointerMove, { passive: true });
+    window.addEventListener('resize', measureAndPosition, { passive: true });
+
+    return () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+      }
+      observer.disconnect();
+      window.removeEventListener('mousemove', handlePointerMove);
+      window.removeEventListener('resize', measureAndPosition);
+    };
+  }, [card.id]);
 
   const delta = preview?.chemistryDelta ?? 0;
   const deltaBadgeClass =
@@ -82,7 +111,8 @@ export function CardHoverTooltip({
     <div
       ref={tooltipRef}
       role="tooltip"
-      className="pointer-events-none fixed z-50 max-h-[calc(100vh-24px)] w-[460px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-white/20 bg-slate-950/95 p-3 text-slate-100 shadow-[0_24px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl"
+      style={{ top: 0, left: 0, willChange: 'transform', contain: 'layout style paint' }}
+      className="pointer-events-none fixed z-50 max-h-[calc(100vh-24px)] w-[460px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border border-white/20 bg-[#070d1b]/[0.97] p-3 text-slate-100 shadow-[0_18px_40px_rgba(0,0,0,0.82)]"
     >
       <div className="flex items-center gap-3">
         <div className="shrink-0">
@@ -237,4 +267,4 @@ export function CardHoverTooltip({
     </div>,
     document.body,
   );
-}
+});

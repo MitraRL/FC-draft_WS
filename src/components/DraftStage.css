@@ -94,11 +94,11 @@
   min-height: 0;
   padding: 2px 3px;
   border-radius: 10px;
-  background: rgba(15, 23, 42, 0.28);
+  background: rgba(15, 23, 42, 0.34);
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
   overflow: visible;
   position: relative;
-  transition: opacity 180ms ease, filter 180ms ease, background-color 180ms ease;
+  transition: opacity 140ms ease-out;
 }
 
 .draft-board-row:last-child {
@@ -107,7 +107,7 @@
 
 .draft-board-row:hover {
   z-index: 25;
-  background: rgba(15, 23, 42, 0.48);
+  background: rgba(15, 23, 42, 0.52);
 }
 
 .draft-board-cards {
@@ -145,7 +145,8 @@
 }
 
 .draft-board-cards .fc-card[data-card-size="board"][aria-disabled="false"]:hover {
-  transform: translateY(-2px) scale(1.07);
+  transform: translate3d(0, -3px, 0) scale(1.06);
+  will-change: transform;
 }
 
 /* ==================== SIDE PLAYER COLUMNS ==================== */
@@ -159,10 +160,9 @@
   padding: var(--obs-col-pad);
   border-radius: 14px;
   border: var(--obs-col-border) solid rgba(255, 255, 255, 0.085);
-  background: rgba(12, 18, 34, 0.72);
-  backdrop-filter: blur(18px);
+  background: rgba(12, 18, 34, 0.92);
   container-type: inline-size;
-  transition: border-color 220ms ease, box-shadow 220ms ease, background-color 220ms ease;
+  transition: opacity 140ms ease-out;
 }
 
 .draft-player-col--red {
@@ -274,12 +274,12 @@
   padding: 6px 4px;
   border-radius: 12px;
   text-align: center;
-  transition: transform 150ms ease, filter 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  transition: transform 140ms ease-out, opacity 140ms ease-out;
 }
 
 .draft-pandora-card--ready:hover {
-  transform: translateY(-2px) scale(1.04);
-  filter: brightness(1.08);
+  transform: translate3d(0, -2px, 0) scale(1.04);
+  will-change: transform;
 }
 
 /* ==================== BROADCAST TACTICAL PITCH ==================== */
@@ -328,12 +328,13 @@
 }
 
 .draft-pitch-canvas .fc-pitch-slot-filled {
-  transition: transform 150ms ease, z-index 0ms;
+  transition: transform 140ms ease-out;
 }
 
 .draft-pitch-canvas .fc-pitch-slot-filled:hover {
   z-index: 35;
-  transform: translate(-50%, -50%) scale(1.16);
+  transform: translate3d(-50%, -50%, 0) scale(1.14);
+  will-change: transform;
 }
 
 .draft-pitch-bench-card .fc-card[data-card-size="pitch"] {
@@ -346,7 +347,7 @@
   aspect-ratio: 344 / 432;
   display: grid;
   place-items: center;
-  transition: transform 150ms ease, filter 150ms ease;
+  transition: transform 140ms ease-out, opacity 140ms ease-out;
 }
 
 .draft-empty-shield--standard {

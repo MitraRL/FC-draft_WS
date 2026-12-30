@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Check, X } from 'lucide-react';
 import type { TurnStep } from '@shared/types';
 
@@ -14,7 +15,7 @@ export interface EventTapeProps {
  * - Активный ход: сплошная заливка, контрастная жирная иконка, scale(1.1) и свечение;
  * - Пройденные ходы: хорошо различимая история (~42% непрозрачности с оттенком стороны).
  */
-export function EventTape({
+export const EventTape = memo(function EventTape({
   steps,
   currentStepIndex,
   isDraftFinished,
@@ -28,10 +29,10 @@ export function EventTape({
     <div
       className={
         isHorizontal
-          ? `inline-flex items-center rounded-xl border border-white/15 bg-slate-950/75 py-1 backdrop-blur-xl ${
+          ? `inline-flex items-center rounded-xl border border-white/15 bg-slate-950/[0.92] py-1 ${
               isDenseHorizontal ? 'px-1.5' : 'px-2'
             }`
-          : 'flex flex-col items-center justify-center gap-1 rounded-2xl border border-white/10 bg-slate-950/75 px-1.5 py-1.5 backdrop-blur-xl'
+          : 'flex flex-col items-center justify-center gap-1 rounded-2xl border border-white/10 bg-slate-950/[0.92] px-1.5 py-1.5'
       }
       aria-label="Шкала очерёдности ходов раунда"
     >
@@ -77,7 +78,7 @@ export function EventTape({
             <div
               key={`${step.roundIndex}-${step.stepIndex}`}
               title={tooltip}
-              className={`relative flex items-center justify-center rounded-lg font-black transition-all ${
+              className={`relative flex items-center justify-center rounded-lg font-black transition-[transform,opacity] duration-150 ${
                 isHorizontal
                   ? isDenseHorizontal
                     ? 'h-[28px] w-[26px] xl:h-[31px] xl:w-[30px] 2xl:h-[34px] 2xl:w-[35px]'
@@ -113,4 +114,4 @@ export function EventTape({
       </div>
     </div>
   );
-}
+});

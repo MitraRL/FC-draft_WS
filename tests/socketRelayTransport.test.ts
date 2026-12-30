@@ -453,7 +453,7 @@ describe('Собственный релей-сервер Socket.IO (relay-server
 
       // Шаг 1: BLUE BAN (через релей!)
       guestTransport.sendPlayerAction({ type: 'BAN_CARD', cardId: r1Cards[1]!.id });
-      await waitFor(() => draftState?.currentStepIndex === 2, 4000, 'step 2');
+      await waitFor(() => draftState?.currentStepIndex === 2 && guestSnap?.draft?.currentStepIndex === 2, 4000, 'step 2');
 
       // Шаг 2: RED BAN
       hostAction({ type: 'BAN_CARD', cardId: r1Cards[2]!.id });
@@ -461,14 +461,14 @@ describe('Собственный релей-сервер Socket.IO (relay-server
 
       // Шаг 3: BLUE BAN
       guestTransport.sendPlayerAction({ type: 'BAN_CARD', cardId: r1Cards[3]!.id });
-      await waitFor(() => draftState?.currentStepIndex === 4, 4000, 'step 4');
+      await waitFor(() => draftState?.currentStepIndex === 4 && guestSnap?.draft?.currentStepIndex === 4, 4000, 'step 4');
 
       // Шаг 4: BLUE PICK (выбираем доступную карту ВРТ, т.к. Р1 требует первого ВРТ)
       const blueGkCandidate = r1Cards.find(
         (c, idx) => idx >= 4 && c.positions.includes('GK'),
       ) ?? r1Cards[4]!;
       guestTransport.sendPlayerAction({ type: 'PICK_CARD', cardId: blueGkCandidate.id });
-      await waitFor(() => draftState?.currentStepIndex === 5, 4000, 'step 5 after BLUE pick');
+      await waitFor(() => draftState?.currentStepIndex === 5 && guestSnap?.draft?.currentStepIndex === 5, 4000, 'step 5 after BLUE pick');
 
       // Шаг 5: RED PICK
       const redGkCandidate = r1Cards.find(

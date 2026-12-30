@@ -6,7 +6,62 @@
   margin-inline: auto;
   container-type: inline-size;
   user-select: none;
-  transition: transform 150ms ease, filter 150ms ease, opacity 150ms ease;
+  transition: transform 140ms ease-out, opacity 140ms ease-out;
+}
+
+.fc-card--interactive {
+  cursor: pointer;
+}
+
+.fc-card--interactive:hover {
+  z-index: 15;
+  transform: translate3d(0, -3px, 0);
+  will-change: transform;
+}
+
+/* Пред-отрисованное свечение на hover строго через opacity (compositor-only, 0 repaint) */
+.fc-card--interactive::after {
+  content: '';
+  position: absolute;
+  inset: 6% 7% 5%;
+  z-index: -1;
+  border-radius: 16%;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: 0 0 18px 2px var(--fc-hover-glow, rgba(250, 204, 21, 0.48));
+  transition: opacity 140ms ease-out;
+}
+
+.fc-card--interactive:hover::after {
+  opacity: 1;
+}
+
+.fc-card--picked-red .fc-card__face {
+  box-shadow: 0 0 0 1.5px rgba(244, 63, 94, 0.72), 0 0 12px rgba(244, 63, 94, 0.45);
+  border-radius: 14%;
+}
+
+.fc-card--picked-blue .fc-card__face {
+  box-shadow: 0 0 0 1.5px rgba(56, 189, 248, 0.72), 0 0 12px rgba(56, 189, 248, 0.45);
+  border-radius: 14%;
+}
+
+.fc-card--highlighted {
+  z-index: 20;
+  transform: scale(1.08);
+}
+
+.fc-card--highlighted .fc-card__face {
+  box-shadow: 0 0 0 1.5px rgba(52, 211, 153, 0.85), 0 0 16px rgba(52, 211, 153, 0.55);
+  border-radius: 14%;
+}
+
+.fc-card__text-dark {
+  text-shadow: 0 1px 0 rgba(255, 250, 215, 0.65);
+}
+
+.fc-card__text-light {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.92);
 }
 
 .fc-card[data-card-size="pitch"] { width: 76px; }
@@ -23,7 +78,7 @@
   aspect-ratio: 344 / 462;
   margin-bottom: 5cqw;
   isolation: isolate;
-  filter: drop-shadow(0 3px 4px rgb(0 0 0 / 45%));
+  contain: layout style;
   --fc-rating-top: 20cqw;
   --fc-rating-left: 9.8cqw;
   --fc-rating-width: 20.5cqw;
@@ -32,6 +87,11 @@
   --fc-portrait-top: 17.5cqw;
   --fc-portrait-left: 18cqw;
   --fc-name-top: 62.4%;
+}
+
+/* В сетке раунда все бейджи строго внутри щита — можно безопасно изолировать paint */
+.fc-card[data-card-size="board"] .fc-card__face {
+  contain: layout style paint;
 }
 
 .fc-card__face--special {
@@ -86,10 +146,6 @@
   min-height: 0;
   object-fit: contain;
   object-position: center bottom;
-}
-
-.fc-card__portrait img {
-  filter: drop-shadow(0 3px 3px rgb(0 0 0 / 36%));
 }
 
 .fc-card__face:has(.fc-card__portrait--dynamic) :is(.fc-card__traits, .fc-card__name) {
@@ -235,16 +291,15 @@
   height: max(6px, calc(10cqw - 2.5px));
   place-items: center;
   object-fit: contain;
-  filter: drop-shadow(0 1px 1px rgb(0 0 0 / 36%));
 }
 
 .fc-card__emblems > img.fc-card__league-logo {
   opacity: 1;
-  filter: none;
 }
 
 .fc-card__face--light .fc-card__emblems > img.fc-card__league-logo {
-  filter: drop-shadow(0 0 0.65px rgb(15 23 42 / 70%));
+  background: rgba(15, 23, 42, 0.14);
+  border-radius: 2px;
 }
 
 .fc-card__emblem-fallback {
@@ -401,7 +456,7 @@
 }
 
 .fc-card--swap-selected {
-  filter: drop-shadow(0 0 14px rgba(251, 191, 36, 0.95));
+  box-shadow: 0 0 14px rgba(251, 191, 36, 0.78);
   outline: 2px solid rgba(251, 191, 36, 0.9);
   outline-offset: 2px;
   border-radius: 10px;

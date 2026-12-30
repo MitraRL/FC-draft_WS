@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { memo, useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { Ban, Check, Coins, Lock, Sparkles } from 'lucide-react';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from '@shared/leagueBadges';
 import { getSpecialDynamicImageUrl, supportsSpecialCardDetails } from '@shared/specialCardDetails';
@@ -86,9 +86,9 @@ interface ShellVisualConfig {
 const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
   gold_rare: {
     isLightSurface: true,
-    ovrText: 'text-[#291d05] drop-shadow-[0_1px_0_rgba(255,248,200,0.65)]',
+    ovrText: 'text-[#291d05] fc-card__text-dark',
     posText: 'text-[#3d2b08]',
-    nameText: 'text-[#261a05] drop-shadow-[0_1px_0_rgba(255,246,195,0.55)]',
+    nameText: 'text-[#261a05] fc-card__text-dark',
     statValText: 'text-[#261a05]',
     statLblText: 'text-[#4d370d]',
     emblemPrimary: '#3b2b0a',
@@ -97,13 +97,13 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#d1a337',
     svgBotColor: '#bc8d28',
     svgStrokeColor: '#fff2b8',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_16px_rgba(250,204,21,0.5)]',
+    accentHoverGlow: 'rgba(250,204,21,0.52)',
   },
   gold_common: {
     isLightSurface: true,
-    ovrText: 'text-[#2b1f07] drop-shadow-[0_1px_0_rgba(255,246,200,0.6)]',
+    ovrText: 'text-[#2b1f07] fc-card__text-dark',
     posText: 'text-[#3f2e0a]',
-    nameText: 'text-[#261b06] drop-shadow-[0_1px_0_rgba(255,246,200,0.5)]',
+    nameText: 'text-[#261b06] fc-card__text-dark',
     statValText: 'text-[#261b06]',
     statLblText: 'text-[#503a10]',
     emblemPrimary: '#3b2b0a',
@@ -112,13 +112,13 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#c9a145',
     svgBotColor: '#b38c34',
     svgStrokeColor: '#f8e5a7',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_15px_rgba(234,179,8,0.45)]',
+    accentHoverGlow: 'rgba(234,179,8,0.46)',
   },
   icon: {
     isLightSurface: true,
-    ovrText: 'text-[#3b2d14] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    ovrText: 'text-[#3b2d14] fc-card__text-dark',
     posText: 'text-[#54401d]',
-    nameText: 'text-[#31240f] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    nameText: 'text-[#31240f] fc-card__text-dark',
     statValText: 'text-[#2f230e]',
     statLblText: 'text-[#624d26]',
     emblemPrimary: '#4d3a18',
@@ -127,13 +127,13 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#efe6cf',
     svgBotColor: '#e2d2aa',
     svgStrokeColor: '#d9be7b',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(245,223,166,0.62)]',
+    accentHoverGlow: 'rgba(245,223,166,0.62)',
   },
   winter_wildcards_icon: {
     isLightSurface: true,
-    ovrText: 'text-[#1c2b3a] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    ovrText: 'text-[#1c2b3a] fc-card__text-dark',
     posText: 'text-[#2b4257]',
-    nameText: 'text-[#182634] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    nameText: 'text-[#182634] fc-card__text-dark',
     statValText: 'text-[#182634]',
     statLblText: 'text-[#3a556e]',
     emblemPrimary: '#1f3b54',
@@ -142,13 +142,13 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#dcecf5',
     svgBotColor: '#c3dfee',
     svgStrokeColor: '#7dd3fc',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(125,211,252,0.62)]',
+    accentHoverGlow: 'rgba(125,211,252,0.62)',
   },
   barclaysmen_icon: {
     isLightSurface: true,
-    ovrText: 'text-[#1c2540] drop-shadow-[0_1px_0_rgba(255,255,255,0.85)]',
+    ovrText: 'text-[#1c2540] fc-card__text-dark',
     posText: 'text-[#2d3b66]',
-    nameText: 'text-[#18213a] drop-shadow-[0_1px_0_rgba(255,255,255,0.8)]',
+    nameText: 'text-[#18213a] fc-card__text-dark',
     statValText: 'text-[#18213a]',
     statLblText: 'text-[#3c4d7a]',
     emblemPrimary: '#1e2f5c',
@@ -157,14 +157,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#e2e8fa',
     svgBotColor: '#cbd5f5',
     svgStrokeColor: '#93c5fd',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(147,197,253,0.6)]',
+    accentHoverGlow: 'rgba(147,197,253,0.6)',
   },
   totw: {
     isLightSurface: false,
-    ovrText: 'text-[#fde047] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-[#fef08a] drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-[#fffbeb] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-[#fde047] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-[#fde047] fc-card__text-light',
+    posText: 'text-[#fef08a] fc-card__text-light',
+    nameText: 'text-[#fffbeb] fc-card__text-light',
+    statValText: 'text-[#fde047] fc-card__text-light',
     statLblText: 'text-[#e2cf9a]',
     emblemPrimary: '#fde047',
     emblemSecondary: '#b45309',
@@ -172,14 +172,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#12100d',
     svgBotColor: '#060607',
     svgStrokeColor: '#f59e0b',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,191,36,0.55)]',
+    accentHoverGlow: 'rgba(251,191,36,0.55)',
   },
   hero: {
     isLightSurface: false,
-    ovrText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-fuchsia-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
+    ovrText: 'text-white fc-card__text-light',
+    posText: 'text-fuchsia-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-white fc-card__text-light',
     statLblText: 'text-fuchsia-200/90',
     emblemPrimary: '#f5d0fe',
     emblemSecondary: '#c026d3',
@@ -187,14 +187,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#2e1065',
     svgBotColor: '#1a0a2e',
     svgStrokeColor: '#e879f9',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(217,70,239,0.58)]',
+    accentHoverGlow: 'rgba(217,70,239,0.58)',
   },
   winter_wildcards: {
     isLightSurface: false,
-    ovrText: 'text-[#e0f2fe] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-cyan-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-[#e0f2fe] fc-card__text-light',
+    posText: 'text-cyan-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-cyan-100 fc-card__text-light',
     statLblText: 'text-sky-200/90',
     emblemPrimary: '#bae6fd',
     emblemSecondary: '#0284c7',
@@ -202,14 +202,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#0f2f4a',
     svgBotColor: '#071422',
     svgStrokeColor: '#7dd3fc',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(56,189,248,0.58)]',
+    accentHoverGlow: 'rgba(56,189,248,0.58)',
   },
   winter_wildcards_hero: {
     isLightSurface: false,
-    ovrText: 'text-cyan-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-fuchsia-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-cyan-100 fc-card__text-light',
+    posText: 'text-fuchsia-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-cyan-100 fc-card__text-light',
     statLblText: 'text-fuchsia-200/90',
     emblemPrimary: '#a5f3fc',
     emblemSecondary: '#a855f7',
@@ -217,14 +217,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#4c1d95',
     svgBotColor: '#0c152e',
     svgStrokeColor: '#67e8f9',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(103,232,249,0.58)]',
+    accentHoverGlow: 'rgba(103,232,249,0.58)',
   },
   thunderstruck: {
     isLightSurface: false,
-    ovrText: 'text-[#fef08a] drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-amber-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-[#fde68a] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-[#fef08a] fc-card__text-light',
+    posText: 'text-amber-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-[#fde68a] fc-card__text-light',
     statLblText: 'text-slate-200/90',
     emblemPrimary: '#fde68a',
     emblemSecondary: '#dc2626',
@@ -232,11 +232,11 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#1e1b24',
     svgBotColor: '#090b10',
     svgStrokeColor: '#fbbf24',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,191,36,0.58)]',
+    accentHoverGlow: 'rgba(251,191,36,0.58)',
   },
   thunderstruck_icon: {
     isLightSurface: true,
-    ovrText: 'text-[#302318] drop-shadow-[0_1px_2px_rgba(255,255,255,0.7)]',
+    ovrText: 'text-[#302318] fc-card__text-dark',
     posText: 'text-[#302318]',
     nameText: 'text-[#302318]',
     statValText: 'text-[#302318]',
@@ -247,14 +247,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#292014',
     svgBotColor: '#0f0c07',
     svgStrokeColor: '#fde68a',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(253,230,138,0.6)]',
+    accentHoverGlow: 'rgba(253,230,138,0.6)',
   },
   barclaysmen: {
     isLightSurface: false,
-    ovrText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-emerald-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-emerald-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-white fc-card__text-light',
+    posText: 'text-emerald-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-emerald-200 fc-card__text-light',
     statLblText: 'text-sky-100/90',
     emblemPrimary: '#a7f3d0',
     emblemSecondary: '#2563eb',
@@ -262,14 +262,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#1e1b4b',
     svgBotColor: '#091224',
     svgStrokeColor: '#34d399',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(52,211,153,0.58)]',
+    accentHoverGlow: 'rgba(52,211,153,0.58)',
   },
   ultimate_scream: {
     isLightSurface: false,
-    ovrText: 'text-orange-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-rose-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-orange-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-orange-200 fc-card__text-light',
+    posText: 'text-rose-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-orange-200 fc-card__text-light',
     statLblText: 'text-rose-200/90',
     emblemPrimary: '#fed7aa',
     emblemSecondary: '#ea580c',
@@ -277,14 +277,14 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#4c0519',
     svgBotColor: '#120408',
     svgStrokeColor: '#fb923c',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(251,146,60,0.58)]',
+    accentHoverGlow: 'rgba(251,146,60,0.58)',
   },
   promo_live: {
     isLightSurface: false,
-    ovrText: 'text-cyan-100 drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    posText: 'text-sky-200 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]',
-    nameText: 'text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]',
-    statValText: 'text-cyan-100 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]',
+    ovrText: 'text-cyan-100 fc-card__text-light',
+    posText: 'text-sky-200 fc-card__text-light',
+    nameText: 'text-white fc-card__text-light',
+    statValText: 'text-cyan-100 fc-card__text-light',
     statLblText: 'text-sky-200/90',
     emblemPrimary: '#bae6fd',
     emblemSecondary: '#0284c7',
@@ -292,7 +292,7 @@ const SHELL_CONFIGS: Record<CardShellId, ShellVisualConfig> = {
     svgMidColor: '#312e81',
     svgBotColor: '#090f26',
     svgStrokeColor: '#38bdf8',
-    accentHoverGlow: 'hover:drop-shadow-[0_0_18px_rgba(56,189,248,0.58)]',
+    accentHoverGlow: 'rgba(56,189,248,0.58)',
   },
 };
 
@@ -614,7 +614,7 @@ function Fc27HeroCrest({
   );
 }
 
-function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
+const Emblem = memo(function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
   src?: string; fallbackSrc?: string; label: string; abbreviation?: string; league?: boolean;
 }) {
   const candidates: string[] = [];
@@ -636,6 +636,8 @@ function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
         alt={label}
         title={label}
         loading="lazy"
+        decoding="async"
+        draggable={false}
         referrerPolicy="no-referrer"
         onError={() => setCandidateIndex((idx) => idx + 1)}
       />
@@ -643,7 +645,7 @@ function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
   }
   if (league) return <span aria-hidden="true" />;
   return <span className="fc-card__emblem-fallback" title={label} aria-label={label}>{abbreviation || getInitials(label) || '—'}</span>;
-}
+});
 
 const LINK_LABELS: Record<ChemLinkType, { label: string; color: string }> = {
   club: { label: 'Клуб', color: 'bg-emerald-500/95 text-slate-950' },
@@ -675,9 +677,13 @@ export interface FutCardProps {
   onClick?: () => void;
   onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
   onMouseLeave?: () => void;
+  /** Стабильные коллбеки с передачей card/cardId для нулевых ререндеров в React.memo-сетках */
+  onCardClick?: (card: DraftCard) => void;
+  onCardMouseEnter?: (card: DraftCard, event: React.MouseEvent<HTMLElement>) => void;
+  onCardMouseLeave?: (cardId: string) => void;
 }
 
-export function FutCard({
+export const FutCard = memo(function FutCard({
   showGgRating = true,
   card,
   size = 'board',
@@ -693,17 +699,24 @@ export function FutCard({
   onClick,
   onMouseEnter,
   onMouseLeave,
+  onCardClick,
+  onCardMouseEnter,
+  onCardMouseLeave,
 }: FutCardProps) {
   const shellId = resolveCardShellId(card);
   const shellConfig = SHELL_CONFIGS[shellId] ?? SHELL_CONFIGS.gold_rare;
-  const shellCandidates: string[] = [];
-  if (card.rarityId !== undefined) {
-    shellCandidates.push(resolvePublicAssetUrl(`shells/rarity-${card.rarityId}.png`));
-  }
-  const genericShellSrc = resolvePublicAssetUrl(`shells/${shellId}.png`);
-  if (!shellCandidates.includes(genericShellSrc)) {
-    shellCandidates.push(genericShellSrc);
-  }
+  const shellCandidates = useMemo(() => {
+    const list: string[] = [];
+    if (card.rarityId !== undefined) {
+      list.push(resolvePublicAssetUrl(`shells/rarity-${card.rarityId}.png`));
+    }
+    const generic = resolvePublicAssetUrl(`shells/${shellId}.png`);
+    if (!list.includes(generic)) {
+      list.push(generic);
+    }
+    return list;
+  }, [card.rarityId, shellId]);
+  const genericShellSrc = shellCandidates[shellCandidates.length - 1] ?? resolvePublicAssetUrl(`shells/${shellId}.png`);
   const [shellIndex, setShellIndex] = useState(0);
   const shellKey = `${card.rarityId ?? ''}|${shellId}`;
   useEffect(() => {
@@ -711,59 +724,66 @@ export function FutCard({
   }, [shellKey]);
   const activeShellSrc = shellCandidates[shellIndex];
 
-  const portraitCard = migrateEaCardPortrait(card);
   const isElectron = typeof window !== 'undefined' && Boolean(window.electronBridge);
-  const dynamicCandidateUrl =
-    portraitCard.specialImageIsDynamic === true
-      ? (getSpecialDynamicImageUrl(portraitCard) ??
-        (isHttpsAssetUrl(portraitCard.imageUrl) ? portraitCard.imageUrl : undefined))
-      : undefined;
-  const useEaPortraitProxy =
-    portraitCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
-    portraitCard.imageKind === 'PORTRAIT' &&
-    portraitCard.sourceImageUrl?.startsWith('https://ratings-images-prod.pulse.ea.com/FC27/');
   const portraitRevision = useSyncExternalStore(
     subscribeToPortraitCache,
     getPortraitCacheRevision,
     getPortraitCacheRevision,
   );
-  const primaryResolvedUrl = resolveCardImageUrl(
-    useEaPortraitProxy ? buildLazyCardImageUrl(card.id) : portraitCard.imageUrl,
-    portraitCard.sourceImageUrl,
-  );
-  const versionedPrimaryUrl =
-    primaryResolvedUrl &&
-    /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(
-      primaryResolvedUrl,
-    )
-      ? `${primaryResolvedUrl}?v=fc27&r=${portraitRevision}`
-      : primaryResolvedUrl;
+  const { portraitCard, versionedPrimaryUrl, portraitCandidates } = useMemo(() => {
+    const pCard = migrateEaCardPortrait(card);
+    const dynamicCandidateUrl =
+      pCard.specialImageIsDynamic === true
+        ? (getSpecialDynamicImageUrl(pCard) ??
+          (isHttpsAssetUrl(pCard.imageUrl) ? pCard.imageUrl : undefined))
+        : undefined;
+    const useEaPortraitProxy =
+      pCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
+      pCard.imageKind === 'PORTRAIT' &&
+      pCard.sourceImageUrl?.startsWith('https://ratings-images-prod.pulse.ea.com/FC27/');
+    const primaryResolvedUrl = resolveCardImageUrl(
+      useEaPortraitProxy ? buildLazyCardImageUrl(card.id) : pCard.imageUrl,
+      pCard.sourceImageUrl,
+    );
+    const versionedPrimary =
+      primaryResolvedUrl &&
+      /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(
+        primaryResolvedUrl,
+      )
+        ? `${primaryResolvedUrl}?v=fc27&r=${portraitRevision}`
+        : primaryResolvedUrl;
 
-  const portraitCandidates: Array<{ src: string; isDynamic: boolean }> = [];
-  const pushPortraitCandidate = (src: string | undefined, isDynamic: boolean) => {
-    if (!src) return;
-    if (!portraitCandidates.some((entry) => entry.src === src)) {
-      portraitCandidates.push({ src, isDynamic });
+    const candidates: Array<{ src: string; isDynamic: boolean }> = [];
+    const pushCandidate = (src: string | undefined, isDynamic: boolean) => {
+      if (!src) return;
+      if (!candidates.some((entry) => entry.src === src)) {
+        candidates.push({ src, isDynamic });
+      }
+    };
+
+    if (isElectron) {
+      pushCandidate(versionedPrimary, Boolean(dynamicCandidateUrl));
+    } else {
+      if (dynamicCandidateUrl) {
+        pushCandidate(dynamicCandidateUrl, true);
+      }
+      pushCandidate(versionedPrimary, Boolean(dynamicCandidateUrl) && versionedPrimary === dynamicCandidateUrl);
     }
-  };
 
-  if (isElectron) {
-    pushPortraitCandidate(versionedPrimaryUrl, Boolean(dynamicCandidateUrl));
-  } else {
-    if (dynamicCandidateUrl) {
-      pushPortraitCandidate(dynamicCandidateUrl, true);
+    if (isHttpsAssetUrl(pCard.sourceImageUrl)) {
+      pushCandidate(pCard.sourceImageUrl, false);
     }
-    pushPortraitCandidate(versionedPrimaryUrl, Boolean(dynamicCandidateUrl) && versionedPrimaryUrl === dynamicCandidateUrl);
-  }
-
-  if (isHttpsAssetUrl(portraitCard.sourceImageUrl)) {
-    pushPortraitCandidate(portraitCard.sourceImageUrl, false);
-  }
-  const baseEaId = isNumericAssetId(card.basePlayerId);
-  if (baseEaId) {
-    pushPortraitCandidate(buildEaPortraitUrl(baseEaId), false);
-    pushPortraitCandidate(buildEaOfficialAvatarUrl(baseEaId), false);
-  }
+    const baseEaId = isNumericAssetId(card.basePlayerId);
+    if (baseEaId) {
+      pushCandidate(buildEaPortraitUrl(baseEaId), false);
+      pushCandidate(buildEaOfficialAvatarUrl(baseEaId), false);
+    }
+    return {
+      portraitCard: pCard,
+      versionedPrimaryUrl: versionedPrimary,
+      portraitCandidates: candidates,
+    };
+  }, [card, isElectron, portraitRevision]);
 
   const [portraitIndex, setPortraitIndex] = useState(0);
   const portraitKey = `${card.id}|${versionedPrimaryUrl ?? ''}|${portraitRevision}`;
@@ -783,10 +803,11 @@ export function FutCard({
     leagueFallbackUrl,
     clubUrl,
     clubFallbackUrl,
-  } = resolveCardEmblemUrls(card);
+  } = useMemo(() => resolveCardEmblemUrls(card), [card]);
   const [primary = 'ST', ...alternates] = [...new Set(card.positions)];
   const displayedAlternates = primary === 'GK' ? [] : alternates.slice(0, 3);
-  const playStyles = getCardPlayStylesPlus(card);
+  const playStyles = useMemo(() => getCardPlayStylesPlus(card), [card]);
+  const cardStats = useMemo(() => getCardStats(card), [card]);
   const showStars = (card.skillMoves ?? 0) > 0 && (card.weakFoot ?? 0) > 0;
   const displayName = getShortPlayerName(card.name);
   const displayNameSize = Math.min(11.25, 137 / Math.max(1, displayName.length));
@@ -794,8 +815,9 @@ export function FutCard({
   const isBoard = size === 'board';
   const isPitch = size === 'pitch';
   const isDetail = size === 'preview' || size === 'modal';
+  const hasClickHandler = Boolean(onClick || onCardClick);
   const isClickable =
-    Boolean(onClick) &&
+    hasClickHandler &&
     ((isBoard && (visualState === 'available' || allowInspectClick)) || isPitch);
   const isBanned = isMini || (isBoard && visualState === 'banned');
   const owner = pickedBySide ?? (visualState === 'picked-red' ? 'RED' : visualState === 'picked-blue' ? 'BLUE' : undefined);
@@ -810,39 +832,77 @@ export function FutCard({
   const stateClasses = isBanned
     ? 'opacity-55 grayscale'
     : owner === 'RED'
-      ? 'opacity-75 drop-shadow-[0_0_10px_rgba(244,63,94,0.8)]'
+      ? 'opacity-75 fc-card--picked-red'
       : owner === 'BLUE'
-        ? 'opacity-75 drop-shadow-[0_0_10px_rgba(56,189,248,0.8)]'
+        ? 'opacity-75 fc-card--picked-blue'
         : isLocked
           ? 'opacity-45 grayscale-[60%]'
           : isSwapSelected
             ? 'fc-card--swap-selected z-30 scale-110'
             : hasHighlight
-              ? 'z-20 scale-110 drop-shadow-[0_0_16px_rgba(52,211,153,0.95)]'
+              ? 'fc-card--highlighted'
               : size === 'pitch' && !inPosition
                 ? 'opacity-85 grayscale-[35%]'
                 : '';
 
-  const appearance = {
-    '--fc-top': shellConfig.svgTopColor,
-    '--fc-mid': shellConfig.svgMidColor,
-    '--fc-bottom': shellConfig.svgBotColor,
-    '--fc-border': shellConfig.svgStrokeColor,
-    '--fc-name-size': `${displayNameSize}cqw`,
-    '--fc-shield-mask': resolveMaskUrl(activeShellSrc ?? genericShellSrc),
-  } as CSSProperties;
+  const appearance = useMemo(
+    () =>
+      ({
+        '--fc-top': shellConfig.svgTopColor,
+        '--fc-mid': shellConfig.svgMidColor,
+        '--fc-bottom': shellConfig.svgBotColor,
+        '--fc-border': shellConfig.svgStrokeColor,
+        '--fc-hover-glow': shellConfig.accentHoverGlow,
+        '--fc-name-size': `${displayNameSize}cqw`,
+        '--fc-shield-mask': resolveMaskUrl(activeShellSrc ?? genericShellSrc),
+      }) as CSSProperties,
+    [
+      activeShellSrc,
+      displayNameSize,
+      genericShellSrc,
+      shellConfig.accentHoverGlow,
+      shellConfig.svgBotColor,
+      shellConfig.svgMidColor,
+      shellConfig.svgStrokeColor,
+      shellConfig.svgTopColor,
+    ],
+  );
   const portrait = hasPortrait ? (
     <img
       src={resolvedPortraitSrc}
       alt={card.name}
       loading={isDetail ? 'eager' : 'lazy'}
       decoding="async"
+      draggable={false}
       referrerPolicy="no-referrer"
       onError={() => setPortraitIndex((idx) => idx + 1)}
     />
   ) : (
     <span className={`fc-card__initials ${shellConfig.nameText}`}>{getInitials(card.name)}</span>
   );
+
+  const handleClick = isClickable
+    ? () => {
+        onClick?.();
+        onCardClick?.(card);
+      }
+    : undefined;
+
+  const handleMouseEnter =
+    onMouseEnter || onCardMouseEnter
+      ? (event: React.MouseEvent<HTMLElement>) => {
+          onMouseEnter?.(event);
+          onCardMouseEnter?.(card, event);
+        }
+      : undefined;
+
+  const handleMouseLeave =
+    onMouseLeave || onCardMouseLeave
+      ? () => {
+          onMouseLeave?.();
+          onCardMouseLeave?.(card.id);
+        }
+      : undefined;
 
   return (
     <div
@@ -854,17 +914,17 @@ export function FutCard({
       aria-disabled={isBoard ? !isClickable : undefined}
       aria-label={isBoard ? `${card.name}, ${card.ovr}, ${getPositionLabel(primary)}` : undefined}
       title={disabledReason ?? (isPitch && !inPosition ? `${card.name} — Вне позиции (химия 0/3, 0 линков)` : card.name)}
-      onClick={isClickable ? onClick : undefined}
+      onClick={handleClick}
       onKeyDown={isClickable ? (event) => {
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault();
-          onClick?.();
+          handleClick?.();
         }
       } : undefined}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       style={appearance}
-      className={`fc-card ${stateClasses} ${isClickable ? `cursor-pointer hover:z-10 hover:-translate-y-0.5 ${shellConfig.accentHoverGlow}` : ''}`}
+      className={`fc-card ${stateClasses} ${isClickable ? 'fc-card--interactive' : ''}`}
     >
       <div className={`fc-card__face ${shellConfig.isLightSurface ? 'fc-card__face--light' : ''} ${card.cardType !== 'STANDARD' ? 'fc-card__face--special' : ''}`}>
         {hasFullRender ? (
@@ -878,6 +938,7 @@ export function FutCard({
                 alt=""
                 loading={isDetail ? 'eager' : 'lazy'}
                 decoding="async"
+                draggable={false}
                 onError={() => setShellIndex((idx) => idx + 1)}
               />
             ) : (
@@ -913,7 +974,7 @@ export function FutCard({
                     ? 'Источник не предоставил характеристики этой версии'
                     : undefined}
                 >
-                  {getCardStats(card).map(({ label, value }) => (
+                  {cardStats.map(({ label, value }) => (
                     <div key={label}>
                       <span className={shellConfig.statLblText}>{label}</span>
                       <strong className={shellConfig.statValText}>{value}</strong>
@@ -1000,4 +1061,4 @@ export function FutCard({
       )}
     </div>
   );
-}
+});
