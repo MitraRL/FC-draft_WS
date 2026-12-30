@@ -1,9 +1,16 @@
+@import '../styles/broadcastWebcams.css';
+
 /* ============================================================================
  * EA FC 27 Fantasy Draft — Formation Veto Broadcast Stage (100dvh, zero scroll)
+ * Uses exact shared DraftStage OBS webcam geometry (0.00px camera shift on start)
+ * and gives formation cards full viewport width below the top OBS webcam strip.
  * ============================================================================ */
 
 .veto-broadcast-root {
-  min-height: 100dvh;
+  width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
   background:
     radial-gradient(ellipse 46% 36% at 0% 0%, rgba(244, 63, 94, 0.15), transparent 68%),
     radial-gradient(ellipse 46% 36% at 100% 0%, rgba(56, 189, 248, 0.15), transparent 68%),
@@ -13,51 +20,106 @@
   font-variant-numeric: tabular-nums;
 }
 
-.veto-broadcast-root {
-  width: 100%;
-  height: 100dvh;
-  overflow: hidden;
-}
-
 .veto-broadcast-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
-  gap: 8px;
+  gap: var(--obs-shell-gap);
   height: 100%;
   min-height: 0;
-  padding: 6px 8px;
+  padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
 }
 
+@media (min-width: 1024px) {
+  .veto-broadcast-shell {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr);
+  }
+}
+
+/* ==================== TOP BAR (48px — 1:1 with DraftStage) ==================== */
+.veto-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: var(--obs-header-h);
+  padding: 4px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(12, 18, 34, 0.95);
+}
+
+@media (min-width: 1024px) {
+  .veto-topbar {
+    height: var(--obs-header-h);
+    min-height: var(--obs-header-h);
+    max-height: var(--obs-header-h);
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+}
+
+/* ==================== MAIN LAYOUT ==================== */
 .veto-main-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
-  gap: 10px;
+  gap: 8px;
   min-height: 0;
   height: 100%;
 }
 
+.veto-main-grid--webcams {
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: clamp(6px, 0.75dvh, 10px);
+}
+
+/* Верхняя полоса вебок: левый и правый слоты сидят ровно на --obs-side-col-w / --obs-webcam-h как в DraftStage */
+.veto-webcams-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--obs-grid-gap);
+  align-items: start;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.veto-webcams-center {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 @media (min-width: 1024px) {
-  .veto-main-grid--webcams {
-    grid-template-columns: clamp(236px, 20.5vw, 370px) minmax(0, 1fr) clamp(236px, 20.5vw, 370px);
+  .veto-webcams-row {
+    grid-template-columns: var(--obs-side-col-w) minmax(0, 1fr) var(--obs-side-col-w);
     align-items: stretch;
+  }
+
+  .veto-webcams-center {
+    grid-column: auto;
+    align-self: center;
+    padding-inline: 4px;
   }
 }
 
+/* Компактная рамка стороны: строго по контенту (вебка + строка игрока), без пустого растягивания вниз */
 .veto-side-col {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  height: fit-content;
   min-width: 0;
-  min-height: 0;
-  padding: 8px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  background: rgba(12, 18, 34, 0.72);
-  backdrop-filter: blur(18px);
+  padding: var(--obs-col-pad);
+  border-radius: 14px;
+  border: var(--obs-col-border) solid rgba(255, 255, 255, 0.085);
+  background: rgba(12, 18, 34, 0.92);
   container-type: inline-size;
-  transition: border-color 220ms ease, box-shadow 220ms ease, background-color 220ms ease;
+  transition: border-color 180ms ease-out, background-color 180ms ease-out;
 }
 
 .veto-side-col--red {
@@ -66,10 +128,10 @@
 
 .veto-side-col--red.veto-side-col--active {
   border-color: rgba(251, 113, 133, 0.82);
-  background: linear-gradient(180deg, rgba(244, 63, 94, 0.14) 0%, rgba(12, 18, 34, 0.86) 52%);
+  background: linear-gradient(180deg, rgba(244, 63, 94, 0.14) 0%, rgba(12, 18, 34, 0.9) 52%);
   box-shadow:
     0 0 0 1px rgba(251, 113, 133, 0.3),
-    0 0 28px -4px rgba(244, 63, 94, 0.34);
+    0 0 26px -4px rgba(244, 63, 94, 0.34);
 }
 
 .veto-side-col--blue {
@@ -78,46 +140,43 @@
 
 .veto-side-col--blue.veto-side-col--active {
   border-color: rgba(56, 189, 248, 0.82);
-  background: linear-gradient(180deg, rgba(56, 189, 248, 0.14) 0%, rgba(12, 18, 34, 0.86) 52%);
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.14) 0%, rgba(12, 18, 34, 0.9) 52%);
   box-shadow:
     0 0 0 1px rgba(56, 189, 248, 0.3),
-    0 0 28px -4px rgba(56, 189, 248, 0.34);
+    0 0 26px -4px rgba(56, 189, 248, 0.34);
 }
 
-.veto-webcam-frame {
-  position: relative;
-  width: 100%;
-  height: min(56.25cqw, 28dvh);
-  min-height: 140px;
-  max-height: 290px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  overflow: hidden;
-  background:
-    radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.035), transparent 70%),
-    #050811;
-  box-shadow: inset 0 0 26px rgba(0, 0, 0, 0.8);
+.veto-player-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(8, 12, 22, 0.92);
 }
 
+/* ==================== FULL-WIDTH FORMATION CARDS STAGE ==================== */
 .veto-center-stage {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: clamp(8px, 1.1dvh, 14px);
+  gap: clamp(6px, 0.9dvh, 12px);
   min-width: 0;
   min-height: 0;
   height: 100%;
-  padding: 4px clamp(4px, 0.8vw, 14px) 6px;
+  padding: 2px 2px 4px;
 }
 
 .veto-cards-rows {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: clamp(8px, 1.1dvh, 14px);
+  gap: clamp(6px, 0.9dvh, 12px);
   width: 100%;
-  max-width: 1740px;
+  max-width: 1860px;
   min-width: 0;
   flex: 1 1 0;
   min-height: 0;
@@ -128,18 +187,26 @@
   grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
   min-width: 0;
-  gap: clamp(10px, 0.8vw, 12px);
+  gap: clamp(8px, 0.75vw, 14px);
   width: 100%;
   flex: 1 1 0;
   min-height: 0;
 }
 
 .veto-cards-row--single {
-  max-height: min(69dvh, 590px);
+  max-height: min(78dvh, 620px);
+}
+
+.veto-main-grid--webcams .veto-cards-row--single {
+  max-height: min(62dvh, 610px);
 }
 
 .veto-cards-row--multi {
-  max-height: min(39.5dvh, 380px);
+  max-height: min(41dvh, 380px);
+}
+
+.veto-main-grid--webcams .veto-cards-row--multi {
+  max-height: none;
 }
 
 .veto-card {
@@ -150,23 +217,20 @@
   min-width: 0;
   min-height: 0;
   container-type: inline-size;
-  border-radius: 18px;
+  border-radius: 16px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: linear-gradient(180deg, rgba(16, 24, 44, 0.9) 0%, rgba(9, 14, 28, 0.94) 100%);
-  backdrop-filter: blur(18px);
-  padding: clamp(8px, 0.9dvh, 12px);
+  background: linear-gradient(180deg, rgba(16, 24, 44, 0.92) 0%, rgba(9, 14, 28, 0.96) 100%);
+  padding: clamp(6px, 0.8dvh, 11px) clamp(8px, 0.7vw, 12px);
   overflow: hidden;
   text-align: left;
   transition:
-    transform 180ms ease,
-    border-color 180ms ease,
-    box-shadow 180ms ease,
-    opacity 220ms ease,
-    filter 220ms ease;
+    transform 160ms ease-out,
+    border-color 160ms ease-out,
+    opacity 180ms ease-out;
 }
 
 .veto-cards-row--multi {
-  width: calc(100% - (100% + clamp(10px, 0.8vw, 12px)) / 5);
+  width: calc(100% - (100% + clamp(8px, 0.75vw, 14px)) / 5);
   align-self: center;
 }
 
@@ -175,30 +239,33 @@
 }
 
 .veto-cards-row--multi:has(> :nth-child(3):last-child) {
-  width: calc(100% - (100% + clamp(10px, 0.8vw, 12px)) / 4);
+  width: calc(100% - (100% + clamp(8px, 0.75vw, 14px)) / 4);
 }
 
 .veto-card-name {
-  font-size: clamp(12px, 9cqw, 24px);
+  font-size: clamp(13px, 8.5cqw, 24px);
+  line-height: 1.1;
   white-space: nowrap;
 }
 
 .veto-card-action > div {
-  padding-inline: 3px;
-  font-size: clamp(9px, 6cqw, 12px);
-  letter-spacing: 0;
+  padding-inline: 6px;
+  font-size: clamp(10px, 5.5cqw, 12px);
+  letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
-@container (max-width: 175px) {
+@container (max-width: 200px) {
   .veto-card-name + span {
     font-size: 9px;
-    padding-inline: 3px;
+    padding-inline: 4px;
     letter-spacing: 0;
   }
   .veto-card-action > div {
-    gap: 2px;
-    font-size: 9px;
+    gap: 3px;
+    padding-inline: 4px;
+    font-size: 9.5px;
+    letter-spacing: 0;
   }
 }
 
@@ -207,7 +274,7 @@
 }
 
 .veto-card--clickable-red:hover {
-  transform: translateY(-4px);
+  transform: translate3d(0, -4px, 0);
   border-color: rgba(251, 113, 133, 0.85);
   box-shadow:
     0 0 0 1px rgba(244, 63, 94, 0.45),
@@ -215,7 +282,7 @@
 }
 
 .veto-card--clickable-blue:hover {
-  transform: translateY(-4px);
+  transform: translate3d(0, -4px, 0);
   border-color: rgba(56, 189, 248, 0.85);
   box-shadow:
     0 0 0 1px rgba(56, 189, 248, 0.45),
@@ -231,7 +298,7 @@
   opacity: 0.56;
   filter: saturate(0.28) brightness(0.76);
   border-color: rgba(148, 163, 184, 0.18);
-  background: rgba(8, 12, 22, 0.78);
+  background: rgba(8, 12, 22, 0.82);
 }
 
 .veto-card--banned-red {
@@ -244,7 +311,7 @@
 
 .veto-card--winner {
   cursor: default;
-  transform: translateY(-4px);
+  transform: translate3d(0, -4px, 0);
   z-index: 10;
   border-color: rgba(52, 211, 153, 0.92);
   background: linear-gradient(180deg, rgba(16, 185, 129, 0.22) 0%, rgba(12, 20, 38, 0.96) 55%);
@@ -261,7 +328,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  margin: clamp(4px, 0.6dvh, 8px) 0;
+  margin: clamp(3px, 0.45dvh, 6px) 0;
   overflow: hidden;
 }
 

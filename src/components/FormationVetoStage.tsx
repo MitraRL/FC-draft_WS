@@ -21,20 +21,10 @@ import type { FormationId, FormationPreset, PlayerSide, Position } from '@shared
 import { getClientBuildId } from '@shared/buildInfo';
 import { soundEngine } from '../engine/soundEngine';
 import type { DraftSessionController } from '../hooks/useDraftSession';
+import { loadObsWebcamsFlag, saveObsWebcamsFlag } from '../utils/obsWebcams';
 import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
 import { getPositionLabel } from './FutCard';
 import './FormationVetoStage.css';
-
-const OBS_WEBCAMS_STORAGE_KEY = 'fc27_draft_obs_webcams';
-
-function loadObsWebcamsFlag(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.localStorage.getItem(OBS_WEBCAMS_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
 
 function getLineNodeStyle(position: Position): {
   fill: string;
@@ -229,11 +219,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
     soundEngine.playClick();
     setObsWebcams((prev) => {
       const next = !prev;
-      try {
-        window.localStorage.setItem(OBS_WEBCAMS_STORAGE_KEY, next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
+      saveObsWebcamsFlag(next);
       return next;
     });
   }, []);
@@ -318,86 +304,106 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
     const isRed = side === 'RED';
     const playerName = isRed ? redName : blueName;
     const isTurnActive = !isCompleted && activeSide === side;
-    const sideBans = veto.bans.filter((b) => b.by === side);
 
     return (
       <aside
+        data-veto-side-col={side}
         className={`veto-side-col ${isRed ? 'veto-side-col--red' : 'veto-side-col--blue'} ${
           isTurnActive ? 'veto-side-col--active' : ''
         }`}
       >
-        <div className="veto-webcam-frame">
-          <div className="absolute left-2.5 top-2 flex items-center gap-1.5 rounded-md border border-white/10 bg-slate-950/70 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-300">
-            <Video className="h-3 w-3 text-slate-400" />
-            OBS · {isRed ? 'Красный' : 'Синий'}
+        {/* Единый эталонный broadcast-блок OBS (0.00px сдвига при переходе на 1-й раунд DraftStage) */}
+        <div
+          className={`draft-webcam-block ${
+            isTurnActive
+              ? isRed
+                ? 'border-rose-400/75 shadow-[0_0_20px_rgba(244,63,94,0.28)]'
+                : 'border-sky-400/75 shadow-[0_0_20px_rgba(56,189,248,0.28)]'
+              : isRed
+                ? 'border-rose-400/30'
+                : 'border-sky-400/30'
+          }`}
+        >
+          <div className="draft-webcam-frame" data-veto-webcam={side}>
+            {/* Уголки-ориентиры для наложения камеры в OBS (1:1 как в DraftStage) */}
+            <span
+              className={`pointer-events-none absolute left-2.5 top-2.5 h-3 w-3 border-l-2 border-t-2 ${
+                isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+              }`}
+            />
+            <span
+              className={`pointer-events-none absolute right-2.5 top-2.5 h-3 w-3 border-r-2 border-t-2 ${
+                isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+              }`}
+            />
+            <span
+              className={`pointer-events-none absolute bottom-2.5 left-2.5 h-3 w-3 border-b-2 border-l-2 ${
+                isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+              }`}
+            />
+            <span
+              className={`pointer-events-none absolute bottom-2.5 right-2.5 h-3 w-3 border-b-2 border-r-2 ${
+                isRed ? 'border-rose-400/60' : 'border-sky-400/60'
+              }`}
+            />
+
+            <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
+              <Video className="h-6 w-6 opacity-40" />
+              <span className="mt-1 text-[10px] font-bold uppercase tracking-widest opacity-50">
+                OBS · {isRed ? 'КРАСНЫЙ' : 'СИНИЙ'} · 16:9
+              </span>
+            </div>
+
+            {isTurnActive && (
+              <div
+                className={`absolute right-2.5 top-2 rounded-md border px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ${
+                  isRed
+                    ? 'border-rose-400/70 bg-rose-500/30 text-rose-100'
+                    : 'border-sky-400/70 bg-sky-500/30 text-sky-100'
+                }`}
+              >
+                Банит схему
+              </div>
+            )}
           </div>
-          {isTurnActive && (
-            <div
-              className={`absolute right-2.5 top-2 rounded-md border px-2 py-0.5 text-[10px] font-black uppercase tracking-wider ${
+
+          <div className="veto-player-strip">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  isRed
+                    ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.9)]'
+                    : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
+                }`}
+              />
+              <span className={`shrink-0 text-[10px] font-bold uppercase tracking-wider ${isRed ? 'text-rose-300' : 'text-sky-300'}`}>
+                {isRed ? 'Красный' : 'Синий'}
+              </span>
+              <span className="truncate text-sm font-black text-white">{playerName}</span>
+            </div>
+            <span
+              className={`shrink-0 rounded-md border px-2 py-0.5 font-mono text-[11px] font-extrabold ${
                 isRed
-                  ? 'border-rose-400/70 bg-rose-500/30 text-rose-100'
-                  : 'border-sky-400/70 bg-sky-500/30 text-sky-100'
+                  ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+                  : 'border-sky-400/35 bg-sky-500/15 text-sky-200'
               }`}
             >
-              Банит схему
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2">
-          <div className="min-w-0">
-            <p className={`text-[10px] font-bold uppercase tracking-wider ${isRed ? 'text-rose-300' : 'text-sky-300'}`}>
-              {isRed ? 'Красный' : 'Синий'}
-            </p>
-            <p className="truncate text-sm font-black text-white">{playerName}</p>
+              {draft.players[side].budget} PTS
+            </span>
           </div>
-          <span
-            className={`shrink-0 rounded-lg border px-2 py-1 text-[11px] font-extrabold ${
-              isRed
-                ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
-                : 'border-sky-400/35 bg-sky-500/15 text-sky-200'
-            }`}
-          >
-            {draft.players[side].budget} PTS
-          </span>
-        </div>
-
-        <div className="flex flex-1 flex-col gap-2 rounded-xl border border-white/10 bg-slate-950/55 p-3">
-          <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
-            Забаненные схемы ({sideBans.length})
-          </p>
-          {sideBans.length === 0 ? (
-            <p className="text-xs text-slate-500">Пока нет банов</p>
-          ) : (
-            <div className="flex flex-wrap gap-1.5">
-              {sideBans.map((b) => (
-                <span
-                  key={b.formationId}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-bold line-through ${
-                    isRed
-                      ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
-                      : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                  }`}
-                >
-                  <X className="h-3 w-3 shrink-0" />
-                  {b.formationId}
-                </span>
-              ))}
-            </div>
-          )}
         </div>
       </aside>
     );
   };
 
   return (
-    <div className="veto-broadcast-root">
-      <div className="veto-broadcast-shell">
-        {/* ==================== ВЕРХНЯЯ BROADCAST-ШАПКА ==================== */}
-        <header className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-slate-950/85 px-3 py-1.5 backdrop-blur-xl">
+    <div className="veto-broadcast-root" data-obs-webcams={obsWebcams ? 'on' : 'off'}>
+      <div className={`veto-broadcast-shell ${obsWebcams ? 'veto-broadcast-shell--webcams' : ''}`}>
+        {/* ==================== ВЕРХНЯЯ BROADCAST-ШАПКА (ровно 48px на десктопе — как в DraftStage) ==================== */}
+        <header className="veto-topbar">
           {/* Левый блок: статус фазы + крупный бейдж хода / победителя */}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-xs font-extrabold uppercase tracking-wider text-slate-200">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.06] px-2 py-1 text-[11px] font-extrabold uppercase tracking-wider text-slate-200">
               <Shield className="h-3.5 w-3.5 text-amber-300" />
               БАН СХЕМ · ОСТАЛОСЬ {remainingCount} ИЗ {totalPool}
             </span>
@@ -405,29 +411,29 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
             {draft.settings.poolLabel && draft.settings.poolLabel !== 'Все лиги' && (
               <span
                 title={`Активный пул лиг: ${draft.settings.poolLabel}`}
-                className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-bold text-sky-100"
+                className="hidden max-w-[130px] shrink-0 truncate rounded-lg border border-sky-400/40 bg-sky-500/15 px-2 py-1 text-[11px] font-bold text-sky-100 2xl:inline-flex"
               >
-                Пул: {draft.settings.poolLabel}
+                {draft.settings.poolLabel}
               </span>
             )}
 
             {draft.settings.paceLabel && (
               <span
                 title={`Фильтр скорости полевых игроков: ${draft.settings.paceLabel} (не влияет на ВРТ)`}
-                className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11px] font-extrabold text-emerald-100"
+                className="hidden shrink-0 items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2 py-1 font-mono text-[11px] font-extrabold text-emerald-100 xl:inline-flex"
               >
                 {draft.settings.paceLabel}
               </span>
             )}
 
             {isCompleted && winnerId ? (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/75 bg-emerald-500/25 px-3 py-1 text-xs font-black uppercase tracking-wider text-emerald-100 shadow-[0_0_20px_-4px_rgba(16,185,129,0.55)]">
+              <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-400/75 bg-emerald-500/25 px-2.5 py-1 text-[11px] font-black uppercase tracking-wider text-emerald-100 shadow-[0_0_20px_-4px_rgba(16,185,129,0.55)]">
                 <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
                 ВЫБРАНА СХЕМА: {FORMATIONS[winnerId].name}
               </span>
             ) : (
               <span
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-black uppercase tracking-wider ${
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-black uppercase tracking-wider ${
                   activeSide === 'RED'
                     ? 'border-rose-400/75 bg-rose-500/25 text-rose-100 shadow-[0_0_18px_-4px_rgba(244,63,94,0.5)]'
                     : 'border-sky-400/75 bg-sky-500/25 text-sky-100 shadow-[0_0_18px_-4px_rgba(56,189,248,0.5)]'
@@ -439,20 +445,20 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
             )}
 
             {isMyTurnOnline && (
-              <span className="rounded-lg border border-amber-300/60 bg-amber-500/20 px-2 py-1 text-[11px] font-black uppercase tracking-wider text-amber-100">
+              <span className="shrink-0 rounded-lg border border-amber-300/60 bg-amber-500/20 px-2 py-1 text-[11px] font-black uppercase tracking-wider text-amber-100">
                 ТВОЙ ХОД
               </span>
             )}
 
             {session.isWatchSpectator && (
-              <span className="inline-flex items-center gap-1 rounded-lg border border-violet-400/45 bg-violet-500/20 px-2.5 py-1 text-[11px] font-extrabold uppercase tracking-wider text-violet-100">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-violet-400/45 bg-violet-500/20 px-2 py-1 text-[11px] font-extrabold uppercase tracking-wider text-violet-100">
                 <Eye className="h-3.5 w-3.5" />
                 НАБЛЮДАТЕЛЬ · LIVE · {session.spectatorCount}
               </span>
             )}
 
             {!session.isWatchSpectator && session.isSpectatorNow && (
-              <span className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-bold text-amber-100">
+              <span className="shrink-0 rounded-lg border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-100">
                 Управление у ведущего (просмотр)
               </span>
             )}
@@ -460,7 +466,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
 
           {/* Центр: компактная лента шагов вето */}
           <div
-            className="flex items-center justify-center gap-1.5"
+            className="flex shrink-0 items-center justify-center gap-1.5"
             aria-label="Очерёдность банов схем"
           >
             {vetoSteps.map((step) => {
@@ -485,32 +491,32 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                       ? `Бан #${step.index + 1} (${isRed ? redName : blueName}): ${step.bannedFormationId}`
                       : `Бан #${step.index + 1}: ${isRed ? redName : blueName}`
                   }
-                  className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs font-black transition ${stepStyle}`}
+                  className={`flex h-7 w-7 items-center justify-center rounded-lg border text-xs font-black transition xl:h-8 xl:w-8 ${stepStyle}`}
                 >
-                  <X className="h-4 w-4" strokeWidth={2.8} />
+                  <X className="h-3.5 w-3.5 xl:h-4 xl:w-4" strokeWidth={2.8} />
                 </div>
               );
             })}
             <div
               title={winnerId ? `Выбрана схема: ${winnerId}` : 'Финальная схема матча'}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+              className={`flex h-7 w-7 items-center justify-center rounded-lg border transition xl:h-8 xl:w-8 ${
                 isCompleted
                   ? 'scale-110 border-emerald-300 bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(16,185,129,0.75)]'
                   : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200'
               }`}
             >
-              <Check className="h-4 w-4" strokeWidth={2.8} />
+              <Check className="h-3.5 w-3.5 xl:h-4 xl:w-4" strokeWidth={2.8} />
             </div>
           </div>
 
           {/* Правый блок: кнопки управления хоста */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             {session.isHost && session.appMode === 'ONLINE' && (
               <div className="inline-flex rounded-lg border border-white/10 bg-slate-900/90 p-0.5 text-[11px] font-bold">
                 <button
                   type="button"
                   onClick={() => void session.setControlMode('PLAYERS')}
-                  className={`rounded-md px-2 py-1 transition ${
+                  className={`rounded-md px-2 py-0.5 transition ${
                     draft.controlMode === 'PLAYERS'
                       ? 'bg-sky-500/30 text-sky-100'
                       : 'text-slate-400 hover:text-white'
@@ -521,7 +527,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                 <button
                   type="button"
                   onClick={() => void session.setControlMode('HOST_ONLY')}
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition ${
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
                     draft.controlMode === 'HOST_ONLY'
                       ? 'bg-amber-500/30 text-amber-100'
                       : 'text-slate-400 hover:text-white'
@@ -537,7 +543,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               type="button"
               onClick={handleToggleObsWebcams}
               title="Показать / скрыть рамки вебок (OBS)"
-              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-bold transition ${
                 obsWebcams
                   ? 'border-emerald-400/50 bg-emerald-500/20 text-emerald-100'
                   : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
@@ -551,10 +557,10 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               type="button"
               onClick={handleToggleMute}
               title="Вкл/выкл звук (M)"
-              className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+              className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/5 p-1 text-slate-300 transition hover:bg-white/10 hover:text-white"
               aria-label={isMuted ? 'Включить звук' : 'Выключить звук'}
             >
-              {isMuted ? <VolumeX className="h-4 w-4 text-rose-300" /> : <Volume2 className="h-4 w-4" />}
+              {isMuted ? <VolumeX className="h-3.5 w-3.5 text-rose-300" /> : <Volume2 className="h-3.5 w-3.5" />}
             </button>
 
             {session.isHost && (
@@ -563,7 +569,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                 disabled={!canUndoNow}
                 onClick={() => void session.dispatchDraftAction({ type: 'UNDO' })}
                 title="Отменить последний бан схемы (Ctrl+Z)"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-bold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
+                className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1 text-[11px] font-bold text-slate-200 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-35"
               >
                 <Undo2 className="h-3.5 w-3.5" />
                 Undo
@@ -590,7 +596,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               <button
                 type="button"
                 onClick={() => void handleCopyWatchLink()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-violet-400/40 bg-violet-500/15 px-2.5 py-1.5 text-xs font-bold text-violet-100 transition hover:bg-violet-500/25"
+                className="inline-flex items-center gap-1 rounded-lg border border-violet-400/40 bg-violet-500/15 px-2 py-1 text-[11px] font-bold text-violet-100 transition hover:bg-violet-500/25"
               >
                 {copiedWatchLink ? (
                   <>
@@ -600,7 +606,8 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                 ) : (
                   <>
                     <Eye className="h-3.5 w-3.5" />
-                    {session.spectatorCount} · Ссылка зрителям
+                    <span className="hidden 2xl:inline">{session.spectatorCount} · Ссылка зрителям</span>
+                    <span className="2xl:hidden">{session.spectatorCount} · Зрителям</span>
                     <Copy className="h-3 w-3 opacity-80" />
                   </>
                 )}
@@ -611,7 +618,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               <button
                 type="button"
                 onClick={() => void session.returnToLobby()}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500/20"
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[11px] font-bold text-rose-200 transition hover:bg-rose-500/20"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 {session.appMode === 'ONLINE' ? 'В лобби' : 'В меню'}
@@ -622,37 +629,109 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
 
         {/* ==================== ОСНОВНАЯ ЗОНА ВЕТО (100dvh, БЕЗ СКРОЛЛА) ==================== */}
         <main className={`veto-main-grid ${obsWebcams ? 'veto-main-grid--webcams' : ''}`}>
-          {obsWebcams && renderSideWebcamColumn('RED')}
+          {/* Верхняя полоса вебок OBS в точных координатах DraftStage (0.00px сдвига) */}
+          {obsWebcams && (
+            <div className="veto-webcams-row">
+              {renderSideWebcamColumn('RED')}
 
-          <section className="veto-center-stage">
-            {/* Компактная полоса сторон или баннер победившей схемы */}
-            {isCompleted && winnerId ? (
-              <div className="flex w-full max-w-3xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-400/55 bg-emerald-500/15 px-4 py-2.5 backdrop-blur-xl">
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-black text-emerald-100">
-                    Схема матча определена: <span className="text-white">{FORMATIONS[winnerId].name}</span>
-                  </p>
-                  <p className="text-xs text-emerald-200/80">
-                    Готовим Раунд 1 и 11 позиций состава под {FORMATIONS[winnerId].name}…
-                  </p>
-                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-900/80">
-                    <div className="veto-winner-progress h-full w-full rounded-full bg-gradient-to-r from-emerald-400 to-sky-400" />
+              <div className="veto-webcams-center">
+                {isCompleted && winnerId ? (
+                  <div className="flex w-full flex-col gap-2.5 rounded-2xl border border-emerald-400/55 bg-emerald-500/15 px-4 py-3 text-center">
+                    <div>
+                      <p className="text-sm font-black text-emerald-100 xl:text-base">
+                        Схема матча: <span className="text-white">{FORMATIONS[winnerId].name}</span>
+                      </p>
+                      <p className="mt-0.5 text-xs text-emerald-200/80">
+                        Готовим Раунд 1 и 11 позиций под {FORMATIONS[winnerId].name}…
+                      </p>
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-900/80">
+                        <div className="veto-winner-progress h-full w-full rounded-full bg-gradient-to-r from-emerald-400 to-sky-400" />
+                      </div>
+                    </div>
+                    {session.isHost && (
+                      <button
+                        type="button"
+                        onClick={() => void session.dispatchDraftAction({ type: 'START_DRAFT_AFTER_VETO' })}
+                        className="mx-auto inline-flex shrink-0 items-center gap-2 rounded-xl bg-emerald-400 px-4 py-2 text-xs font-black text-slate-950 shadow-lg transition hover:bg-emerald-300"
+                      >
+                        <Play className="h-4 w-4" />
+                        Начать драфт сейчас
+                      </button>
+                    )}
                   </div>
-                </div>
-                {session.isHost && (
-                  <button
-                    type="button"
-                    onClick={() => void session.dispatchDraftAction({ type: 'START_DRAFT_AFTER_VETO' })}
-                    className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-emerald-400 px-4 py-2 text-xs font-black text-slate-950 shadow-lg transition hover:bg-emerald-300"
+                ) : (
+                  <div className="flex w-full flex-col items-center gap-2 rounded-2xl border border-white/10 bg-slate-950/75 px-4 py-3 text-center">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-black uppercase tracking-wider ${
+                        activeSide === 'RED'
+                          ? 'border-rose-400/70 bg-rose-500/20 text-rose-100'
+                          : 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                      }`}
+                    >
+                      <Ban className="h-3.5 w-3.5" />
+                      Ход: {activeSide === 'RED' ? redName : blueName}
+                    </span>
+                    <p className="text-xs font-semibold leading-snug text-slate-300">
+                      По очереди забаньте по схеме — последняя оставшаяся станет схемой матча
+                    </p>
+                    <span className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Таймеры драфта на паузе
+                    </span>
+                  </div>
+                )}
+
+                <BuildMismatchBanner
+                  isBuildMismatch={session.isBuildMismatch}
+                  hostBuildId={session.hostBuildId}
+                  clientBuildId={session.clientBuildId ?? getClientBuildId()}
+                  compact
+                />
+
+                {session.errorMessage && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100"
                   >
-                    <Play className="h-4 w-4" />
-                    Начать драфт сейчас
-                  </button>
+                    <span>{session.errorMessage}</span>
+                    <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+                    <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+                  </div>
                 )}
               </div>
-            ) : (
-              !obsWebcams && (
-                <div className="flex w-full max-w-4xl items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-950/65 px-4 py-2 backdrop-blur-xl">
+
+              {renderSideWebcamColumn('BLUE')}
+            </div>
+          )}
+
+          <section className="veto-center-stage">
+            {/* Компактная полоса сторон или баннер победившей схемы (только когда Вебки выключены) */}
+            {!obsWebcams && (
+              isCompleted && winnerId ? (
+                <div className="flex w-full max-w-3xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-400/55 bg-emerald-500/15 px-4 py-2">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-black text-emerald-100">
+                      Схема матча определена: <span className="text-white">{FORMATIONS[winnerId].name}</span>
+                    </p>
+                    <p className="text-xs text-emerald-200/80">
+                      Готовим Раунд 1 и 11 позиций состава под {FORMATIONS[winnerId].name}…
+                    </p>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-900/80">
+                      <div className="veto-winner-progress h-full w-full rounded-full bg-gradient-to-r from-emerald-400 to-sky-400" />
+                    </div>
+                  </div>
+                  {session.isHost && (
+                    <button
+                      type="button"
+                      onClick={() => void session.dispatchDraftAction({ type: 'START_DRAFT_AFTER_VETO' })}
+                      className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-emerald-400 px-4 py-2 text-xs font-black text-slate-950 shadow-lg transition hover:bg-emerald-300"
+                    >
+                      <Play className="h-4 w-4" />
+                      Начать драфт сейчас
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex w-full max-w-5xl items-center justify-between gap-3 rounded-2xl border border-white/10 bg-slate-950/75 px-4 py-1.5">
                   <div
                     className={`flex items-center gap-2 rounded-xl border px-3 py-1 transition ${
                       activeSide === 'RED'
@@ -688,22 +767,26 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               )
             )}
 
-            <BuildMismatchBanner
-              isBuildMismatch={session.isBuildMismatch}
-              hostBuildId={session.hostBuildId}
-              clientBuildId={session.clientBuildId ?? getClientBuildId()}
-              compact
-            />
+            {!obsWebcams && (
+              <>
+                <BuildMismatchBanner
+                  isBuildMismatch={session.isBuildMismatch}
+                  hostBuildId={session.hostBuildId}
+                  clientBuildId={session.clientBuildId ?? getClientBuildId()}
+                  compact
+                />
 
-            {session.errorMessage && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100"
-              >
-                <span>{session.errorMessage}</span>
-                <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
-                <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
-              </div>
+                {session.errorMessage && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100"
+                  >
+                    <span>{session.errorMessage}</span>
+                    <CopyStatusButton getShortStatusSummary={session.getShortStatusSummary} compact />
+                    <CopyDiagnosticsButton getDiagnosticsReport={session.getDiagnosticsReport} compact />
+                  </div>
+                )}
+              </>
             )}
             {/* Сетка карточек схем */}
             <div className="veto-cards-rows">
@@ -780,13 +863,8 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
                           )}
                         </div>
 
-                        {/* Сводка линий */}
-                        <p className="shrink-0 truncate text-center text-[11px] font-semibold text-slate-300">
-                          {summary.compactSummary}
-                        </p>
-
                         {/* Статус / кнопка действия внизу карточки */}
-                        <div className="veto-card-action mt-2 shrink-0">
+                        <div className="veto-card-action mt-1.5 shrink-0">
                           {isWinner ? (
                             <div className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-300/70 bg-emerald-400/25 px-2.5 py-1.5 text-xs font-black uppercase tracking-wider text-emerald-100">
                               <Check className="h-4 w-4 text-emerald-300" strokeWidth={3} />
@@ -827,8 +905,6 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
               ))}
             </div>
           </section>
-
-          {obsWebcams && renderSideWebcamColumn('BLUE')}
         </main>
       </div>
     </div>

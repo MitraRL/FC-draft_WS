@@ -482,6 +482,11 @@ describe('Предматчевая фаза «Бан схем (Вето)» (form
     expect(spectatorMidHtml).toContain('БАН · СИНИЙ #2');
     // Все кнопки карточек для наблюдателя отключены (read-only)
     expect(spectatorMidHtml).not.toContain('ЗАБАНИТЬ');
+    // Логи «Забаненные схемы» / «Пока нет банов» и строка сводки позиций над кнопкой полностью удалены
+    expect(spectatorMidHtml).not.toContain('Забаненные схемы');
+    expect(spectatorMidHtml).not.toContain('Пока нет банов');
+    expect(spectatorMidHtml).not.toContain('GK+2CB ·');
+    expect(spectatorMidHtml).not.toContain('GK+3CB ·');
 
     // Завершаем вето (ещё 2 бана) и проверяем рендер победителя у наблюдателя
     state = applyDraftAction(
