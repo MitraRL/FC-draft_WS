@@ -1,6 +1,7 @@
 # Зависимости и сборки
 node_modules/
 relay-server/node_modules/
+relay-server/.cache/
 dist/
 dist-web/
 dist-electron/

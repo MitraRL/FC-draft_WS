@@ -8,3 +8,4 @@ build:
   skip: false
 run:
   containerPort: 80
+  persistenceMount: /data

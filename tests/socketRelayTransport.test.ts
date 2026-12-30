@@ -394,13 +394,31 @@ describe('Собственный релей-сервер Socket.IO (relay-server
       await waitFor(() => guestSnap?.draft?.formationVeto?.currentTurnSide === 'BLUE', 4000, 'veto turn BLUE 1');
 
       guestTransport.sendPlayerAction({ type: 'BAN_FORMATION', formationId: vetoPool[1]! });
-      await waitFor(() => draftState?.formationVeto?.bans.length === 2, 4000, 'veto ban 2');
+      await waitFor(
+        () =>
+          draftState?.formationVeto?.bans.length === 2 &&
+          guestSnap?.draft?.formationVeto?.bans.length === 2,
+        4000,
+        'veto ban 2',
+      );
 
       hostBanVeto(vetoPool[2]!);
-      await waitFor(() => guestSnap?.draft?.formationVeto?.currentTurnSide === 'BLUE', 4000, 'veto turn BLUE 2');
+      await waitFor(
+        () =>
+          guestSnap?.draft?.formationVeto?.bans.length === 3 &&
+          guestSnap?.draft?.formationVeto?.currentTurnSide === 'BLUE',
+        4000,
+        'veto turn BLUE 2',
+      );
 
       guestTransport.sendPlayerAction({ type: 'BAN_FORMATION', formationId: vetoPool[3]! });
-      await waitFor(() => Boolean(draftState?.formationVeto?.selectedFormationId), 4000, 'veto winner selected');
+      await waitFor(
+        () =>
+          Boolean(draftState?.formationVeto?.selectedFormationId) &&
+          Boolean(guestSnap?.draft?.formationVeto?.selectedFormationId),
+        4000,
+        'veto winner selected',
+      );
       expect(draftState?.formationVeto?.selectedFormationId).toBe(vetoPool[4]);
 
       // 6. Переход в Раунд 1

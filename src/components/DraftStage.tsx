@@ -59,7 +59,8 @@ import type { DraftSessionController } from '../hooks/useDraftSession';
 import { loadObsWebcamsFlag, saveObsWebcamsFlag } from '../utils/obsWebcams';
 import { CardHoverTooltip } from './CardHoverTooltip';
 import { EventTape } from './EventTape';
-import { FutCard, getPositionLabel, type FutCardVisualState } from './FutCard';
+import { FutCard, getPositionLabel, resolveCardEmblemUrls, type FutCardVisualState } from './FutCard';
+import { preloadRoundCardEmblems } from '../utils/imageResolver';
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
 import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
@@ -693,6 +694,13 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     const nextMuted = soundEngine.toggleMute();
     setIsMuted(nextMuted);
   }, []);
+
+  // Фоновый прогрев уникальных логотипов клубов, лиг и флагов наций текущего раунда
+  useEffect(() => {
+    if (currentRound?.cards?.length) {
+      preloadRoundCardEmblems(currentRound.cards, resolveCardEmblemUrls);
+    }
+  }, [draft.currentRoundIndex, currentRound?.cards?.length]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

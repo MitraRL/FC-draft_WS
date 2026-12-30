@@ -1,23 +1,27 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { Ban, Check, Coins, Lock, Sparkles } from 'lucide-react';
-import { buildRelayImageProxyUrl, resolveWebImageProxyBase } from '@shared/imageProxy';
 import { getLeagueBadgeKey, getPublicLeagueBadgeUrl, migrateLeagueBadge } from '@shared/leagueBadges';
-import { getSpecialDynamicImageUrl, supportsSpecialCardDetails } from '@shared/specialCardDetails';
+import { supportsSpecialCardDetails } from '@shared/specialCardDetails';
 import {
-  buildEaOfficialAvatarUrl,
-  buildEaPortraitUrl,
   buildFutDbAssetProxyUrl,
   buildFutwizClubBadgeUrl,
-  buildFutwizFaceUrl,
   buildFutwizLeagueLogoUrl,
   buildFutwizNationFlagUrl,
-  buildLazyCardImageUrl,
   estimateFaceStats,
-  migrateEaCardPortrait,
   resolveCardShellId,
   resolveKnownClubId,
   resolveKnownNationId,
 } from '@shared/tierEngine';
+import {
+  clearResolvedImageCaches,
+  forgetResolvedPortrait,
+  forgetResolvedUrl,
+  rememberResolvedPortrait,
+  rememberResolvedUrl,
+  resolveEmblemCandidateUrls,
+  resolvePortraitCandidateList,
+  type PortraitCandidate,
+} from '../utils/imageResolver';
 import type {
   CardFaceStats,
   CardShellId,
@@ -44,6 +48,7 @@ function getPortraitCacheRevision(): number {
 }
 
 export function refreshCardPortraits(): void {
+  clearResolvedImageCaches();
   portraitCacheRevision++;
   portraitCacheListeners.forEach((listener) => listener());
 }
@@ -618,29 +623,11 @@ function Fc27HeroCrest({
 
 const DIRECT_CDN_STALL_TIMEOUT_MS = 4500;
 
-export interface PortraitCandidate {
-  src: string;
-  isDynamic: boolean;
-  /** Прямой запрос к game-assets.fut.gg с защитой от «тихого» зависания TCP/Cloudflare */
-  stallGuard?: boolean;
-}
-
-function isFutggImageUrl(url: string | undefined): boolean {
-  if (!url || !/^https:\/\//i.test(url)) return false;
-  try {
-    return new URL(url).hostname.toLowerCase() === 'game-assets.fut.gg';
-  } catch {
-    return false;
-  }
-}
+export type { PortraitCandidate };
 
 /**
- * Формирует детерминированную конечную (без бесконечных циклов) цепочку кандидатов портрета игрока:
- * 1) Основной портрет напрямую (`referrerPolicy="no-referrer"`).
- * 2) В вебе — тот же URL через безопасный прокси релея (`/api/img?u=...`).
- * 3) Базовый студийный headshot (EA FC27 → прокси, студийный спецпортрет для EA-403 Героев/Кумиров → прокси,
- *    FutWiz face → прокси, EA FC25 → прокси) с автоматическим снятием `isDynamic`.
- * 4) Если исчерпаны все шаги — компонент рендерит стилизованный SVG-силуэт игрока.
+ * Формирует детерминированную конечную (без бесконечных циклов) цепочку кандидатов портрета игрока
+ * через общий резолвер `src/utils/imageResolver.ts` с глобальным кэшем `resolvedUrlCache`.
  */
 export function buildCardPortraitCandidates(
   card: DraftCard,
@@ -652,111 +639,33 @@ export function buildCardPortraitCandidates(
 ): {
   portraitCard: DraftCard;
   versionedPrimaryUrl: string | undefined;
+  cacheKeys: string[];
   portraitCandidates: PortraitCandidate[];
 } {
-  const isElectron =
-    options.isElectron ?? (typeof window !== 'undefined' && Boolean(window.electronBridge));
-  const portraitRevision = options.portraitRevision ?? 0;
-  const proxyBase = isElectron
-    ? null
-    : options.proxyBase !== undefined
-      ? options.proxyBase
-      : resolveWebImageProxyBase();
-
-  const pCard = migrateEaCardPortrait(card);
-  const specialPortraitUrl = getSpecialDynamicImageUrl(pCard);
-  const dynamicCandidateUrl =
-    pCard.specialImageIsDynamic === true
-      ? (specialPortraitUrl ?? (isHttpsAssetUrl(pCard.imageUrl) ? pCard.imageUrl : undefined))
-      : undefined;
-  // Студийный портрет из FUT.GG для базовых Кумиров/Героев (выручает, если EA Pulse отдаёт 403, как у Kolo Touré 86)
-  const staticSpecialPortraitUrl =
-    pCard.specialImageIsDynamic !== true ? specialPortraitUrl : undefined;
-
-  const useEaPortraitProxy =
-    pCard.imageUrl?.startsWith('/api/futdb/player-image/') &&
-    pCard.imageKind === 'PORTRAIT' &&
-    pCard.sourceImageUrl?.startsWith('https://ratings-images-prod.pulse.ea.com/FC27/');
-  const primaryResolvedUrl = resolveCardImageUrl(
-    useEaPortraitProxy ? buildLazyCardImageUrl(card.id) : pCard.imageUrl,
-    pCard.sourceImageUrl,
-  );
-  const versionedPrimary =
-    primaryResolvedUrl &&
-    /^(?:fc-card:\/\/(?:image|futdb-player)\/|\/api\/(?:card-image|futdb\/player-image)\/)/.test(
-      primaryResolvedUrl,
-    )
-      ? `${primaryResolvedUrl}?v=fc27&r=${portraitRevision}`
-      : primaryResolvedUrl;
-
-  const candidates: PortraitCandidate[] = [];
-  const pushCandidate = (src: string | undefined, isDynamic: boolean, stallGuard = false) => {
-    if (!src) return;
-    if (!candidates.some((entry) => entry.src === src)) {
-      candidates.push(stallGuard ? { src, isDynamic, stallGuard: true } : { src, isDynamic });
-    }
-  };
-  const pushWithWebProxy = (src: string | undefined, isDynamic: boolean) => {
-    if (!src) return;
-    const proxied = buildRelayImageProxyUrl(src, proxyBase);
-    pushCandidate(src, isDynamic, !isElectron && isFutggImageUrl(src));
-    if (proxied) {
-      pushCandidate(proxied, isDynamic, false);
-    }
-  };
-
-  if (isElectron) {
-    pushCandidate(versionedPrimary, Boolean(dynamicCandidateUrl));
-  } else if (dynamicCandidateUrl) {
-    // Шаг 1 + Шаг 2: основной динамический портрет напрямую → через /api/img?u=...
-    pushWithWebProxy(dynamicCandidateUrl, true);
-    if (versionedPrimary && versionedPrimary !== dynamicCandidateUrl) {
-      pushWithWebProxy(versionedPrimary, false);
-    }
-  } else {
-    // Шаг 1 + Шаг 2 для нединамических карт (золото, базовые Кумиры/Герои)
-    pushWithWebProxy(versionedPrimary, false);
-  }
-
-  // Шаг 3: базовый headshot игрока (с прямым URL и при необходимости через /api/img?u=...)
-  if (isHttpsAssetUrl(pCard.sourceImageUrl)) {
-    pushWithWebProxy(pCard.sourceImageUrl, false);
-  }
-  const baseEaId = isNumericAssetId(card.basePlayerId);
-  if (baseEaId) {
-    pushWithWebProxy(buildEaPortraitUrl(baseEaId), false);
-  }
-  if (staticSpecialPortraitUrl) {
-    pushWithWebProxy(staticSpecialPortraitUrl, false);
-  }
-  if (baseEaId) {
-    pushWithWebProxy(buildFutwizFaceUrl(baseEaId), false);
-    pushWithWebProxy(buildEaOfficialAvatarUrl(baseEaId), false);
-  }
-
-  return {
-    portraitCard: pCard,
-    versionedPrimaryUrl: versionedPrimary,
-    portraitCandidates: candidates,
-  };
+  return resolvePortraitCandidateList(card, resolveCardImageUrl, options);
 }
 
-const Emblem = memo(function Emblem({ src, fallbackSrc, label, abbreviation, league = false }: {
-  src?: string; fallbackSrc?: string; label: string; abbreviation?: string; league?: boolean;
+const Emblem = memo(function Emblem({
+  src,
+  fallbackSrc,
+  label,
+  abbreviation,
+  league = false,
+  eager = false,
+  highPriority = false,
+}: {
+  src?: string;
+  fallbackSrc?: string;
+  label: string;
+  abbreviation?: string;
+  league?: boolean;
+  eager?: boolean;
+  highPriority?: boolean;
 }) {
-  const candidates = useMemo(() => {
-    const proxyBase = resolveWebImageProxyBase();
-    const list: string[] = [];
-    const pushWithProxy = (url: string | undefined) => {
-      if (!url) return;
-      if (!list.includes(url)) list.push(url);
-      const proxied = buildRelayImageProxyUrl(url, proxyBase);
-      if (proxied && !list.includes(proxied)) list.push(proxied);
-    };
-    pushWithProxy(src);
-    pushWithProxy(fallbackSrc);
-    return list;
-  }, [src, fallbackSrc]);
+  const { cacheKeys, candidates } = useMemo(
+    () => resolveEmblemCandidateUrls(src, fallbackSrc),
+    [src, fallbackSrc],
+  );
 
   const [candidateIndex, setCandidateIndex] = useState(0);
   const keySignature = `${src ?? ''}|${fallbackSrc ?? ''}`;
@@ -772,11 +681,19 @@ const Emblem = memo(function Emblem({ src, fallbackSrc, label, abbreviation, lea
         src={activeSrc}
         alt={label}
         title={label}
-        loading="lazy"
+        loading={eager ? 'eager' : 'lazy'}
         decoding="async"
         draggable={false}
         referrerPolicy="no-referrer"
-        onError={() => setCandidateIndex((idx) => idx + 1)}
+        fetchPriority={highPriority ? 'high' : undefined}
+        onLoad={() => {
+          rememberResolvedUrl(cacheKeys, activeSrc);
+        }}
+        onError={() => {
+          const failedIdx = candidateIndex;
+          forgetResolvedUrl(cacheKeys, activeSrc);
+          setCandidateIndex((idx) => (idx === failedIdx ? idx + 1 : idx));
+        }}
       />
     );
   }
@@ -867,7 +784,7 @@ export const FutCard = memo(function FutCard({
     getPortraitCacheRevision,
     getPortraitCacheRevision,
   );
-  const { portraitCard, versionedPrimaryUrl, portraitCandidates } = useMemo(
+  const { portraitCard, versionedPrimaryUrl, cacheKeys: portraitCacheKeys, portraitCandidates } = useMemo(
     () => buildCardPortraitCandidates(card, { isElectron, portraitRevision }),
     [card, isElectron, portraitRevision],
   );
@@ -996,13 +913,19 @@ export const FutCard = memo(function FutCard({
       decoding="async"
       draggable={false}
       referrerPolicy="no-referrer"
+      fetchPriority={isDetail ? 'high' : undefined}
       onLoad={() => {
-        if (resolvedPortraitSrc) {
+        if (resolvedPortraitSrc && activePortrait) {
           portraitLoadedSrcRef.current = resolvedPortraitSrc;
+          rememberResolvedPortrait(portraitCacheKeys, {
+            src: activePortrait.src,
+            isDynamic: activePortrait.isDynamic,
+          });
         }
       }}
       onError={() => {
         const failedIdx = portraitIndex;
+        forgetResolvedPortrait(portraitCacheKeys, resolvedPortraitSrc);
         setPortraitIndex((idx) => (idx === failedIdx ? idx + 1 : idx));
       }}
     />
@@ -1083,6 +1006,7 @@ export const FutCard = memo(function FutCard({
                 decoding="async"
                 draggable={false}
                 referrerPolicy="no-referrer"
+                fetchPriority={isDetail ? 'high' : undefined}
                 onError={() => setShellIndex((idx) => idx + 1)}
               />
             ) : (
@@ -1126,14 +1050,34 @@ export const FutCard = memo(function FutCard({
                   ))}
                 </div>
                 <div className="fc-card__emblems">
-                  <Emblem src={nationUrl} fallbackSrc={nationFallbackUrl} label={card.nationName} abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined} />
-                  <Emblem src={leagueUrl} fallbackSrc={leagueFallbackUrl} label={card.leagueName} league />
+                  <Emblem
+                    src={nationUrl}
+                    fallbackSrc={nationFallbackUrl}
+                    label={card.nationName}
+                    abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined}
+                    eager={isBoard || isDetail}
+                    highPriority={isDetail}
+                  />
+                  <Emblem
+                    src={leagueUrl}
+                    fallbackSrc={leagueFallbackUrl}
+                    label={card.leagueName}
+                    league
+                    eager={isBoard || isDetail}
+                    highPriority={isDetail}
+                  />
                   {card.cardType === 'ICON' ? (
                     <Fc27IconCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
                   ) : card.cardType === 'HERO' ? (
                     <Fc27HeroCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
                   ) : (
-                    <Emblem src={clubUrl} fallbackSrc={clubFallbackUrl} label={card.clubName} />
+                    <Emblem
+                      src={clubUrl}
+                      fallbackSrc={clubFallbackUrl}
+                      label={card.clubName}
+                      eager={isBoard || isDetail}
+                      highPriority={isDetail}
+                    />
                   )}
                 </div>
               </>

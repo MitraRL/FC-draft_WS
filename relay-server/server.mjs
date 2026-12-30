@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -14,13 +15,47 @@ const ROOM_CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // раз в 10 минут
 const PENDING_ACTION_TTL_MS = 30 * 1000; // 30 секунд буфера при кратком отвале хоста
 const MAX_PENDING_ACTIONS = 64;
 const MAX_HTTP_BUFFER_SIZE = 2 * 1024 * 1024; // 2 МБ
-const IMAGE_PROXY_TIMEOUT_MS = 6000; // 6 секунд
+const IMAGE_PROXY_TIMEOUT_MS = 4500; // 4.5 секунды — быстрый таймаут на зависший внешний CDN
 const MAX_IMAGE_PROXY_BYTES = 2 * 1024 * 1024; // 2 МБ
 const MAX_IMAGE_PROXY_REDIRECTS = 2;
-const IMAGE_PROXY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 часа
-const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 180;
-const DEFAULT_MAX_IMAGE_CACHE_BYTES = 24 * 1024 * 1024; // ~24 МБ RAM
+const IMAGE_PROXY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 дней для горячего кэша
+const IMAGE_PROXY_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 500;
+const DEFAULT_MAX_IMAGE_CACHE_BYTES = 40 * 1024 * 1024; // ~40 МБ RAM (клубы/лиги/нации/портреты)
+const DEFAULT_MAX_DISK_CACHE_BYTES = 200 * 1024 * 1024; // ~200 МБ постоянного кэша (/data/img-cache)
 const IMAGE_PROXY_USER_AGENT = 'FC27DraftImageProxy/1.0';
+
+function resolveDefaultImageCacheDir() {
+  const envDir = typeof process.env.IMAGE_CACHE_DIR === 'string' ? process.env.IMAGE_CACHE_DIR.trim() : '';
+  if (envDir) return path.resolve(envDir);
+  if (process.platform !== 'win32') {
+    try {
+      fs.accessSync('/data', fs.constants.W_OK);
+      return '/data/img-cache';
+    } catch {
+      // /data недоступна — используем локальную папку .cache/img-cache
+    }
+  }
+  return path.join(__dirname, '.cache', 'img-cache');
+}
+
+function hashImageCacheKey(urlKey) {
+  return crypto.createHash('sha256').update(urlKey).digest('hex');
+}
+
+function computeImageEtag(buffer) {
+  const digest = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 24);
+  return `"${digest}"`;
+}
+
+function matchesIfNoneMatch(headerVal, etag) {
+  if (typeof headerVal !== 'string' || !headerVal.trim() || !etag) return false;
+  const trimmed = headerVal.trim();
+  if (trimmed === '*') return true;
+  const normalize = (tag) => tag.trim().replace(/^W\//i, '');
+  const target = normalize(etag);
+  return trimmed.split(',').some((part) => normalize(part) === target);
+}
 
 /**
  * Строгий белый список CDN-хостов футбольных изображений (портреты, эмблемы клубов, флаги, лиги).
@@ -325,6 +360,16 @@ export function createRelayServer(options = {}) {
     typeof options.maxImageCacheBytes === 'number' && options.maxImageCacheBytes > 0
       ? Math.floor(options.maxImageCacheBytes)
       : DEFAULT_MAX_IMAGE_CACHE_BYTES;
+  const maxDiskCacheBytes =
+    typeof options.maxDiskCacheBytes === 'number' && options.maxDiskCacheBytes > 0
+      ? Math.floor(options.maxDiskCacheBytes)
+      : DEFAULT_MAX_DISK_CACHE_BYTES;
+  const imageCacheDir =
+    options.imageCacheDir === null
+      ? null
+      : typeof options.imageCacheDir === 'string' && options.imageCacheDir.trim()
+        ? path.resolve(options.imageCacheDir.trim())
+        : resolveDefaultImageCacheDir();
   const imageProxyTimeoutMs =
     typeof options.imageProxyTimeoutMs === 'number' && options.imageProxyTimeoutMs > 0
       ? Math.floor(options.imageProxyTimeoutMs)
@@ -340,7 +385,18 @@ export function createRelayServer(options = {}) {
   const rooms = new Map();
   const imageCache = new Map();
   let imageCacheBytes = 0;
+  let diskCacheEnabled = Boolean(imageCacheDir);
+  let diskCacheWritesSincePrune = 0;
   const inFlightImages = new Map();
+
+  if (diskCacheEnabled && imageCacheDir) {
+    try {
+      fs.mkdirSync(imageCacheDir, { recursive: true });
+      fs.accessSync(imageCacheDir, fs.constants.W_OK | fs.constants.R_OK);
+    } catch {
+      diskCacheEnabled = false;
+    }
+  }
 
   const getCachedImage = (urlKey) => {
     const entry = imageCache.get(urlKey);
@@ -356,14 +412,15 @@ export function createRelayServer(options = {}) {
     return entry;
   };
 
-  const putCachedImage = (urlKey, contentType, buffer) => {
-    if (buffer.length > maxImageCacheBytes) return;
+  const putCachedImage = (urlKey, contentType, buffer, etag = computeImageEtag(buffer)) => {
+    const entry = { contentType, buffer, etag, cachedAt: Date.now() };
+    if (buffer.length > maxImageCacheBytes) return entry;
     const prev = imageCache.get(urlKey);
     if (prev) {
       imageCache.delete(urlKey);
       imageCacheBytes = Math.max(0, imageCacheBytes - prev.buffer.length);
     }
-    imageCache.set(urlKey, { contentType, buffer, cachedAt: Date.now() });
+    imageCache.set(urlKey, entry);
     imageCacheBytes += buffer.length;
     while (imageCache.size > maxImageCacheItems || imageCacheBytes > maxImageCacheBytes) {
       const oldestKey = imageCache.keys().next().value;
@@ -372,6 +429,103 @@ export function createRelayServer(options = {}) {
       imageCache.delete(oldestKey);
       if (oldest) {
         imageCacheBytes = Math.max(0, imageCacheBytes - oldest.buffer.length);
+      }
+    }
+    return entry;
+  };
+
+  const readDiskCachedImage = (urlKey) => {
+    if (!diskCacheEnabled || !imageCacheDir) return null;
+    const hash = hashImageCacheKey(urlKey);
+    const binPath = path.join(imageCacheDir, `${hash}.bin`);
+    const metaPath = path.join(imageCacheDir, `${hash}.json`);
+    try {
+      if (!fs.existsSync(binPath) || !fs.existsSync(metaPath)) return null;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const contentType = isAllowedImageContentType(meta?.contentType);
+      if (!contentType) return null;
+      const buffer = fs.readFileSync(binPath);
+      if (!buffer || buffer.length === 0 || buffer.length > MAX_IMAGE_PROXY_BYTES) return null;
+      const etag = typeof meta.etag === 'string' && meta.etag ? meta.etag : computeImageEtag(buffer);
+      // Обновляем mtime для дискового LRU (best-effort)
+      const nowSec = Date.now() / 1000;
+      try {
+        fs.utimesSync(binPath, nowSec, nowSec);
+      } catch {
+        // ignore utimes errors
+      }
+      return { contentType, buffer, etag };
+    } catch {
+      return null;
+    }
+  };
+
+  const pruneDiskCacheIfNeeded = () => {
+    if (!diskCacheEnabled || !imageCacheDir) return;
+    try {
+      const entries = fs.readdirSync(imageCacheDir, { withFileTypes: true });
+      const binFiles = [];
+      let totalBytes = 0;
+      for (const d of entries) {
+        if (!d.isFile() || !d.name.endsWith('.bin')) continue;
+        const fullPath = path.join(imageCacheDir, d.name);
+        try {
+          const st = fs.statSync(fullPath);
+          totalBytes += st.size;
+          binFiles.push({ name: d.name, fullPath, size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // ignore race
+        }
+      }
+      if (totalBytes <= maxDiskCacheBytes) return;
+      const targetBytes = Math.floor(maxDiskCacheBytes * 0.85);
+      binFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const file of binFiles) {
+        if (totalBytes <= targetBytes) break;
+        const metaPath = file.fullPath.replace(/\.bin$/, '.json');
+        try {
+          fs.rmSync(file.fullPath, { force: true });
+          fs.rmSync(metaPath, { force: true });
+          totalBytes -= file.size;
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    } catch {
+      // ignore directory errors
+    }
+  };
+
+  const writeDiskCachedImage = (urlKey, contentType, buffer, etag) => {
+    if (!diskCacheEnabled || !imageCacheDir) return;
+    if (!buffer || buffer.length === 0 || buffer.length > maxDiskCacheBytes) return;
+    const hash = hashImageCacheKey(urlKey);
+    const binPath = path.join(imageCacheDir, `${hash}.bin`);
+    const metaPath = path.join(imageCacheDir, `${hash}.json`);
+    const suffix = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    const tmpBin = `${binPath}.tmp-${suffix}`;
+    const tmpMeta = `${metaPath}.tmp-${suffix}`;
+    try {
+      fs.mkdirSync(imageCacheDir, { recursive: true });
+      fs.writeFileSync(tmpBin, buffer);
+      fs.writeFileSync(
+        tmpMeta,
+        JSON.stringify({ contentType, etag, size: buffer.length, savedAt: Date.now() }),
+        'utf8',
+      );
+      fs.renameSync(tmpBin, binPath);
+      fs.renameSync(tmpMeta, metaPath);
+      diskCacheWritesSincePrune += 1;
+      if (diskCacheWritesSincePrune >= 20 || buffer.length * 2 > maxDiskCacheBytes) {
+        diskCacheWritesSincePrune = 0;
+        pruneDiskCacheIfNeeded();
+      }
+    } catch {
+      try {
+        fs.rmSync(tmpBin, { force: true });
+        fs.rmSync(tmpMeta, { force: true });
+      } catch {
+        // ignore
       }
     }
   };
@@ -407,23 +561,34 @@ export function createRelayServer(options = {}) {
         return dnsCheck;
       }
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), imageProxyTimeoutMs);
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(imageProxyTimeoutMs)
+          : (() => {
+              const controller = new AbortController();
+              const id = setTimeout(() => controller.abort(), imageProxyTimeoutMs);
+              if (typeof id.unref === 'function') id.unref();
+              return controller.signal;
+            })();
       let upstream;
       try {
         upstream = await imageProxyFetch(validated.url, {
           method: 'GET',
           redirect: 'manual',
-          signal: controller.signal,
+          signal,
           headers: {
             'User-Agent': IMAGE_PROXY_USER_AGENT,
             Accept: 'image/webp,image/png,image/jpeg,image/avif,*/*;q=0.8',
           },
         });
       } catch (err) {
-        clearTimeout(timeoutId);
-        const isTimeout = err && (err.name === 'AbortError' || String(err).includes('abort'));
-        return { ok: false, status: isTimeout ? 504 : 502, error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_FETCH_FAILED' };
+        const isTimeout =
+          err && (err.name === 'AbortError' || err.name === 'TimeoutError' || String(err).includes('abort'));
+        return {
+          ok: false,
+          status: isTimeout ? 504 : 502,
+          error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_FETCH_FAILED',
+        };
       }
 
       if (
@@ -433,7 +598,6 @@ export function createRelayServer(options = {}) {
         upstream.status === 307 ||
         upstream.status === 308
       ) {
-        clearTimeout(timeoutId);
         const location = upstream.headers?.get?.('location');
         if (!location || redirectCount >= MAX_IMAGE_PROXY_REDIRECTS) {
           return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
@@ -447,14 +611,12 @@ export function createRelayServer(options = {}) {
       }
 
       if (!upstream.ok) {
-        clearTimeout(timeoutId);
-        const mappedStatus = upstream.status === 404 ? 404 : upstream.status === 403 ? 502 : 502;
+        const mappedStatus = upstream.status === 404 ? 404 : 502;
         return { ok: false, status: mappedStatus, error: `UPSTREAM_HTTP_${upstream.status}` };
       }
 
       const contentType = isAllowedImageContentType(upstream.headers?.get?.('content-type'));
       if (!contentType) {
-        clearTimeout(timeoutId);
         try {
           await upstream.body?.cancel?.();
         } catch {
@@ -465,13 +627,17 @@ export function createRelayServer(options = {}) {
 
       try {
         const bodyRes = await readResponseBufferWithLimit(upstream, MAX_IMAGE_PROXY_BYTES);
-        clearTimeout(timeoutId);
         if (!bodyRes.ok) return bodyRes;
-        return { ok: true, contentType, buffer: bodyRes.buffer };
+        const etag = computeImageEtag(bodyRes.buffer);
+        return { ok: true, contentType, buffer: bodyRes.buffer, etag };
       } catch (err) {
-        clearTimeout(timeoutId);
-        const isTimeout = err && (err.name === 'AbortError' || String(err).includes('abort'));
-        return { ok: false, status: isTimeout ? 504 : 502, error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_READ_FAILED' };
+        const isTimeout =
+          err && (err.name === 'AbortError' || err.name === 'TimeoutError' || String(err).includes('abort'));
+        return {
+          ok: false,
+          status: isTimeout ? 504 : 502,
+          error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_READ_FAILED',
+        };
       }
     }
     return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
@@ -505,23 +671,49 @@ export function createRelayServer(options = {}) {
       return;
     }
 
+    const sendImageEntry = (entry, cacheState) => {
+      res.setHeader('Cache-Control', IMAGE_PROXY_CACHE_CONTROL);
+      res.setHeader('ETag', entry.etag);
+      res.setHeader('X-Image-Proxy-Cache', cacheState);
+      if (matchesIfNoneMatch(req.headers['if-none-match'], entry.etag)) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('Content-Type', entry.contentType);
+      res.setHeader('Content-Length', String(entry.buffer.length));
+      res.end(method === 'HEAD' ? undefined : entry.buffer);
+    };
+
     const cacheKey = validated.url;
     const cached = getCachedImage(cacheKey);
     if (cached) {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', cached.contentType);
-      res.setHeader('Content-Length', String(cached.buffer.length));
-      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-      res.setHeader('X-Image-Proxy-Cache', 'HIT');
-      res.end(method === 'HEAD' ? undefined : cached.buffer);
+      sendImageEntry(cached, 'HIT');
+      return;
+    }
+
+    const diskHit = readDiskCachedImage(cacheKey);
+    if (diskHit) {
+      const promoted = putCachedImage(cacheKey, diskHit.contentType, diskHit.buffer, diskHit.etag);
+      sendImageEntry(promoted, 'DISK');
       return;
     }
 
     let pending = inFlightImages.get(cacheKey);
+    const isOriginator = !pending;
     if (!pending) {
-      pending = fetchProxiedImage(cacheKey).finally(() => {
-        inFlightImages.delete(cacheKey);
-      });
+      pending = fetchProxiedImage(cacheKey)
+        .then((resObj) => {
+          if (resObj.ok) {
+            putCachedImage(cacheKey, resObj.contentType, resObj.buffer, resObj.etag);
+            writeDiskCachedImage(cacheKey, resObj.contentType, resObj.buffer, resObj.etag);
+          }
+          return resObj;
+        })
+        .finally(() => {
+          inFlightImages.delete(cacheKey);
+        });
       inFlightImages.set(cacheKey, pending);
     }
 
@@ -535,13 +727,10 @@ export function createRelayServer(options = {}) {
       return;
     }
 
-    putCachedImage(cacheKey, result.contentType, result.buffer);
-    res.statusCode = 200;
-    res.setHeader('Content-Type', result.contentType);
-    res.setHeader('Content-Length', String(result.buffer.length));
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
-    res.setHeader('X-Image-Proxy-Cache', 'MISS');
-    res.end(method === 'HEAD' ? undefined : result.buffer);
+    sendImageEntry(
+      { contentType: result.contentType, buffer: result.buffer, etag: result.etag },
+      isOriginator ? 'MISS' : 'COALESCED',
+    );
   };
 
   const httpServer = http.createServer((req, res) => {
