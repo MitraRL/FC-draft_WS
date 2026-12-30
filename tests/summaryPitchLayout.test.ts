@@ -230,11 +230,12 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
       const headerOffH = s.vw >= 1600 ? 34 : 46;
       const teamOuterWWebcams = (s.vw - obs.shellPadX * 2 - gridGap) / 2;
       const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 5;
+      const summaryWebcamH = clamp(146, s.vh * 0.218, 236);
 
       // 1) Вебки ВКЛ + компактный 6×2 чек-лист развёрнут
       const bottomExpandedWebcams = clamp(104, s.vh * 0.102, 110);
       const row2HExpanded = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - bottomExpandedWebcams;
-      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
+      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 3 + 2) - (summaryWebcamH + 2) - 3;
       pitchViewports.push({
         label: `${s.label} [webcams ON, expanded]`,
         screen: s.label,
@@ -245,7 +246,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
 
       // 2) Вебки ВКЛ + чек-лист свёрнут (34px)
       const row2HCollapsed = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - 34;
-      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
+      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 3 + 2) - (summaryWebcamH + 2) - 3;
       pitchViewports.push({
         label: `${s.label} [webcams ON, collapsed]`,
         screen: s.label,
@@ -256,7 +257,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
 
       // 3) Вебки ВКЛ + без нижней панели (ведущий / зритель)
       const row2HNoBottom = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap;
-      const pitchHWebcamsNoBottom = row2HNoBottom - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
+      const pitchHWebcamsNoBottom = row2HNoBottom - (obs.colPad + 3 + 2) - (summaryWebcamH + 2) - 3;
       pitchViewports.push({
         label: `${s.label} [webcams ON, no-bottom]`,
         screen: s.label,
@@ -635,6 +636,26 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
       expect(htmlOn).toContain('Ср. GG');
       const slotMatches = htmlOn.match(/data-pitch-slot="/g) ?? [];
       expect(slotMatches).toHaveLength(22);
+
+      // В строке заголовка обоих игроков — строго цветная точка и ник (без схемы, «Вы», «11 из 12 (Пандора)» и т.п.)
+      for (const [side, name] of [
+        ['RED', draft.players.RED.name],
+        ['BLUE', draft.players.BLUE.name],
+      ] as const) {
+        for (const html of [htmlOff, htmlOn]) {
+          const titleMatch = html.match(
+            new RegExp(`data-summary-player-title="${side}"[^>]*>([\\s\\S]*?)<\\/div><div class="summary-team-header__metrics`),
+          );
+          expect(titleMatch, `${draft.players.RED.formation.id} ${side} title block`).not.toBeNull();
+          const titleText = titleMatch![1]!.replace(/<[^>]+>/g, '').trim();
+          expect(titleText).toBe(name);
+          expect(titleMatch![1]).not.toContain(draft.players.RED.formation.id);
+          expect(titleMatch![1]).not.toContain('>Вы<');
+          expect(titleMatch![1]).not.toContain('11 из 12');
+          expect(titleMatch![1]).not.toContain('Пандора');
+          expect(titleMatch![1]).not.toContain('/11');
+        }
+      }
     }
   });
 

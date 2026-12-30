@@ -48,8 +48,11 @@
     padding: 5px 8px 5px;
   }
 
-  /* При включённых вебках отступы и высота шапки 1:1 совпадают с DraftStage (0.00px сдвига OBS) */
+  /* Режим вебок OBS на экране итогов: компактная строгая 16:9 полоса камер, отдающая максимум высоты полям */
   .summary-shell--webcams {
+    --summary-webcam-h: clamp(146px, 21.8dvh, 236px);
+    --summary-webcam-inner-w: calc(var(--summary-webcam-h) * 16 / 9);
+    --summary-webcam-outer-w: calc(var(--summary-webcam-inner-w) + var(--obs-webcam-border) * 2);
     padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
     gap: var(--obs-shell-gap);
     grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(104px, 10.2dvh, 110px);
@@ -154,13 +157,13 @@
     0 0 28px -6px rgba(251, 191, 36, 0.28);
 }
 
-/* Верхняя строка команды при включённых OBS-вебках: вебка на точно своих координатах + блок статистики рядом */
+/* Верхняя строка команды при включённых OBS-вебках: строгая 16:9 рамка камеры + компактная карточка игрока по нижнему краю */
 .summary-team-webcam-row {
   flex-shrink: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-  align-items: stretch;
+  gap: 8px;
+  align-items: end;
   min-width: 0;
 }
 
@@ -171,25 +174,33 @@
 
 @media (min-width: 1024px) {
   .summary-team-webcam-row--red {
-    grid-template-columns: var(--obs-webcam-outer-w) minmax(0, 1fr);
+    grid-template-columns: var(--summary-webcam-outer-w) minmax(0, 1fr);
   }
 
   .summary-team-webcam-row--blue {
-    grid-template-columns: minmax(0, 1fr) var(--obs-webcam-outer-w);
+    grid-template-columns: minmax(0, 1fr) var(--summary-webcam-outer-w);
   }
 
   .summary-webcam-box {
-    width: var(--obs-webcam-outer-w);
+    width: var(--summary-webcam-outer-w);
+  }
+
+  .summary-webcam-box .draft-webcam-frame {
+    height: var(--summary-webcam-h);
+    min-height: var(--summary-webcam-h);
+    max-height: var(--summary-webcam-h);
   }
 }
 
-/* Единая компактная шапка состава (~34px в одну строку на >=1600px, ~46px на 1024–1599px) */
+/* Компактная карточка игрока по содержимому (height: fit-content, без пустого пространства внутри) */
 .summary-team-header {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 4px 8px;
+  justify-content: flex-start;
+  gap: 6px;
+  height: fit-content;
+  padding: 6px 10px;
   border-radius: 11px;
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(6, 10, 20, 0.78);
@@ -201,9 +212,9 @@
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    min-height: 34px;
-    padding: 4px 8px;
+    gap: 10px;
+    height: fit-content;
+    padding: 5px 10px;
   }
 
   .summary-team-header:not(.summary-team-header--beside-webcam) .summary-team-header__metrics {
@@ -214,24 +225,22 @@
 
 @media (min-width: 1024px) {
   .summary-team-header--beside-webcam {
-    height: calc(var(--obs-webcam-h) + var(--obs-webcam-border) * 2);
-    max-height: calc(var(--obs-webcam-h) + var(--obs-webcam-border) * 2);
-    justify-content: space-between;
-    padding: 7px 8px;
-    overflow: hidden;
+    height: fit-content;
+    align-self: end;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 9px 10px;
   }
 
   .summary-team-header--beside-webcam .summary-team-header__top {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+    align-items: center;
   }
 }
 
 .summary-team-header__top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 6px;
   min-width: 0;
 }
@@ -240,19 +249,19 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 @media (min-width: 1024px) {
   .summary-team-header__metrics--grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 4px;
+    gap: 5px;
   }
 
   .summary-team-header__metrics--grid .summary-metric-pill {
     justify-content: center;
-    padding: 3px 5px;
+    padding: 4px 6px;
     overflow: hidden;
   }
 }

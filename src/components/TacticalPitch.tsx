@@ -165,8 +165,6 @@ export const TacticalPitch = memo(function TacticalPitch({
   formation,
   currentRoundSlotIds,
   isPaused,
-  isActiveTurn,
-  isMySide,
   layout = 'standard',
   showObsWebcam = false,
   summaryMeta,
@@ -428,7 +426,6 @@ export const TacticalPitch = memo(function TacticalPitch({
   const remainingBudget = summaryMeta?.remainingBudget ?? player.budget;
   const spentBudget = summaryMeta?.spentBudget ?? Math.max(0, startingBudget - remainingBudget);
   const avgOvr = summaryMeta?.averageOvr ?? player.optimalSquad.chemistry.averageOvr;
-  const usedPandora = summaryMeta?.usedPandora ?? player.pandoraUsed;
   const isStageWinner = Boolean(summaryMeta?.isStageWinner);
   const leadsGg = Boolean(summaryMeta?.leadsGg);
   const totalCoinPrice = useMemo(() => {
@@ -456,12 +453,13 @@ export const TacticalPitch = memo(function TacticalPitch({
 
   const teamHeader = (
     <div
+      data-summary-team-header={side}
       className={`summary-team-header ${
         showObsWebcam ? 'summary-team-header--beside-webcam' : ''
       }`}
     >
-      <div className="summary-team-header__top">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div className="summary-team-header__top" data-summary-player-title={side}>
+        <div className="flex min-w-0 items-center gap-2">
           <span
             className={`h-2.5 w-2.5 shrink-0 rounded-full ${
               isRed
@@ -469,36 +467,9 @@ export const TacticalPitch = memo(function TacticalPitch({
                 : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
             }`}
           />
-          <h2 className="truncate text-sm font-extrabold text-white">{player.name}</h2>
-          <span className="shrink-0 rounded-md border border-white/12 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
-            {formation.name}
-          </span>
-          {isMySide && (
-            <span className="shrink-0 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-slate-200">
-              Вы
-            </span>
-          )}
-          <span className="hidden shrink-0 text-[10px] font-medium text-slate-400 sm:inline">
-            {usedPandora ? '11 из 12 (Пандора)' : `${filledSlotCount}/${formation.slots.length}`}
-          </span>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {isActiveTurn && (
-            <span
-              className={`rounded-md px-1.5 py-0.5 text-[10px] font-black uppercase ${
-                isRed ? 'bg-rose-500/30 text-rose-200' : 'bg-sky-500/30 text-sky-200'
-              }`}
-            >
-              Ход
-            </span>
-          )}
-          {isStageWinner && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-amber-300/70 bg-amber-400/25 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-amber-100">
-              <Sparkles className="h-3 w-3 shrink-0 text-amber-300" />
-              <span className="truncate">+7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ</span>
-            </span>
-          )}
+          <h2 className="truncate text-sm font-extrabold tracking-tight text-white">
+            {player.name}
+          </h2>
         </div>
       </div>
 
