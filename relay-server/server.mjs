@@ -648,8 +648,8 @@ export function createRelayServer(options = {}) {
 
   const io = new SocketIOServer(httpServer, {
     maxHttpBufferSize: MAX_HTTP_BUFFER_SIZE,
-    transports: ['websocket', 'polling'],
-    pingInterval: 15000,
+    transports: ['polling', 'websocket'],
+    pingInterval: 10000,
     pingTimeout: 20000,
     cors: {
       origin: true,

@@ -1,5 +1,5 @@
 import { io, type Socket } from 'socket.io-client';
-import { getClientBuildId, isBuildVersionMismatch } from './buildInfo';
+import { getClientBuildId } from './buildInfo';
 import {
   CLOUD_COMMAND_RETRY_1_MS,
   CLOUD_COMMAND_RETRY_2_MS,
@@ -42,6 +42,87 @@ export type RelayEngineTransportName = 'websocket' | 'polling';
 const MAX_DIAGNOSTIC_LOGS = 20;
 const RELAY_SECRET_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 const RELAY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const WS_DROP_WINDOW_MS = 60_000;
+const WS_DROP_THRESHOLD = 2;
+const RELAY_PREFER_POLLING_PREFIX = 'fc27_relay_prefer_polling:';
+
+function getPreferPollingStorageKey(relayServerUrl: string): string {
+  return `${RELAY_PREFER_POLLING_PREFIX}${relayServerUrl}`;
+}
+
+export function readRelayPreferPollingPreference(relayServerUrl: string): boolean {
+  const clean = normalizeRelayServerUrl(relayServerUrl);
+  if (!clean) return false;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      return window.sessionStorage.getItem(getPreferPollingStorageKey(clean)) === '1';
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  return false;
+}
+
+export function writeRelayPreferPollingPreference(relayServerUrl: string, preferPolling: boolean): void {
+  const clean = normalizeRelayServerUrl(relayServerUrl);
+  if (!clean) return;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const key = getPreferPollingStorageKey(clean);
+      if (preferPolling) {
+        window.sessionStorage.setItem(key, '1');
+      } else {
+        window.sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isWebSocketConnectError(
+  err: unknown,
+  activeTransport: RelayEngineTransportName,
+  configuredFirstTransport?: RelayEngineTransportName,
+): boolean {
+  const msg =
+    err && typeof err === 'object' && 'message' in err
+      ? String((err as { message?: unknown }).message ?? '')
+      : String(err ?? '');
+  if (/websocket/i.test(msg)) return true;
+  const desc =
+    err && typeof err === 'object' && 'description' in err
+      ? String((err as { description?: unknown }).description ?? '')
+      : '';
+  if (/websocket/i.test(desc)) return true;
+  if (configuredFirstTransport === 'websocket' && activeTransport === 'websocket') {
+    return /transport|1006|econnreset|closed/i.test(msg);
+  }
+  return false;
+}
+
+function isAbnormalWsDisconnectReason(reason: string): boolean {
+  return (
+    reason === 'transport error' ||
+    reason === 'transport close' ||
+    reason === 'ping timeout'
+  );
+}
+
+function pruneWsDropTimestamps(timestamps: number[], nowMono: number): void {
+  while (timestamps.length > 0 && nowMono - timestamps[0]! > WS_DROP_WINDOW_MS) {
+    timestamps.shift();
+  }
+}
+
+interface SocketIoEngineLike {
+  transport?: { name?: string };
+  on?: (ev: string, fn: (arg?: unknown) => void) => void;
+}
+
+function readSocketEngine(socket: Socket): SocketIoEngineLike | undefined {
+  return (socket.io as unknown as { engine?: SocketIoEngineLike })?.engine;
+}
 
 function randomChars(length: number, alphabet: string): string {
   const bytes = new Uint8Array(length);
@@ -168,8 +249,9 @@ export interface RelayHostTransportOptions {
 
 /**
  * Авторитетный транспорт хоста поверх собственного Node.js + Socket.IO релей-сервера.
- * - Подключается с `transports: ['websocket', 'polling']` (авто-фолбэк на HTTP Long-Polling)
- * - Никакого ручного чанкинга (используется компактный `wireCompact` снапшот)
+ * - Подключается с официальным порядком `transports: ['polling', 'websocket']` и `tryAllTransports: true`
+ * - При `websocket error`, обрыве WS после апгрейда или 2 обрывах WS за 60с мгновенно переходит
+ *   в чистый HTTP Long-Polling (`transports: ['polling']`, `upgrade: false`) на текущую сессию
  * - Мгновенно перепубликует состояние при реконнекте и забирает буферизованные действия клиента
  */
 export class RelayHostTransport implements IOnlineHostTransport {
@@ -181,11 +263,15 @@ export class RelayHostTransport implements IOnlineHostTransport {
   private readonly playerPin: string;
   private readonly callbacks: CloudHostTransportCallbacks;
   private readonly syncResponder: ReturnType<typeof createDebouncedSyncResponder>;
-  private readonly socket: Socket;
+  private readonly allowPollingFallback: boolean;
+  private socket: Socket;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private connected = false;
-  private engineTransport: RelayEngineTransportName = 'websocket';
+  private preferPolling = false;
+  private upgradedToWebSocket = false;
+  private readonly wsDropTimestamps: number[] = [];
+  private engineTransport: RelayEngineTransportName = 'polling';
   private channelStatus: CloudChannelSocketStatus = 'CONNECTING';
   private lastPublishedVersion = -1;
   private lastPublishedActionId: string | undefined;
@@ -207,29 +293,83 @@ export class RelayHostTransport implements IOnlineHostTransport {
     this.playerPin = options.playerPin;
     this.callbacks = options.callbacks;
 
-    const transports: RelayEngineTransportName[] =
+    const requestedTransports: RelayEngineTransportName[] =
       options.transports && options.transports.length > 0
-        ? options.transports
-        : ['websocket', 'polling'];
-    if (transports.length === 1 && transports[0] === 'polling') {
-      this.engineTransport = 'polling';
+        ? [...options.transports]
+        : ['polling', 'websocket'];
+    this.allowPollingFallback = requestedTransports.includes('polling');
+
+    const persistedPolling =
+      !options.transports && this.allowPollingFallback && readRelayPreferPollingPreference(this.relayServerUrl);
+    if ((requestedTransports.length === 1 && requestedTransports[0] === 'polling') || persistedPolling) {
+      this.preferPolling = true;
     }
+
+    const activeTransports: RelayEngineTransportName[] = this.preferPolling
+      ? ['polling']
+      : requestedTransports;
+    this.engineTransport = activeTransports[0] === 'websocket' ? 'websocket' : 'polling';
 
     this.syncResponder = createDebouncedSyncResponder(() => {
       this.broadcastSnapshot(true);
     }, CLOUD_SYNC_DEBOUNCE_MS);
 
-    this.socket = io(this.relayServerUrl, {
+    this.socket = this.createSocket(activeTransports, !this.preferPolling);
+    this.attachListeners(this.socket);
+  }
+
+  private createSocket(transports: RelayEngineTransportName[], upgrade: boolean): Socket {
+    return io(this.relayServerUrl, {
       transports,
+      upgrade,
+      tryAllTransports: true,
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000,
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 3000,
       timeout: 10000,
       forceNew: true,
     });
+  }
 
-    this.attachListeners();
+  private downgradeToPolling(reason: string): void {
+    if (this.closed || !this.allowPollingFallback) return;
+    const wasPreferPolling = this.preferPolling;
+    this.preferPolling = true;
+    writeRelayPreferPollingPreference(this.relayServerUrl, true);
+    this.upgradedToWebSocket = false;
+
+    const ioOpts = this.socket.io.opts as { transports?: string[]; upgrade?: boolean };
+    ioOpts.transports = ['polling'];
+    ioOpts.upgrade = false;
+
+    // Если уже живое polling-соединение — просто запрещаем апгрейд без разрыва!
+    if (this.connected && readSocketEngineTransport(this.socket) === 'polling') {
+      this.engineTransport = 'polling';
+      if (!wasPreferPolling) {
+        this.pushLog(`relay host downgrade WS -> HTTP Polling (${reason}) [live polling kept]`);
+      }
+      return;
+    }
+
+    if (wasPreferPolling && this.connected) {
+      return;
+    }
+
+    this.connected = false;
+    this.stopHeartbeat();
+    this.engineTransport = 'polling';
+    this.channelStatus = 'JOINING';
+    this.pushLog(`relay host downgrade WS -> HTTP Polling (${reason}) [fast reconnect]`);
+    this.callbacks.onStatusChanged?.('RECONNECTING');
+
+    const stale = this.socket;
+    stale.removeAllListeners();
+    stale.io.removeAllListeners();
+    stale.disconnect();
+
+    this.socket = this.createSocket(['polling'], false);
+    this.attachListeners(this.socket);
   }
 
   private pushLog(entry: string): void {
@@ -282,55 +422,114 @@ export class RelayHostTransport implements IOnlineHostTransport {
     }
   }
 
-  private attachListeners(): void {
+  private attachListeners(socket: Socket): void {
     this.channelStatus = 'JOINING';
     this.callbacks.onStatusChanged?.('CONNECTING');
     this.emitDiagnostics();
 
-    this.socket.on('connect', () => {
-      if (this.closed) return;
-      this.connected = true;
-      this.channelStatus = 'SUBSCRIBED';
-      this.lastError = null;
-      this.syncEngineTransport('connect');
-
-      const engine = (this.socket.io as unknown as {
-        engine?: { on?: (ev: string, fn: (tr: { name?: string }) => void) => void };
-      })?.engine;
-      engine?.on?.('upgrade', (tr) => {
-        if (this.closed) return;
+    const hookedEngines = new WeakSet<object>();
+    const bindEngineListeners = () => {
+      if (this.closed || this.socket !== socket) return;
+      const engine = readSocketEngine(socket);
+      if (!engine || hookedEngines.has(engine)) return;
+      hookedEngines.add(engine);
+      engine.on?.('upgrade', (rawTr) => {
+        if (this.closed || this.socket !== socket) return;
+        const tr = rawTr as { name?: string } | undefined;
         const upgraded: RelayEngineTransportName = tr?.name === 'polling' ? 'polling' : 'websocket';
+        if (upgraded === 'websocket') {
+          this.upgradedToWebSocket = true;
+        }
         if (upgraded !== this.engineTransport) {
           this.engineTransport = upgraded;
           this.pushLog(`relay transport upgraded -> ${formatCloudTransportLabel(toRelayTransportMode(upgraded))}`);
         }
       });
+      engine.on?.('upgradeError', (err) => {
+        if (this.closed || this.socket !== socket) return;
+        const errMsg = err && typeof err === 'object' && 'message' in err
+          ? String((err as { message?: unknown }).message)
+          : 'upgradeError';
+        this.downgradeToPolling(`upgradeError: ${errMsg}`);
+      });
+    };
+
+    socket.io.on('open', bindEngineListeners);
+    bindEngineListeners();
+
+    socket.on('connect', () => {
+      if (this.closed || this.socket !== socket) return;
+      this.connected = true;
+      this.channelStatus = 'SUBSCRIBED';
+      this.lastError = null;
+      this.syncEngineTransport('connect');
+      if (this.engineTransport === 'polling') {
+        this.upgradedToWebSocket = false;
+      } else if (this.allowPollingFallback) {
+        // Апгрейд до WS мог завершиться до события namespace `connect`
+        this.upgradedToWebSocket = true;
+      }
+
+      bindEngineListeners();
 
       this.callbacks.onStatusChanged?.('CONNECTED');
       this.broadcastSnapshot(true);
       this.startHeartbeat();
     });
 
-    this.socket.on('disconnect', (reason) => {
-      if (this.closed) return;
+    socket.on('disconnect', (reason) => {
+      if (this.closed || this.socket !== socket) return;
+      const prevTransport = this.engineTransport;
+      const wasUpgraded = this.upgradedToWebSocket;
       this.connected = false;
       this.channelStatus = 'CLOSED';
       this.stopHeartbeat();
       this.pushLog(`relay host disconnected (${reason})`);
+
+      if (
+        !this.preferPolling &&
+        this.allowPollingFallback &&
+        prevTransport === 'websocket' &&
+        isAbnormalWsDisconnectReason(reason)
+      ) {
+        const nowMono = monotonicNow();
+        this.wsDropTimestamps.push(nowMono);
+        pruneWsDropTimestamps(this.wsDropTimestamps, nowMono);
+        if (
+          reason === 'transport error' ||
+          wasUpgraded ||
+          this.wsDropTimestamps.length >= WS_DROP_THRESHOLD
+        ) {
+          this.downgradeToPolling(`disconnect:${reason}`);
+          return;
+        }
+      }
+
       this.callbacks.onStatusChanged?.('RECONNECTING');
     });
 
-    this.socket.on('connect_error', (err) => {
-      if (this.closed) return;
+    socket.on('connect_error', (err) => {
+      if (this.closed || this.socket !== socket) return;
       this.connected = false;
       this.channelStatus = 'CHANNEL_ERROR';
       this.lastError = err?.message ? String(err.message).slice(0, 140) : 'connect_error';
       this.pushLog(`relay host connect_error: ${this.lastError}`);
+
+      const firstConfigured = (socket.io.opts as { transports?: RelayEngineTransportName[] })?.transports?.[0];
+      if (
+        !this.preferPolling &&
+        this.allowPollingFallback &&
+        isWebSocketConnectError(err, this.engineTransport, firstConfigured)
+      ) {
+        this.downgradeToPolling(`connect_error: ${this.lastError}`);
+        return;
+      }
+
       this.callbacks.onStatusChanged?.('RECONNECTING');
     });
 
-    this.socket.on('room:presence', (summary: Partial<CloudPresenceSummary> | undefined) => {
-      if (this.closed || !summary) return;
+    socket.on('room:presence', (summary: Partial<CloudPresenceSummary> | undefined) => {
+      if (this.closed || this.socket !== socket || !summary) return;
       this.callbacks.onPresenceChanged({
         hostOnline: Boolean(summary.hostOnline),
         playerOnline: Boolean(summary.playerOnline),
@@ -339,24 +538,24 @@ export class RelayHostTransport implements IOnlineHostTransport {
       });
     });
 
-    this.socket.on('host:request_sync', (req: { role?: string; lastVersion?: number } | undefined) => {
-      if (this.closed) return;
+    socket.on('host:request_sync', (req: { role?: string; lastVersion?: number } | undefined) => {
+      if (this.closed || this.socket !== socket) return;
       this.pushLog(`relay recv request_sync (role=${req?.role ?? '?'} lastRev=${req?.lastVersion ?? '?'})`);
       this.syncResponder.trigger();
     });
 
-    this.socket.on('host:client_diag', (diag: Partial<CloudClientDiagMessage> | undefined) => {
-      if (this.closed || !diag) return;
+    socket.on('host:client_diag', (diag: Partial<CloudClientDiagMessage> | undefined) => {
+      if (this.closed || this.socket !== socket || !diag) return;
       const errText = diag.lastError ? String(diag.lastError).slice(0, 140) : 'none';
       this.pushLog(
         `[CLIENT_DIAG] role=${diag.role ?? '?'} build=${diag.buildId ?? '?'} phase=${diag.phase ?? '?'} rev=${diag.lastRev ?? -1} ch=${diag.channelStatus ?? '?'} reason=${diag.reason ?? '?'} err=${errText}`,
       );
     });
 
-    this.socket.on(
+    socket.on(
       'host:client_action',
       (msg: { event?: string; actionId?: string; payload?: Record<string, unknown>; queued?: boolean } | undefined) => {
-        if (this.closed || !msg || !msg.payload || typeof msg.payload !== 'object') return;
+        if (this.closed || this.socket !== socket || !msg || !msg.payload || typeof msg.payload !== 'object') return;
         const mergedPayload: Record<string, unknown> = {
           ...msg.payload,
           ...(msg.actionId && !msg.payload.actionId ? { actionId: msg.actionId } : {}),
@@ -618,9 +817,11 @@ export interface RelayClientTransportOptions {
 
 /**
  * Клиентский транспорт гостя и наблюдателя поверх собственного Node.js + Socket.IO релей-сервера.
- * - Подключается с `transports: ['websocket', 'polling']`: при обрыве WS `1006` Socket.IO
- *   автоматически и бесшовно работает через HTTP Long-Polling без красных ошибок.
- * - При `client:join` мгновенно получает актуальный снапшот из памяти сервера (`< 200 мс`, в т.ч. после `F5`).
+ * - Стартует в официальном порядке `transports: ['polling', 'websocket']` (`tryAllTransports: true`),
+ *   сначала устанавливая надёжный HTTP Long-Polling и мягко апгрейдясь до WebSocket.
+ * - При `websocket error`, обрыве WS после апгрейда или 2 обрывах WS за 60с мгновенно фиксируется
+ *   в чистом `relay (polling)` (`upgrade: false`, запоминает в `sessionStorage`), быстро переподключается
+ *   без 5-секундной задержки и автоматически доотправляет отложенное действие (`BAN_FORMATION`, `PICK`, `BAN`).
  */
 export class RelayClientTransport implements IOnlineClientTransport {
   private readonly relayServerUrl: string;
@@ -632,15 +833,19 @@ export class RelayClientTransport implements IOnlineClientTransport {
   private readonly clientId: string;
   private playerName: string;
   private readonly callbacks: CloudClientTransportCallbacks;
-  private readonly socket: Socket;
+  private readonly allowPollingFallback: boolean;
+  private socket: Socket;
   private readonly commandPrefix = randomChars(12, RELAY_CODE_ALPHABET);
   private commandSequence = 0;
   private disconnected = false;
   private connected = false;
+  private preferPolling = false;
+  private upgradedToWebSocket = false;
+  private readonly wsDropTimestamps: number[] = [];
   private receivedSnapshot = false;
   private guestRegistered = false;
   private roomFound: boolean | null = null;
-  private engineTransport: RelayEngineTransportName = 'websocket';
+  private engineTransport: RelayEngineTransportName = 'polling';
   private channelStatus: CloudChannelSocketStatus = 'CONNECTING';
   private hostBuildId: string | null = null;
   private phase = 'lobby';
@@ -664,25 +869,92 @@ export class RelayClientTransport implements IOnlineClientTransport {
     this.playerName = options.playerName ?? '';
     this.callbacks = options.callbacks;
 
-    const transports: RelayEngineTransportName[] =
+    const requestedTransports: RelayEngineTransportName[] =
       options.transports && options.transports.length > 0
-        ? options.transports
-        : ['websocket', 'polling'];
-    if (transports.length === 1 && transports[0] === 'polling') {
-      this.engineTransport = 'polling';
+        ? [...options.transports]
+        : ['polling', 'websocket'];
+    this.allowPollingFallback = requestedTransports.includes('polling');
+
+    const persistedPolling =
+      !options.transports && this.allowPollingFallback && readRelayPreferPollingPreference(this.relayServerUrl);
+    if ((requestedTransports.length === 1 && requestedTransports[0] === 'polling') || persistedPolling) {
+      this.preferPolling = true;
     }
 
-    this.socket = io(this.relayServerUrl, {
+    const activeTransports: RelayEngineTransportName[] = this.preferPolling
+      ? ['polling']
+      : requestedTransports;
+    this.engineTransport = activeTransports[0] === 'websocket' ? 'websocket' : 'polling';
+
+    this.socket = this.createSocket(activeTransports, !this.preferPolling);
+    this.attachListeners(this.socket);
+  }
+
+  private createSocket(transports: RelayEngineTransportName[], upgrade: boolean): Socket {
+    return io(this.relayServerUrl, {
       transports,
+      upgrade,
+      tryAllTransports: true,
       reconnection: true,
       reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000,
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 3000,
       timeout: 10000,
       forceNew: true,
     });
+  }
 
-    this.attachListeners();
+  private refreshPendingTimeoutForReconnect(cmd: PendingRelayCommand): void {
+    clearTimeout(cmd.timer);
+    cmd.timer = setTimeout(() => {
+      if (this.pending?.actionId !== cmd.actionId) return;
+      this.handlePendingCommandTimeout(cmd);
+    }, CLOUD_COMMAND_TIMEOUT_MS);
+  }
+
+  private downgradeToPolling(reason: string): void {
+    if (this.disconnected || !this.allowPollingFallback) return;
+    const wasPreferPolling = this.preferPolling;
+    this.preferPolling = true;
+    writeRelayPreferPollingPreference(this.relayServerUrl, true);
+    this.upgradedToWebSocket = false;
+
+    const ioOpts = this.socket.io.opts as { transports?: string[]; upgrade?: boolean };
+    ioOpts.transports = ['polling'];
+    ioOpts.upgrade = false;
+
+    // Если сокет уже подключён по polling (например, upgradeError при попытке апгрейда в WS) —
+    // оставляем живое соединение без разрыва и просто блокируем будущие апгрейды.
+    if (this.connected && readSocketEngineTransport(this.socket) === 'polling') {
+      this.engineTransport = 'polling';
+      if (!wasPreferPolling) {
+        this.pushLog(`relay client downgrade WS -> HTTP Polling (${reason}) [live polling kept]`);
+      }
+      return;
+    }
+
+    if (wasPreferPolling && this.connected) {
+      return;
+    }
+
+    this.connected = false;
+    this.clearJoinRetryTimer();
+    this.engineTransport = 'polling';
+    this.channelStatus = 'JOINING';
+    this.pushLog(`relay client downgrade WS -> HTTP Polling (${reason}) [fast reconnect]`);
+    this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
+
+    if (this.pending) {
+      this.refreshPendingTimeoutForReconnect(this.pending);
+    }
+
+    const stale = this.socket;
+    stale.removeAllListeners();
+    stale.io.removeAllListeners();
+    stale.disconnect();
+
+    this.socket = this.createSocket(['polling'], false);
+    this.attachListeners(this.socket);
   }
 
   public get playerClientId(): string {
@@ -849,64 +1121,123 @@ export class RelayClientTransport implements IOnlineClientTransport {
     );
   }
 
-  private attachListeners(): void {
+  private attachListeners(socket: Socket): void {
     this.channelStatus = 'JOINING';
-    this.callbacks.onStatusChanged('CONNECTING');
+    this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
     this.emitDiagnostics();
 
-    this.socket.on('connect', () => {
-      if (this.disconnected) return;
-      this.connected = true;
-      this.channelStatus = 'SUBSCRIBED';
-      this.lastError = null;
-      this.engineTransport = readSocketEngineTransport(this.socket);
-      const label = formatCloudTransportLabel(toRelayTransportMode(this.engineTransport));
-      this.pushLog(`relay client connected: ${label} (${this.relayServerUrl})`);
-
-      const engine = (this.socket.io as unknown as {
-        engine?: { on?: (ev: string, fn: (tr: { name?: string }) => void) => void };
-      })?.engine;
-      engine?.on?.('upgrade', (tr) => {
-        if (this.disconnected) return;
+    const hookedEngines = new WeakSet<object>();
+    const bindEngineListeners = () => {
+      if (this.disconnected || this.socket !== socket) return;
+      const engine = readSocketEngine(socket);
+      if (!engine || hookedEngines.has(engine)) return;
+      hookedEngines.add(engine);
+      engine.on?.('upgrade', (rawTr) => {
+        if (this.disconnected || this.socket !== socket) return;
+        const tr = rawTr as { name?: string } | undefined;
         const upgraded: RelayEngineTransportName = tr?.name === 'polling' ? 'polling' : 'websocket';
+        if (upgraded === 'websocket') {
+          this.upgradedToWebSocket = true;
+        }
         if (upgraded !== this.engineTransport) {
           this.engineTransport = upgraded;
           this.pushLog(`relay client upgraded -> ${formatCloudTransportLabel(toRelayTransportMode(upgraded))}`);
         }
       });
+      engine.on?.('upgradeError', (err) => {
+        if (this.disconnected || this.socket !== socket) return;
+        const errMsg = err && typeof err === 'object' && 'message' in err
+          ? String((err as { message?: unknown }).message)
+          : 'upgradeError';
+        this.downgradeToPolling(`upgradeError: ${errMsg}`);
+      });
+    };
+
+    socket.io.on('open', bindEngineListeners);
+    bindEngineListeners();
+
+    socket.on('connect', () => {
+      if (this.disconnected || this.socket !== socket) return;
+      this.connected = true;
+      this.channelStatus = 'SUBSCRIBED';
+      this.lastError = null;
+      this.engineTransport = readSocketEngineTransport(socket);
+      if (this.engineTransport === 'polling') {
+        this.upgradedToWebSocket = false;
+      } else if (this.allowPollingFallback) {
+        // Апгрейд до WS мог завершиться до события namespace `connect`
+        this.upgradedToWebSocket = true;
+      }
+      const label = formatCloudTransportLabel(toRelayTransportMode(this.engineTransport));
+      this.pushLog(`relay client connected: ${label} (${this.relayServerUrl})`);
+
+      bindEngineListeners();
 
       this.emitClientJoin('connect');
     });
 
-    this.socket.on('disconnect', (reason) => {
-      if (this.disconnected) return;
+    socket.on('disconnect', (reason) => {
+      if (this.disconnected || this.socket !== socket) return;
+      const prevTransport = this.engineTransport;
+      const wasUpgraded = this.upgradedToWebSocket;
       this.connected = false;
       this.channelStatus = 'CLOSED';
       this.pushLog(`relay client disconnected (${reason})`);
+
+      if (
+        !this.preferPolling &&
+        this.allowPollingFallback &&
+        prevTransport === 'websocket' &&
+        isAbnormalWsDisconnectReason(reason)
+      ) {
+        const nowMono = monotonicNow();
+        this.wsDropTimestamps.push(nowMono);
+        pruneWsDropTimestamps(this.wsDropTimestamps, nowMono);
+        if (
+          reason === 'transport error' ||
+          wasUpgraded ||
+          this.wsDropTimestamps.length >= WS_DROP_THRESHOLD
+        ) {
+          this.downgradeToPolling(`disconnect:${reason}`);
+          return;
+        }
+      }
+
       this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
     });
 
-    this.socket.on('connect_error', (err) => {
-      if (this.disconnected) return;
+    socket.on('connect_error', (err) => {
+      if (this.disconnected || this.socket !== socket) return;
       this.connected = false;
       this.channelStatus = 'CHANNEL_ERROR';
       this.lastError = err?.message ? String(err.message).slice(0, 140) : 'connect_error';
       this.pushLog(`relay client connect_error: ${this.lastError}`);
+
+      const firstConfigured = (socket.io.opts as { transports?: RelayEngineTransportName[] })?.transports?.[0];
+      if (
+        !this.preferPolling &&
+        this.allowPollingFallback &&
+        isWebSocketConnectError(err, this.engineTransport, firstConfigured)
+      ) {
+        this.downgradeToPolling(`connect_error: ${this.lastError}`);
+        return;
+      }
+
       this.callbacks.onStatusChanged(this.receivedSnapshot ? 'RECONNECTING' : 'CONNECTING');
     });
 
-    this.socket.on('room:snapshot', (msg: { snapshot?: PublicDraftSnapshot; hostBuildId?: string } | undefined) => {
-      if (this.disconnected || !msg) return;
+    socket.on('room:snapshot', (msg: { snapshot?: PublicDraftSnapshot; hostBuildId?: string } | undefined) => {
+      if (this.disconnected || this.socket !== socket || !msg) return;
       if (msg.hostBuildId) {
         this.hostBuildId = msg.hostBuildId;
       }
       this.applyIncomingSnapshot(msg.snapshot);
     });
 
-    this.socket.on(
+    socket.on(
       'room:action_result',
       (msg: { clientId?: string; actionId?: string; ok?: boolean; error?: string | null; hostBuildId?: string } | undefined) => {
-        if (this.disconnected || !msg) return;
+        if (this.disconnected || this.socket !== socket || !msg) return;
         if (msg.hostBuildId) this.hostBuildId = msg.hostBuildId;
         if (msg.clientId !== this.clientId || msg.actionId !== this.pending?.actionId) return;
         if (msg.ok) {
@@ -923,16 +1254,16 @@ export class RelayClientTransport implements IOnlineClientTransport {
       },
     );
 
-    this.socket.on('room:player_joined', (msg: { clientId?: string } | undefined) => {
-      if (this.disconnected) return;
+    socket.on('room:player_joined', (msg: { clientId?: string } | undefined) => {
+      if (this.disconnected || this.socket !== socket) return;
       if (msg?.clientId === this.clientId) {
         this.guestRegistered = true;
         this.pushLog('relay recv player_joined');
       }
     });
 
-    this.socket.on('room:presence', (summary: Partial<CloudPresenceSummary> | undefined) => {
-      if (this.disconnected || !summary) return;
+    socket.on('room:presence', (summary: Partial<CloudPresenceSummary> | undefined) => {
+      if (this.disconnected || this.socket !== socket || !summary) return;
       this.callbacks.onPresenceChanged?.({
         hostOnline: Boolean(summary.hostOnline),
         playerOnline: Boolean(summary.playerOnline),
@@ -941,13 +1272,13 @@ export class RelayClientTransport implements IOnlineClientTransport {
       });
     });
 
-    this.socket.on('room:toast', (toast: PublicEventToast | undefined) => {
-      if (this.disconnected || !toast || typeof toast.message !== 'string') return;
+    socket.on('room:toast', (toast: PublicEventToast | undefined) => {
+      if (this.disconnected || this.socket !== socket || !toast || typeof toast.message !== 'string') return;
       this.callbacks.onToast?.(toast);
     });
 
-    this.socket.on('room:closed', (msg: { reason?: string } | undefined) => {
-      if (this.disconnected) return;
+    socket.on('room:closed', (msg: { reason?: string } | undefined) => {
+      if (this.disconnected || this.socket !== socket) return;
       const reason = msg?.reason || 'Хост закрыл комнату.';
       this.pushLog(`relay room_closed: ${reason}`);
       this.callbacks.onRoomClosed(reason);
@@ -1146,6 +1477,24 @@ export class RelayClientTransport implements IOnlineClientTransport {
     );
   }
 
+  private handlePendingCommandTimeout(cmd: PendingRelayCommand): void {
+    if (this.pending?.actionId !== cmd.actionId) return;
+    const transportLabel = formatCloudTransportLabel(toRelayTransportMode(this.engineTransport));
+    const transportReconnecting =
+      !this.connected ||
+      this.channelStatus === 'CLOSED' ||
+      this.channelStatus === 'CHANNEL_ERROR' ||
+      this.channelStatus === 'CONNECTING' ||
+      this.channelStatus === 'JOINING';
+    const msg = transportReconnecting
+      ? `Нет подтверждения от хоста: переподключение транспорта (${transportLabel}${this.lastError ? ` · ${this.lastError}` : ` · ${this.channelStatus}`}). Запрошена синхронизация.`
+      : `Нет подтверждения от хоста 5с (${transportLabel} · ${this.lastSendResult} · фаза: ${this.phase}). Запрошена синхронизация.`;
+    this.pushLog(`relay timeout ${cmd.actionId}: ${msg}`);
+    this.clearPending(msg);
+    this.sendClientDiag('command_timeout', msg);
+    this.requestSync();
+  }
+
   private sendCommand(
     event: 'player_ready' | 'player_action',
     body: { ready: boolean } | { action: GuestAllowedDraftAction },
@@ -1182,15 +1531,7 @@ export class RelayClientTransport implements IOnlineClientTransport {
         }
       }, CLOUD_COMMAND_RETRY_2_MS),
       timer: setTimeout(() => {
-        if (this.pending?.actionId !== actionId) return;
-        const transportLabel = formatCloudTransportLabel(toRelayTransportMode(this.engineTransport));
-        const msg = isBuildVersionMismatch(this.hostBuildId, this.clientBuildId)
-          ? `Нет подтверждения от хоста (несовпадение версий: хост ${this.hostBuildId} ≠ сайт ${this.clientBuildId} — обновите страницу).`
-          : `Нет подтверждения от хоста 5с (${transportLabel} · ${this.lastSendResult} · фаза: ${this.phase}). Запрошена синхронизация.`;
-        this.pushLog(`relay timeout ${actionId}: ${msg}`);
-        this.clearPending(msg);
-        this.sendClientDiag('command_timeout', msg);
-        this.requestSync();
+        this.handlePendingCommandTimeout(cmd);
       }, CLOUD_COMMAND_TIMEOUT_MS),
     };
 

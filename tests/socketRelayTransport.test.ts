@@ -689,4 +689,369 @@ describe('Собственный релей-сервер Socket.IO (relay-server
       await host.closeRoom('Тест очереди завершён');
     }
   }, 15_000);
+
+  it('автоматически откатывается WS → HTTP Polling при обрыве и блокировке WebSocket на этапе BAN_FORMATION и доставляет действие без зацикливания', async () => {
+    // Поднимаем изолированный релей-сервер, у которого посреди матча жёстко блокируем все WebSocket-апгрейды
+    const wsKillRelay = createRelayServer({ publicDir: path.resolve('relay-server/public') });
+    let blockWebSockets = false;
+    const rawWsSockets = new Set<{ destroy: () => void }>();
+
+    // Перехватываем HTTP upgrade ДО обработчика Engine.IO
+    const originalUpgradeListeners = wsKillRelay.httpServer.listeners('upgrade').slice();
+    wsKillRelay.httpServer.removeAllListeners('upgrade');
+    wsKillRelay.httpServer.on(
+      'upgrade',
+      (
+        req: unknown,
+        socket: { destroy: () => void; once: (ev: string, fn: () => void) => void },
+        head: unknown,
+      ) => {
+      if (blockWebSockets) {
+        socket.destroy();
+        return;
+      }
+      rawWsSockets.add(socket);
+      socket.once('close', () => rawWsSockets.delete(socket));
+      for (const listener of originalUpgradeListeners) {
+        (listener as (...args: unknown[]) => void).call(wsKillRelay.httpServer, req, socket, head);
+      }
+    });
+
+    const { port } = await wsKillRelay.listen(0, '127.0.0.1');
+    const killBaseUrl = `http://127.0.0.1:${port}`;
+    const roomCode = 'WSFAIL1';
+    const playerPin = 'WsFailPin88';
+    const settings: DraftSettings = {
+      ...DEFAULT_DRAFT_SETTINGS,
+      appMode: 'ONLINE',
+      formationId: '4-2-1-3',
+      formationSelectionMode: 'veto',
+      formationVetoPoolSize: 5,
+      formationVetoFirstBan: 'RED',
+    };
+    const lobbyState: LobbyState = {
+      phase: 'LOBBY',
+      roomId: roomCode,
+      hostBuildId: 'test888',
+      roomPin: roomCode,
+      spectatorCount: 0,
+      transportMode: 'CLOUD',
+      port: 0,
+      appMode: 'ONLINE',
+      controlMode: 'PLAYERS',
+      formationId: '4-2-1-3',
+      hostSide: 'RED',
+      hostName: 'HostWs',
+      guestName: null,
+      participants: [
+        {
+          clientId: 'host-ws',
+          socketId: 'relay-host',
+          name: 'HostWs',
+          role: 'HOST',
+          side: 'RED',
+          ready: true,
+          connected: true,
+          connectedAt: new Date().toISOString(),
+        },
+      ],
+      addresses: [],
+      primaryLanUrl: '',
+      tunnel: { status: 'IDLE', downloadUrl: '', recommendedDir: '' },
+      settings,
+    };
+
+    let stateVersion = 1;
+    let draftState: DraftState | null = null;
+    let hostDiag = null as CloudDiagnosticsSnapshot | null;
+    let guestDiag = null as CloudDiagnosticsSnapshot | null;
+    let guestSnap = null as PublicDraftSnapshot | null;
+    const guestErrors: string[] = [];
+    let hostTransport!: RelayHostTransport;
+
+    const publishHost = () => {
+      stateVersion += 1;
+      hostTransport.broadcastSnapshot(true);
+    };
+
+    // Дефолтные транспорты (без переопределения): polling -> upgrade to websocket
+    hostTransport = new RelayHostTransport({
+      relayServerUrl: killBaseUrl,
+      roomId: roomCode,
+      playerPin,
+      hostName: 'HostWs',
+      hostClientId: 'host-ws',
+      hostBuildId: 'test888',
+      callbacks: {
+        buildSnapshot: (hostNow) =>
+          buildPublicDraftSnapshot(draftState, {
+            roomId: roomCode,
+            hostBuildId: 'test888',
+            phase: lobbyState.phase,
+            stateVersion,
+            hostNow,
+            lobby: {
+              controlMode: lobbyState.controlMode,
+              formationId: lobbyState.formationId,
+              hostSide: lobbyState.hostSide,
+              hostName: lobbyState.hostName,
+              guestName: lobbyState.guestName,
+              participants: lobbyState.participants,
+              settings: lobbyState.settings,
+            },
+          }),
+        onPresenceChanged: () => {},
+        onDiagnosticsChanged: (d) => {
+          hostDiag = d;
+        },
+        onPlayerJoin: ({ clientId, name }) => {
+          if (!lobbyState.participants.some((p) => p.role === 'GUEST')) {
+            lobbyState.participants.push({
+              clientId,
+              socketId: 'relay-guest',
+              name,
+              role: 'GUEST',
+              side: 'BLUE',
+              ready: false,
+              connected: true,
+              connectedAt: new Date().toISOString(),
+            });
+          }
+          lobbyState.guestName = name;
+          publishHost();
+        },
+        onPlayerReady: ({ ready }) => {
+          const guest = lobbyState.participants.find((p) => p.role === 'GUEST');
+          if (guest) guest.ready = ready;
+          publishHost();
+        },
+        onPlayerAction: ({ action }) => {
+          if (!draftState) return 'Матч ещё не начался.';
+          const res = applyDraftAction(
+            draftState,
+            action,
+            { isHost: false, actorSide: 'BLUE' },
+            Date.now(),
+            { sourceCards: REAL_CARDS, packFilters: { minOvr: 75, prioritizeSpecialCards: true } },
+          );
+          if (!res.ok) return res.message;
+          draftState = res.state;
+          publishHost();
+        },
+      },
+    });
+
+    const guestTransport = new RelayClientTransport({
+      relayServerUrl: killBaseUrl,
+      roomId: roomCode,
+      role: 'player',
+      clientId: 'guest-ws',
+      pin: playerPin,
+      playerName: 'GuestWs',
+      clientBuildId: 'test888',
+      callbacks: {
+        onSnapshot: (snap) => {
+          guestSnap = snap;
+        },
+        onDiagnosticsChanged: (d) => {
+          guestDiag = d;
+        },
+        onPending: (_pending, error) => {
+          if (error) guestErrors.push(error);
+        },
+        onRoomClosed: () => {},
+        onStatusChanged: () => {},
+      },
+    });
+
+    try {
+      // 1. В лобби оба подключаются и апгрейдятся до relay (websocket)
+      await waitFor(() => hostDiag?.transportMode === 'relay_websocket', 4000, 'host upgraded to websocket');
+      await waitFor(() => guestDiag?.transportMode === 'relay_websocket' && guestSnap !== null, 4000, 'guest upgraded to websocket');
+
+      guestTransport.sendPlayerReady(true);
+      await waitFor(
+        () => Boolean(lobbyState.participants.find((p) => p.role === 'GUEST')?.ready),
+        4000,
+        'guest ready in lobby',
+      );
+
+      // 2. Переход LOBBY -> FORMATION_VETO: Красный банит '3-5-2', очередь переходит к Синему
+      draftState = createInitialDraftState({ settings, sourceCards: REAL_CARDS, seed: 202705 });
+      lobbyState.phase = 'DRAFTING';
+      const redBan = applyDraftAction(
+        draftState,
+        { type: 'BAN_FORMATION', formationId: '3-5-2' },
+        { isHost: true, actorSide: 'RED' },
+        Date.now(),
+      );
+      expect(redBan.ok).toBe(true);
+      draftState = redBan.state;
+      publishHost();
+
+      await waitFor(
+        () =>
+          guestSnap?.draft?.status === 'FORMATION_VETO' &&
+          guestSnap.draft.formationVeto?.currentTurnSide === 'BLUE',
+        4000,
+        'guest entered formation veto on BLUE turn',
+      );
+
+      // 3. Посреди вето жёстко блокируем WebSocket на сервере и рвём все активные WS-сокеты!
+      blockWebSockets = true;
+      for (const s of rawWsSockets) {
+        s.destroy();
+      }
+      rawWsSockets.clear();
+
+      // Синий отправляет BAN_FORMATION прямо в момент обрыва WS
+      guestTransport.sendPlayerAction({ type: 'BAN_FORMATION', formationId: '4-4-2' });
+
+      // 4. Оба обязаны мгновенно откатиться в relay (polling) без 5-секундных циклов websocket error,
+      // а BAN_FORMATION (4-4-2) обязан успешно дойти и примениться на хосте!
+      await waitFor(
+        () =>
+          guestDiag?.transportMode === 'relay_polling' &&
+          guestDiag?.transportLabel === 'relay (polling)',
+        4000,
+        'guest downgraded to relay (polling)',
+      );
+      await waitFor(
+        () =>
+          hostDiag?.transportMode === 'relay_polling' &&
+          hostDiag?.transportLabel === 'relay (polling)',
+        4000,
+        'host downgraded to relay (polling)',
+      );
+      await waitFor(
+        () =>
+          Boolean(
+            draftState?.formationVeto?.bans.some(
+              (b) => b.formationId === '4-4-2' && b.by === 'BLUE',
+            ),
+          ),
+        5000,
+        'BAN_FORMATION delivered over polling after WS drop',
+      );
+      await waitFor(
+        () =>
+          Boolean(
+            guestSnap?.draft?.formationVeto?.bans.some(
+              (b) => b.formationId === '4-4-2' && b.by === 'BLUE',
+            ),
+          ),
+        4000,
+        'guest received updated veto snapshot over polling',
+      );
+
+      // Никаких ошибок таймаута и повторных WS-попыток
+      expect(guestErrors).toEqual([]);
+      const guestSocketOpts = (
+        guestTransport as unknown as { socket: { io: { opts: { transports?: string[]; upgrade?: boolean } } } }
+      ).socket.io.opts;
+      expect(guestSocketOpts.transports).toEqual(['polling']);
+      expect(guestSocketOpts.upgrade).toBe(false);
+    } finally {
+      await guestTransport.disconnect();
+      await hostTransport.closeRoom('Тест отката WS завершён');
+      await wsKillRelay.close();
+    }
+  }, 20_000);
+
+  it('при connect_error: websocket error мгновенно переходит в polling без 5с цикла и не подменяет транспортную ошибку несовпадением версий', async () => {
+    const blockedWsRelay = createRelayServer({ publicDir: path.resolve('relay-server/public') });
+    blockedWsRelay.httpServer.removeAllListeners('upgrade');
+    blockedWsRelay.httpServer.on('upgrade', (_req: unknown, socket: { destroy: () => void }) => {
+      socket.destroy();
+    });
+    const { port } = await blockedWsRelay.listen(0, '127.0.0.1');
+    const blockedUrl = `http://127.0.0.1:${port}`;
+    const roomCode = 'WSERR1';
+    const playerPin = 'WsErrPin77';
+
+    const host = new RelayHostTransport({
+      relayServerUrl: blockedUrl,
+      roomId: roomCode,
+      playerPin,
+      hostName: 'HostErr',
+      hostClientId: 'host-err',
+      hostBuildId: 'new9999',
+      transports: ['websocket', 'polling'],
+      callbacks: {
+        buildSnapshot: (hostNow) =>
+          buildPublicDraftSnapshot(null, {
+            roomId: roomCode,
+            hostBuildId: 'new9999',
+            phase: 'LOBBY',
+            stateVersion: 1,
+            hostNow,
+          }),
+        onPresenceChanged: () => {},
+        onPlayerJoin: () => {},
+        onPlayerReady: () => {},
+        onPlayerAction: () => {},
+      },
+    });
+
+    let clientDiag = null as CloudDiagnosticsSnapshot | null;
+    let clientSnap = null as PublicDraftSnapshot | null;
+    const client = new RelayClientTransport({
+      relayServerUrl: blockedUrl,
+      roomId: roomCode,
+      role: 'player',
+      clientId: 'guest-err',
+      pin: playerPin,
+      playerName: 'GuestErr',
+      clientBuildId: 'old1111', // намеренно отличается от hostBuildId
+      transports: ['websocket', 'polling'],
+      callbacks: {
+        onSnapshot: (s) => {
+          clientSnap = s;
+        },
+        onDiagnosticsChanged: (d) => {
+          clientDiag = d;
+        },
+        onRoomClosed: () => {},
+        onStatusChanged: () => {},
+      },
+    });
+
+    try {
+      const started = Date.now();
+      await waitFor(
+        () => clientDiag?.transportMode === 'relay_polling' && clientSnap !== null,
+        4000,
+        'client auto-downgraded from websocket error to polling',
+      );
+      expect(Date.now() - started).toBeLessThan(3500);
+      expect(clientDiag?.transportLabel).toBe('relay (polling)');
+      expect(host.getDiagnostics().transportMode).toBe('relay_polling');
+
+      // Проверяем текст таймаута при оборванном транспорте даже при разных buildId:
+      // должен указывать на переподключение транспорта, а не путать "несовпадением версий"
+      const clientAny = client as unknown as {
+        connected: boolean;
+        channelStatus: string;
+        lastError: string | null;
+        pending?: { actionId: string };
+        handlePendingCommandTimeout: (cmd: { actionId: string }) => void;
+        callbacks: { onPending?: (p: boolean, err?: string) => void };
+      };
+      let capturedTimeoutMsg = '';
+      clientAny.callbacks.onPending = (_p, err) => {
+        if (err) capturedTimeoutMsg = err;
+      };
+      clientAny.connected = false;
+      clientAny.channelStatus = 'CHANNEL_ERROR';
+      clientAny.lastError = 'websocket error';
+      clientAny.pending = { actionId: 'test-timeout-1' };
+      clientAny.handlePendingCommandTimeout({ actionId: 'test-timeout-1' });
+      expect(capturedTimeoutMsg).toContain('переподключение транспорта');
+      expect(capturedTimeoutMsg).not.toContain('несовпадение версий');
+    } finally {
+      await client.disconnect();
+      await host.closeRoom('Тест connect_error завершён');
+      await blockedWsRelay.close();
+    }
+  }, 15_000);
 });
