@@ -24,6 +24,43 @@ const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 500;
 const DEFAULT_MAX_IMAGE_CACHE_BYTES = 40 * 1024 * 1024; // ~40 МБ RAM (клубы/лиги/нации/портреты)
 const DEFAULT_MAX_DISK_CACHE_BYTES = 200 * 1024 * 1024; // ~200 МБ постоянного кэша (/data/img-cache)
 const IMAGE_PROXY_USER_AGENT = 'FC27DraftImageProxy/1.0';
+const DEFAULT_DB_MANIFEST_TTL_MS = 15 * 60 * 1000; // 15 минут TTL кэша манифеста БД
+const DEFAULT_DB_UPSTREAM_TIMEOUT_MS = 20 * 1000; // 20 секунд таймаут на GitHub Releases
+const MAX_DB_BUNDLE_BYTES = 16 * 1024 * 1024; // 16 МБ верхний предел безопасности
+const DEFAULT_DB_UPSTREAM_MANIFEST_URL =
+  process.env.DB_UPSTREAM_MANIFEST_URL ||
+  'https://github.com/MitraRL/FC-draft_WS/releases/download/db-latest/db-manifest.json';
+const DEFAULT_DB_UPSTREAM_BUNDLE_URL =
+  process.env.DB_UPSTREAM_BUNDLE_URL ||
+  'https://github.com/MitraRL/FC-draft_WS/releases/download/db-latest/db-bundle.json.gz';
+
+function resolveDefaultDbCacheDir() {
+  const envDir = typeof process.env.DB_CACHE_DIR === 'string' ? process.env.DB_CACHE_DIR.trim() : '';
+  if (envDir) return path.resolve(envDir);
+  if (process.platform !== 'win32') {
+    try {
+      fs.accessSync('/data', fs.constants.W_OK);
+      return '/data/db-cache';
+    } catch {
+      // /data недоступна — используем локальную папку .cache/db-cache
+    }
+  }
+  return path.join(__dirname, '.cache', 'db-cache');
+}
+
+function isValidDbManifestObject(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  if (typeof obj.sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(obj.sha256)) return false;
+  if (typeof obj.updatedAt !== 'string' || !obj.updatedAt.trim()) return false;
+  if (typeof obj.cardsCount !== 'number' || !Number.isFinite(obj.cardsCount) || obj.cardsCount <= 0) {
+    return false;
+  }
+  return true;
+}
+
+function formatDbManifestEtag(sha256) {
+  return `"db-${String(sha256).toLowerCase().slice(0, 32)}"`;
+}
 
 function resolveDefaultImageCacheDir() {
   const envDir = typeof process.env.IMAGE_CACHE_DIR === 'string' ? process.env.IMAGE_CACHE_DIR.trim() : '';
@@ -381,6 +418,31 @@ export function createRelayServer(options = {}) {
       ? options.imageProxyDnsLookup
       : (hostname) => dns.lookup(hostname, { all: true });
 
+  // Настройки быстрого кэш-зеркала базы карточек (GitHub Release db-latest -> /data/db-cache)
+  const dbCacheDir =
+    options.dbCacheDir === null
+      ? null
+      : typeof options.dbCacheDir === 'string' && options.dbCacheDir.trim()
+        ? path.resolve(options.dbCacheDir.trim())
+        : resolveDefaultDbCacheDir();
+  const dbManifestTtlMs =
+    typeof options.dbManifestTtlMs === 'number' && options.dbManifestTtlMs >= 0
+      ? Math.floor(options.dbManifestTtlMs)
+      : DEFAULT_DB_MANIFEST_TTL_MS;
+  const dbUpstreamManifestUrl =
+    typeof options.dbUpstreamManifestUrl === 'string' && options.dbUpstreamManifestUrl.trim()
+      ? options.dbUpstreamManifestUrl.trim()
+      : DEFAULT_DB_UPSTREAM_MANIFEST_URL;
+  const dbUpstreamBundleUrl =
+    typeof options.dbUpstreamBundleUrl === 'string' && options.dbUpstreamBundleUrl.trim()
+      ? options.dbUpstreamBundleUrl.trim()
+      : DEFAULT_DB_UPSTREAM_BUNDLE_URL;
+  const dbUpstreamTimeoutMs =
+    typeof options.dbUpstreamTimeoutMs === 'number' && options.dbUpstreamTimeoutMs > 0
+      ? Math.floor(options.dbUpstreamTimeoutMs)
+      : DEFAULT_DB_UPSTREAM_TIMEOUT_MS;
+  const dbFetch = typeof options.dbFetch === 'function' ? options.dbFetch : globalThis.fetch;
+
   const startedAtMs = Date.now();
   const rooms = new Map();
   const imageCache = new Map();
@@ -388,6 +450,388 @@ export function createRelayServer(options = {}) {
   let diskCacheEnabled = Boolean(imageCacheDir);
   let diskCacheWritesSincePrune = 0;
   const inFlightImages = new Map();
+
+  let dbDiskCacheEnabled = Boolean(dbCacheDir);
+  if (dbDiskCacheEnabled && dbCacheDir) {
+    try {
+      fs.mkdirSync(dbCacheDir, { recursive: true });
+      fs.accessSync(dbCacheDir, fs.constants.W_OK | fs.constants.R_OK);
+    } catch {
+      dbDiskCacheEnabled = false;
+    }
+  }
+
+  let cachedDbManifest = null;
+  let cachedDbBundleMem = null; // { sha256, buffer } — резерв, если дисковый кэш отключён
+  let inFlightDbManifest = null;
+  let inFlightDbBundle = null;
+
+  const dbManifestFilePath = dbCacheDir ? path.join(dbCacheDir, 'db-manifest.json') : null;
+  const dbManifestMetaPath = dbCacheDir ? path.join(dbCacheDir, 'db-manifest.meta.json') : null;
+  const dbBundleFilePath = dbCacheDir ? path.join(dbCacheDir, 'db-bundle.json.gz') : null;
+  const dbBundleMetaPath = dbCacheDir ? path.join(dbCacheDir, 'db-bundle.meta.json') : null;
+
+  // Гидрация кэша манифеста с диска при старте сервера (чтобы пережить рестарт контейнера)
+  if (dbDiskCacheEnabled && dbManifestFilePath && fs.existsSync(dbManifestFilePath)) {
+    try {
+      const rawJson = fs.readFileSync(dbManifestFilePath, 'utf8');
+      const parsed = JSON.parse(rawJson);
+      if (isValidDbManifestObject(parsed)) {
+        let fetchedAt = 0;
+        if (dbManifestMetaPath && fs.existsSync(dbManifestMetaPath)) {
+          try {
+            const meta = JSON.parse(fs.readFileSync(dbManifestMetaPath, 'utf8'));
+            if (typeof meta?.fetchedAt === 'number' && Number.isFinite(meta.fetchedAt)) {
+              fetchedAt = meta.fetchedAt;
+            }
+          } catch {
+            // ignore meta read errors
+          }
+        }
+        cachedDbManifest = {
+          manifest: parsed,
+          rawJson,
+          etag: formatDbManifestEtag(parsed.sha256),
+          fetchedAt,
+        };
+      }
+    } catch {
+      // ignore corrupted startup cache
+    }
+  }
+
+  const writeAtomicFile = (targetPath, content) => {
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(tmpPath, content);
+      fs.renameSync(tmpPath, targetPath);
+      return true;
+    } catch {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      return false;
+    }
+  };
+
+  const fetchDbUpstreamWithTimeout = async (url, acceptHeader) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), dbUpstreamTimeoutMs);
+    try {
+      return await dbFetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'FC27DraftRelay/1.0',
+          Accept: acceptHeader,
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const resolveDbManifest = async () => {
+    const now = Date.now();
+    if (cachedDbManifest && now - cachedDbManifest.fetchedAt < dbManifestTtlMs) {
+      return { ok: true, entry: cachedDbManifest, cacheState: 'HIT' };
+    }
+
+    if (inFlightDbManifest) {
+      return inFlightDbManifest;
+    }
+
+    inFlightDbManifest = (async () => {
+      try {
+        const resp = await fetchDbUpstreamWithTimeout(dbUpstreamManifestUrl, 'application/json');
+        if (!resp.ok) {
+          if (cachedDbManifest) {
+            return { ok: true, entry: cachedDbManifest, cacheState: 'STALE' };
+          }
+          return {
+            ok: false,
+            status: resp.status === 404 ? 404 : 502,
+            error: `DB_MANIFEST_UPSTREAM_${resp.status}`,
+          };
+        }
+        const rawText = await resp.text();
+        let parsed;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          if (cachedDbManifest) {
+            return { ok: true, entry: cachedDbManifest, cacheState: 'STALE' };
+          }
+          return { ok: false, status: 502, error: 'DB_MANIFEST_INVALID_JSON' };
+        }
+        if (!isValidDbManifestObject(parsed)) {
+          if (cachedDbManifest) {
+            return { ok: true, entry: cachedDbManifest, cacheState: 'STALE' };
+          }
+          return { ok: false, status: 502, error: 'DB_MANIFEST_INVALID_SCHEMA' };
+        }
+        const normalizedRaw = JSON.stringify(parsed, null, 2);
+        const entry = {
+          manifest: parsed,
+          rawJson: normalizedRaw,
+          etag: formatDbManifestEtag(parsed.sha256),
+          fetchedAt: Date.now(),
+        };
+        cachedDbManifest = entry;
+        if (dbDiskCacheEnabled && dbManifestFilePath && dbManifestMetaPath) {
+          writeAtomicFile(dbManifestFilePath, normalizedRaw);
+          writeAtomicFile(
+            dbManifestMetaPath,
+            JSON.stringify({ fetchedAt: entry.fetchedAt, sha256: parsed.sha256 }),
+          );
+        }
+        return { ok: true, entry, cacheState: 'MISS' };
+      } catch {
+        if (cachedDbManifest) {
+          return { ok: true, entry: cachedDbManifest, cacheState: 'STALE' };
+        }
+        return { ok: false, status: 502, error: 'DB_MANIFEST_FETCH_FAILED' };
+      }
+    })().finally(() => {
+      inFlightDbManifest = null;
+    });
+
+    return inFlightDbManifest;
+  };
+
+  const readCachedDbBundleOnDisk = (expectedSha256) => {
+    if (!dbDiskCacheEnabled || !dbBundleFilePath || !dbBundleMetaPath) return null;
+    try {
+      if (!fs.existsSync(dbBundleFilePath) || !fs.existsSync(dbBundleMetaPath)) return null;
+      const meta = JSON.parse(fs.readFileSync(dbBundleMetaPath, 'utf8'));
+      if (String(meta?.sha256 || '').toLowerCase() !== expectedSha256) return null;
+      const stat = fs.statSync(dbBundleFilePath);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_DB_BUNDLE_BYTES) return null;
+      return { filePath: dbBundleFilePath, size: stat.size, sha256: expectedSha256 };
+    } catch {
+      return null;
+    }
+  };
+
+  const ensureDbBundleCached = async (manifestEntry) => {
+    const expectedSha = String(manifestEntry.manifest.sha256).toLowerCase();
+
+    const onDisk = readCachedDbBundleOnDisk(expectedSha);
+    if (onDisk) {
+      return { ok: true, ...onDisk, cacheState: 'HIT' };
+    }
+    if (!dbDiskCacheEnabled && cachedDbBundleMem && cachedDbBundleMem.sha256 === expectedSha) {
+      return {
+        ok: true,
+        buffer: cachedDbBundleMem.buffer,
+        size: cachedDbBundleMem.buffer.length,
+        sha256: expectedSha,
+        cacheState: 'HIT',
+      };
+    }
+
+    if (inFlightDbBundle && inFlightDbBundle.sha256 === expectedSha) {
+      return inFlightDbBundle.promise;
+    }
+
+    const promise = (async () => {
+      try {
+        const resp = await fetchDbUpstreamWithTimeout(
+          dbUpstreamBundleUrl,
+          'application/gzip, application/octet-stream, */*',
+        );
+        if (!resp.ok) {
+          return {
+            ok: false,
+            status: resp.status === 404 ? 404 : 502,
+            error: `DB_BUNDLE_UPSTREAM_${resp.status}`,
+          };
+        }
+        const arrBuf = await resp.arrayBuffer();
+        const buffer = Buffer.from(arrBuf);
+        if (buffer.length === 0 || buffer.length > MAX_DB_BUNDLE_BYTES) {
+          return { ok: false, status: 502, error: 'DB_BUNDLE_INVALID_SIZE' };
+        }
+        const actualSha = crypto.createHash('sha256').update(buffer).digest('hex').toLowerCase();
+        if (actualSha !== expectedSha) {
+          return { ok: false, status: 502, error: 'DB_BUNDLE_SHA256_MISMATCH' };
+        }
+        if (dbDiskCacheEnabled && dbBundleFilePath && dbBundleMetaPath) {
+          const wroteBundle = writeAtomicFile(dbBundleFilePath, buffer);
+          const wroteMeta = writeAtomicFile(
+            dbBundleMetaPath,
+            JSON.stringify({
+              sha256: actualSha,
+              version: manifestEntry.manifest.version,
+              updatedAt: manifestEntry.manifest.updatedAt,
+              gzipBytes: buffer.length,
+              savedAt: Date.now(),
+            }),
+          );
+          if (wroteBundle && wroteMeta) {
+            return {
+              ok: true,
+              filePath: dbBundleFilePath,
+              size: buffer.length,
+              sha256: actualSha,
+              cacheState: 'MISS',
+            };
+          }
+        }
+        cachedDbBundleMem = { sha256: actualSha, buffer };
+        return {
+          ok: true,
+          buffer,
+          size: buffer.length,
+          sha256: actualSha,
+          cacheState: 'MISS',
+        };
+      } catch {
+        return { ok: false, status: 502, error: 'DB_BUNDLE_FETCH_FAILED' };
+      }
+    })().finally(() => {
+      if (inFlightDbBundle && inFlightDbBundle.sha256 === expectedSha) {
+        inFlightDbBundle = null;
+      }
+    });
+
+    inFlightDbBundle = { sha256: expectedSha, promise };
+    return promise;
+  };
+
+  const applyDbCorsHeaders = (res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, If-None-Match');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Db-Cache, X-Db-Sha256');
+  };
+
+  const handleDbManifestRequest = async (req, res, method) => {
+    applyDbCorsHeaders(res);
+    if (method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    const result = await resolveDbManifest();
+    if (res.writableEnded) return;
+    if (!result.ok) {
+      res.statusCode = result.status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(method === 'HEAD' ? undefined : JSON.stringify({ ok: false, error: result.error }));
+      return;
+    }
+
+    const { entry, cacheState } = result;
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('X-Db-Cache', cacheState);
+    res.setHeader('X-Db-Sha256', entry.manifest.sha256);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+
+    if (matchesIfNoneMatch(req.headers['if-none-match'], entry.etag)) {
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
+
+    const body = Buffer.from(entry.rawJson, 'utf8');
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Length', String(body.length));
+    res.end(method === 'HEAD' ? undefined : body);
+  };
+
+  const handleDbBundleRequest = async (req, res, method) => {
+    applyDbCorsHeaders(res);
+    if (method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    const manifestRes = await resolveDbManifest();
+    if (res.writableEnded) return;
+    if (!manifestRes.ok) {
+      res.statusCode = manifestRes.status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(
+        method === 'HEAD' ? undefined : JSON.stringify({ ok: false, error: manifestRes.error }),
+      );
+      return;
+    }
+
+    const { entry } = manifestRes;
+    if (matchesIfNoneMatch(req.headers['if-none-match'], entry.etag)) {
+      res.statusCode = 304;
+      res.setHeader('ETag', entry.etag);
+      res.setHeader('X-Db-Cache', 'NOT_MODIFIED');
+      res.setHeader('X-Db-Sha256', entry.manifest.sha256);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.end();
+      return;
+    }
+
+    const bundleRes = await ensureDbBundleCached(entry);
+    if (res.writableEnded) return;
+    if (!bundleRes.ok) {
+      res.statusCode = bundleRes.status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(
+        method === 'HEAD' ? undefined : JSON.stringify({ ok: false, error: bundleRes.error }),
+      );
+      return;
+    }
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/gzip');
+    res.setHeader('Content-Disposition', 'inline; filename="db-bundle.json.gz"');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('X-Db-Cache', bundleRes.cacheState);
+    res.setHeader('X-Db-Sha256', bundleRes.sha256);
+    res.setHeader('Content-Length', String(bundleRes.size));
+
+    if (method === 'HEAD') {
+      res.end();
+      return;
+    }
+
+    if (bundleRes.filePath) {
+      const stream = fs.createReadStream(bundleRes.filePath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.statusCode = 500;
+          res.end('Internal Server Error');
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    res.end(bundleRes.buffer);
+  };
 
   if (diskCacheEnabled && imageCacheDir) {
     try {
@@ -750,6 +1194,33 @@ export function createRelayServer(options = {}) {
           res.statusCode = 502;
           res.setHeader('Content-Type', 'text/plain; charset=utf-8');
           res.end('IMAGE_PROXY_ERROR');
+        } else {
+          res.destroy();
+        }
+      });
+      return;
+    }
+
+    // Быстрое кэш-зеркало еженедельной базы карточек EA FC 27 (GitHub Release db-latest -> /data/db-cache)
+    if (pathname === '/api/db/manifest') {
+      void handleDbManifestRequest(req, res, method).catch(() => {
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ ok: false, error: 'DB_MANIFEST_INTERNAL_ERROR' }));
+        } else {
+          res.destroy();
+        }
+      });
+      return;
+    }
+
+    if (pathname === '/api/db/bundle.gz') {
+      void handleDbBundleRequest(req, res, method).catch(() => {
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ ok: false, error: 'DB_BUNDLE_INTERNAL_ERROR' }));
         } else {
           res.destroy();
         }

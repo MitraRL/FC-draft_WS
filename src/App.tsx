@@ -23,6 +23,7 @@ import {
   type CardType,
   type CardsDatabaseStats,
   type CloudOnlineConfig,
+  type DbBundleStatus,
   type DraftCard,
   type DraftSettings,
   type Fc27SyncProgress,
@@ -159,6 +160,16 @@ export function App() {
   const [syncProgress, setSyncProgress] = useState<Fc27SyncProgress | null>(null);
   const [futDbConfig, setFutDbConfig] = useState<FutDbConfig>(INITIAL_FUTDB_CONFIG);
   const [futDbSyncProgress, setFutDbSyncProgress] = useState<FutDbSyncProgress | null>(null);
+  const [dbBundleStatus, setDbBundleStatus] = useState<DbBundleStatus | null>(null);
+  const [dbBundleBusy, setDbBundleBusy] = useState(false);
+  const [dbBundleError, setDbBundleError] = useState('');
+  const [dbBundleNotice, setDbBundleNotice] = useState('');
+  const pendingBundleApplyRef = useRef<{ cards: DraftCard[]; stats: CardsDatabaseStats } | null>(null);
+  const isDraftActiveRef = useRef(false);
+  const latestSettingsRef = useRef(studioSettings);
+  latestSettingsRef.current = studioSettings;
+  const latestSessionRef = useRef(session);
+  latestSessionRef.current = session;
 
   const [draftPack, setDraftPack] = useState<GeneratedDraftPack>(() => {
     const isCloudWebGuest =
@@ -308,6 +319,9 @@ export function App() {
             try {
               const res = await window.electronBridge.readLocalCardsDb();
               if (res.ok) {
+                if (res.bundleStatus) {
+                  setDbBundleStatus(res.bundleStatus);
+                }
                 applyLoadedDatabase(res.cards, res.stats, res.tierThresholds, res.ovrThresholds);
                 return;
               }
@@ -906,6 +920,142 @@ export function App() {
     return result;
   };
 
+  const applyHotLoadedDatabase = useCallback((cards: DraftCard[], stats: CardsDatabaseStats) => {
+    const { cards: clean75 } = enforceHardMinOvr75(cards);
+    if (clean75.length < 30) return;
+    setCardDatabase(clean75);
+    setDbStats(stats);
+    const activeSettings = latestSettingsRef.current;
+    const activeSession = latestSessionRef.current;
+    try {
+      const mainFormation = activeSettings.useIndividualFormations
+        ? (activeSettings.redFormationId ?? activeSettings.formationId)
+        : activeSettings.formationId;
+      const secondaryFormation =
+        activeSettings.useIndividualFormations &&
+        activeSettings.blueFormationId &&
+        activeSettings.blueFormationId !== mainFormation
+          ? activeSettings.blueFormationId
+          : undefined;
+      const freshPack = generateDraftPack(
+        mainFormation,
+        {
+          minOvr: HARD_MIN_OVR,
+          prioritizeSpecialCards: true,
+          ggTierGrading: activeSettings.ggTierGrading,
+          tierCriteria: activeSettings.tierCriteria,
+          excludeUntradeableCards: activeSettings.excludeUntradeableCards,
+          leagueFilter: activeSettings.leagueFilter,
+          paceFilter: activeSettings.paceFilter,
+          specialCardsSharePercent: activeSettings.specialCardsSharePercent,
+          secondaryFormationId: secondaryFormation,
+          seed: Math.floor(Math.random() * 0x100000000),
+        },
+        clean75,
+      );
+      setDraftPack(freshPack);
+      if (activeSession.phase === 'LOBBY' && activeSession.isHost) {
+        void activeSession.updateLobbyConfig({ customPack: freshPack });
+      }
+    } catch {
+      // Не сбрасываем текущий пак при ошибке генерации
+    }
+  }, []);
+
+  // Подписка на фоновые обновления сжатого бандла БД (Stale-While-Revalidate)
+  useEffect(() => {
+    const bridge = window.electronBridge;
+    if (!bridge) return;
+    let active = true;
+    if (bridge.getDbBundleStatus) {
+      void bridge.getDbBundleStatus().then((st) => {
+        if (active && st) setDbBundleStatus(st);
+      }).catch(() => undefined);
+    }
+    const unsub = bridge.onDbBundleUpdated?.((payload) => {
+      if (!active) return;
+      if (payload.pendingApply || isDraftActiveRef.current) {
+        if (payload.cards && payload.stats) {
+          pendingBundleApplyRef.current = { cards: payload.cards, stats: payload.stats };
+        }
+        setDbBundleStatus({ ...payload.status, pendingApply: true });
+        setDbBundleNotice('Обновление базы скачано и применится сразу после завершения текущей партии.');
+        return;
+      }
+      setDbBundleStatus(payload.status);
+      if (payload.cards && payload.stats) {
+        applyHotLoadedDatabase(payload.cards, payload.stats);
+        setDbBundleNotice(`База обновлена (${payload.cards.length} карт).`);
+      }
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, [applyHotLoadedDatabase]);
+
+  const handleCheckDbBundleUpdate = useCallback(async () => {
+    const bridge = window.electronBridge;
+    if (!bridge?.checkDbBundleUpdate) return;
+    setDbBundleBusy(true);
+    setDbBundleError('');
+    setDbBundleNotice('');
+    try {
+      const res = await bridge.checkDbBundleUpdate({ isDraftActive: isDraftActiveRef.current });
+      setDbBundleStatus(res.status);
+      if (!res.ok) {
+        setDbBundleError(res.error);
+        return;
+      }
+      if (!res.updated) {
+        setDbBundleNotice(
+          res.pendingApply
+            ? 'Обновление уже скачано и ждёт завершения текущего драфта.'
+            : 'Установлена самая свежая версия базы.',
+        );
+        return;
+      }
+      if (res.pendingApply || isDraftActiveRef.current) {
+        if (res.cards && res.stats) {
+          pendingBundleApplyRef.current = { cards: res.cards, stats: res.stats };
+        }
+        setDbBundleNotice('Новая база скачана и применится после завершения текущего драфта.');
+        return;
+      }
+      if (res.cards && res.stats) {
+        applyHotLoadedDatabase(res.cards, res.stats);
+        setDbBundleNotice(`База успешно обновлена (${res.cards.length} карт).`);
+      }
+    } catch (error) {
+      setDbBundleError(error instanceof Error ? error.message : 'Ошибка проверки обновлений базы.');
+    } finally {
+      setDbBundleBusy(false);
+    }
+  }, [applyHotLoadedDatabase]);
+
+  const handleRollbackDbBundle = useCallback(async () => {
+    const bridge = window.electronBridge;
+    if (!bridge?.rollbackDbBundle) return;
+    setDbBundleBusy(true);
+    setDbBundleError('');
+    setDbBundleNotice('');
+    try {
+      const res = await bridge.rollbackDbBundle();
+      setDbBundleStatus(res.status);
+      if (!res.ok) {
+        setDbBundleError(res.error);
+        return;
+      }
+      pendingBundleApplyRef.current = null;
+      applyHotLoadedDatabase(res.cards, res.stats);
+      setDbBundleNotice(`Выполнен откат к резервной копии (.bak · ${res.cards.length} карт).`);
+    } catch (error) {
+      setDbBundleError(error instanceof Error ? error.message : 'Не удалось откатиться к .bak.');
+    } finally {
+      setDbBundleBusy(false);
+    }
+  }, [applyHotLoadedDatabase]);
+
   const [r2Status, setR2Status] = useState<import('@shared/types').FutggR2Status | null>(null);
   const [r2Busy, setR2Busy] = useState(false);
   const [r2Error, setR2Error] = useState('');
@@ -1171,6 +1321,30 @@ export function App() {
 
   const isDrafting = Boolean(session.draft) && (session.phase === 'DRAFTING' ||
     (session.appMode === 'ONLINE' && !session.cloudJoinPending));
+
+  useEffect(() => {
+    isDraftActiveRef.current = isDrafting;
+    if (isDrafting) return;
+
+    if (pendingBundleApplyRef.current) {
+      const pending = pendingBundleApplyRef.current;
+      pendingBundleApplyRef.current = null;
+      applyHotLoadedDatabase(pending.cards, pending.stats);
+      setDbBundleStatus((prev) => (prev ? { ...prev, pendingApply: false, lastUpdateResult: 'updated' } : prev));
+      setDbBundleNotice(`Отложенное обновление базы применено (${pending.cards.length} карт).`);
+      return;
+    }
+
+    if (dbBundleStatus?.pendingApply && window.electronBridge?.applyPendingDbBundle) {
+      void window.electronBridge.applyPendingDbBundle().then((res) => {
+        setDbBundleStatus(res.status);
+        if (res.ok && res.updated && res.cards && res.stats) {
+          applyHotLoadedDatabase(res.cards, res.stats);
+          setDbBundleNotice(`Отложенное обновление базы применено (${res.cards.length} карт).`);
+        }
+      }).catch(() => undefined);
+    }
+  }, [applyHotLoadedDatabase, dbBundleStatus?.pendingApply, isDrafting]);
   const studioActiveSettings = isDrafting && session.draft ? session.draft.settings : studioSettings;
   const studioActivePack: GeneratedDraftPack =
     isDrafting && session.draft
@@ -1330,6 +1504,18 @@ export function App() {
             onTestFutDbKey={session.isElectron ? handleTestFutDbKey : undefined}
             onSyncFutDb={session.isElectron ? handleSyncFutDb : undefined}
             onSyncSpecialCards={session.isElectron ? handleSyncSpecialCards : undefined}
+            dbBundle={
+              session.isElectron
+                ? {
+                    status: dbBundleStatus,
+                    busy: dbBundleBusy,
+                    error: dbBundleError,
+                    notice: dbBundleNotice,
+                    checkUpdate: handleCheckDbBundleUpdate,
+                    rollback: handleRollbackDbBundle,
+                  }
+                : undefined
+            }
             r2={session.isElectron ? { status: r2Status, busy: r2Busy, error: r2Error, sync: syncFutggR2Now } : undefined}
             onImportGgRatings={session.isElectron ? handleImportGgRatings : undefined}
             onStopSpecialCardsSync={session.isElectron ? () => { void window.electronBridge?.stopSpecialCardsSync(); } : undefined}

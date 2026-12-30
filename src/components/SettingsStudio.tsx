@@ -67,6 +67,7 @@ import {
   type CardsDatabaseStats,
   type CloudConnectionTestResult,
   type CloudOnlineConfig,
+  type DbBundleStatus,
   type OnlineTransportProvider,
   type DraftCard,
   type DraftSettings,
@@ -230,6 +231,14 @@ export interface SettingsStudioProps {
   onTestFutDbKey?: (apiKey?: string) => Promise<FutDbTestResult>;
   onSyncFutDb?: (request: FutDbSyncRequest) => Promise<FutDbSyncResponse>;
   onSyncSpecialCards?: (platform: FutMcpPlatform, selectMetadataFile?: boolean) => Promise<SpecialCardsSyncResponse | null>;
+  dbBundle?: {
+    status: DbBundleStatus | null;
+    busy: boolean;
+    error: string;
+    notice: string;
+    checkUpdate: () => Promise<void>;
+    rollback: () => Promise<void>;
+  };
   r2?: { status: import('@shared/types').FutggR2Status | null; busy: boolean; error: string; sync: () => Promise<void> };
   onImportGgRatings?: () => Promise<null | { ok: true; matched: number; newlyExcluded: number } | { ok: false; error: string }>;
   onStopSpecialCardsSync?: () => void;
@@ -287,6 +296,7 @@ export function SettingsStudio({
   onTestFutDbKey,
   onSyncFutDb,
   onSyncSpecialCards,
+  dbBundle,
   r2,
   onImportGgRatings,
   onStopSpecialCardsSync,
@@ -2136,6 +2146,112 @@ export function SettingsStudio({
           {/* ==================== ВКЛАДКА 3: БАЗА EA FC 27 — FUT-DB.com И КОНСТРУКТОР ==================== */}
           {activeTab === 'CONSTRUCTOR' && (
             <div className="space-y-4">
+              {dbBundle && (
+                <section className="space-y-3 rounded-2xl border border-sky-400/40 bg-gradient-to-br from-sky-500/[0.08] via-slate-950/85 to-emerald-500/[0.06] p-4 shadow-lg backdrop-blur-xl">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-extrabold text-white">
+                          Еженедельный бандл базы и GG-рейтинга
+                        </h3>
+                        <span className="rounded-full border border-sky-400/40 bg-sky-500/15 px-2 py-0.5 text-[10px] font-black uppercase tracking-wide text-sky-200">
+                          {dbBundle.status?.source === 'bundle_gz'
+                            ? 'gzip-бандл'
+                            : dbBundle.status?.source === 'seed_gz'
+                              ? 'стартовый gzip'
+                              : dbBundle.status?.source === 'legacy_json'
+                                ? 'legacy JSON'
+                                : 'автообновление'}
+                        </span>
+                        {dbBundle.status?.version && (
+                          <span className="rounded-full border border-white/15 bg-white/5 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
+                            v{dbBundle.status.version}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs text-slate-300">
+                        Дата базы:{' '}
+                        <span className="font-bold text-sky-200">
+                          {formatUpdatedAt(dbBundle.status?.updatedAt ?? dbStats.updatedAt)}
+                        </span>
+                        {' · '}Карт:{' '}
+                        <span className="font-bold text-white">
+                          {dbBundle.status?.cardsCount || dbStats.total}
+                        </span>
+                        {' · '}GG-рейтингов:{' '}
+                        <span className="font-bold text-emerald-300">
+                          {dbBundle.status?.ggrCount ?? 0}
+                        </span>
+                        {dbBundle.status?.gzipBytes ? (
+                          <>
+                            {' · '}Архив:{' '}
+                            <span className="font-mono font-semibold text-slate-200">
+                              {(dbBundle.status.gzipBytes / 1024).toFixed(1)} КБ
+                            </span>
+                          </>
+                        ) : null}
+                        {typeof dbBundle.status?.loadTimeMs === 'number' && (
+                          <>
+                            {' · '}Загрузка при старте:{' '}
+                            <span className="font-mono font-bold text-emerald-300">
+                              {dbBundle.status.loadTimeMs} мс
+                            </span>
+                          </>
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={dbBundle.busy || Boolean(r2?.busy) || specialSyncActive || isOpenSyncActive || isFutDbActive}
+                        onClick={() => void dbBundle.checkUpdate()}
+                        className="inline-flex items-center gap-2 rounded-xl bg-sky-400 px-3.5 py-2 text-xs font-extrabold text-slate-950 transition hover:bg-sky-300 disabled:opacity-50"
+                      >
+                        {dbBundle.busy ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        {dbBundle.busy ? 'Проверка обновления…' : 'Проверить обновления сейчас'}
+                      </button>
+
+                      {dbBundle.status?.hasBackup && (
+                        <button
+                          type="button"
+                          disabled={readOnly || dbBundle.busy}
+                          onClick={() => void dbBundle.rollback()}
+                          title={
+                            dbBundle.status.backupUpdatedAt
+                              ? `Резервная копия от ${formatUpdatedAt(dbBundle.status.backupUpdatedAt)}`
+                              : 'Восстановить предыдущую рабочую версию базы (.bak)'
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Откатить к резервной копии (.bak)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {dbBundle.status?.pendingApply && (
+                    <p role="status" className="rounded-xl border border-amber-400/35 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-200">
+                      Свежая версия базы уже скачана на диск и автоматически применится сразу после завершения текущего драфта.
+                    </p>
+                  )}
+                  {dbBundle.notice && !dbBundle.error && (
+                    <p role="status" className="text-xs font-semibold text-emerald-300">
+                      {dbBundle.notice}
+                    </p>
+                  )}
+                  {dbBundle.error && (
+                    <p role="alert" className="text-xs font-semibold text-rose-300">
+                      {dbBundle.error}
+                    </p>
+                  )}
+                </section>
+              )}
               {r2 && (
                 <section className="space-y-3 rounded-2xl border border-amber-400/40 bg-slate-950/80 p-4">
                   <div className="flex flex-wrap items-center gap-3">

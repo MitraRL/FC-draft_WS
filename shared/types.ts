@@ -773,6 +773,57 @@ export type FutggR2SyncResult =
   | { ok: true; status: FutggR2Status; cards: DraftCard[]; stats: CardsDatabaseStats }
   | { ok: false; error: string };
 
+/** Манифест предсобранного сжатого бандла базы карт и позиционных GG-рейтингов (`db-manifest.json`) */
+export interface DbBundleManifest {
+  version: string;
+  updatedAt: string;
+  sha256: string;
+  cardsCount: number;
+  ggrCount: number;
+  gzipBytes: number;
+  rawBytes?: number;
+  source?: string;
+}
+
+/** Состояние локального бандла базы (`db-bundle.json.gz`) и фонового Stale-While-Revalidate обновления */
+export interface DbBundleStatus {
+  version: string | null;
+  updatedAt: string | null;
+  sha256: string | null;
+  cardsCount: number;
+  ggrCount: number;
+  gzipBytes: number;
+  loadTimeMs: number | null;
+  source: 'bundle_gz' | 'seed_gz' | 'legacy_json' | 'none';
+  filePath?: string;
+  hasBackup: boolean;
+  backupUpdatedAt: string | null;
+  lastCheckAt: string | null;
+  lastUpdateResult: 'idle' | 'up_to_date' | 'updated' | 'pending_apply' | 'error';
+  lastError: string | null;
+  pendingApply: boolean;
+}
+
+export type DbBundleUpdateResult =
+  | {
+      ok: true;
+      updated: boolean;
+      pendingApply: boolean;
+      status: DbBundleStatus;
+      cards?: DraftCard[];
+      stats?: CardsDatabaseStats;
+    }
+  | { ok: false; error: string; status: DbBundleStatus };
+
+export type DbBundleRollbackResult =
+  | {
+      ok: true;
+      status: DbBundleStatus;
+      cards: DraftCard[];
+      stats: CardsDatabaseStats;
+    }
+  | { ok: false; error: string; status: DbBundleStatus };
+
 export interface DraftSettings {
   autoSyncFutggR2?: boolean;
   showGgRating?: boolean;
@@ -1305,7 +1356,7 @@ export interface ElectronBridgeApi {
   openExternalUrl: (url: string) => Promise<void>;
   readPersistedData: () => Promise<PersistedAppData | null>;
   writePersistedData: (data: PersistedAppData) => Promise<{ ok: boolean }>;
-  /** Чтение локальной базы fc27_cards_db.json (с автоудалением любых карт ниже 75 OVR) */
+  /** Чтение локальной базы fc27_cards_db.json / db-bundle.json.gz (с автоудалением любых карт ниже 75 OVR) */
   readLocalCardsDb: () => Promise<
     | {
         ok: true;
@@ -1315,6 +1366,8 @@ export interface ElectronBridgeApi {
         ovrThresholds: OvrTierThresholds;
         droppedBelow75: number;
         filePath?: string;
+        loadTimeMs?: number;
+        bundleStatus?: DbBundleStatus;
       }
     | { ok: false; error?: string }
   >;
@@ -1372,6 +1425,25 @@ export interface ElectronBridgeApi {
   syncSpecialCards: (request?: SpecialCardsSyncRequest, selectMetadataFile?: boolean) => Promise<SpecialCardsSyncResponse | null>;
   getFutggR2SyncStatus: () => Promise<FutggR2Status | null>;
   syncFutggR2Now: (automatic?: boolean) => Promise<FutggR2SyncResult>;
+  /** Статус предсобранного сжатого бандла db-bundle.json.gz (дата, кол-во карт/GG, время загрузки мс, наличие .bak) */
+  getDbBundleStatus?: () => Promise<DbBundleStatus>;
+  /** Проверка и фоновая/ручная загрузка обновления db-bundle.json.gz (Amvera mirror -> GitHub Release db-latest fallback) */
+  checkDbBundleUpdate?: (options?: { manual?: boolean; isDraftActive?: boolean }) => Promise<DbBundleUpdateResult>;
+  /** Применение уже скачанного в фоне обновления после завершения активного драфта */
+  applyPendingDbBundle?: () => Promise<DbBundleUpdateResult>;
+  /** Откат локального db-bundle.json.gz к резервной копии (.bak) */
+  rollbackDbBundle?: () => Promise<DbBundleRollbackResult>;
+  /** Подписка на фоновое обновление db-bundle.json.gz (Stale-While-Revalidate) */
+  onDbBundleUpdated?: (
+    callback: (payload: {
+      status: DbBundleStatus;
+      pendingApply?: boolean;
+      cards?: DraftCard[];
+      stats?: CardsDatabaseStats;
+      tierThresholds?: TierPriceThresholds;
+      ovrThresholds?: OvrTierThresholds;
+    }) => void,
+  ) => () => void;
   importGgRatings: () => Promise<null | { ok: true; cards: DraftCard[]; stats: CardsDatabaseStats; matched: number; newlyExcluded: number; sbcHints: number; objectiveHints: number } | { ok: false; error: string }>;
   /** Остановка активной загрузки спецкарт FUTMCP */
   stopSpecialCardsSync: () => Promise<{ ok: boolean }>;

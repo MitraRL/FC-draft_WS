@@ -1,0 +1,192 @@
+name: Weekly EA FC 27 DB & GG Bundle Update
+
+on:
+  schedule:
+    # Каждую субботу в 04:00 UTC (07:00 МСК — после пятничного промо)
+    - cron: '0 4 * * 6'
+  workflow_dispatch:
+    inputs:
+      skip_positional:
+        description: 'Пропустить допарсинг попозиционного GG (только r2.fut.gg)'
+        required: false
+        type: boolean
+        default: false
+      force_publish:
+        description: 'Опубликовать даже если sha256 не изменился'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: 'weekly-db-update'
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: db-latest
+
+jobs:
+  update-db-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download previous db-latest baseline (best-effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .tmp/prev-db .tmp/db-out
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release download "$RELEASE_TAG" \
+              --pattern "db-manifest.json" \
+              --pattern "db-bundle.json.gz" \
+              --dir .tmp/prev-db --clobber || true
+          fi
+          if [ -f .tmp/prev-db/db-manifest.json ]; then
+            echo "PREV_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/prev-db/db-manifest.json','utf8')).sha256 || '')")" >> "$GITHUB_ENV"
+          else
+            echo "PREV_SHA=" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build and validate db-bundle.json.gz
+        id: build_bundle
+        run: |
+          ARGS="--out-dir=.tmp/db-out"
+          if [ -f .tmp/prev-db/db-bundle.json.gz ]; then
+            ARGS="$ARGS --baseline=.tmp/prev-db/db-bundle.json.gz"
+          fi
+          if [ "${{ inputs.skip_positional }}" = "true" ]; then
+            ARGS="$ARGS --skip-positional"
+          fi
+
+          set +e
+          node scripts/build-db-bundle.mjs $ARGS > .tmp/build.log 2>&1
+          EXIT_CODE=$?
+          set -e
+
+          cat .tmp/build.log
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXIT_CODE" -eq 43 ]; then
+            {
+              echo "### ⚠️ Обновление базы приостановлено: HTTP 403 / Cloudflare challenge"
+              echo ""
+              echo "Источник вернул блокировку Cloudflare (код \`43\`). Существующий релиз \`$RELEASE_TAG\` **не затронут**."
+              echo ""
+              echo '```text'
+              tail -n 30 .tmp/build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 43
+          elif [ "$EXIT_CODE" -eq 42 ]; then
+            {
+              echo "### ❌ Обновление базы отклонено sanity-check (код 42)"
+              echo ""
+              echo "Собранная база не прошла проверку качества (>= 90% карт, OVR 75+, 6 статов, непустые GG). Существующий релиз \`$RELEASE_TAG\` **не затронут**."
+              echo ""
+              echo '```text'
+              tail -n 30 .tmp/build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 42
+          elif [ "$EXIT_CODE" -ne 0 ]; then
+            {
+              echo "### ❌ Сетевая или внутренняя ошибка сборки базы (код $EXIT_CODE)"
+              echo ""
+              echo "Существующий релиз \`$RELEASE_TAG\` **не затронут**."
+              echo ""
+              echo '```text'
+              tail -n 30 .tmp/build.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$EXIT_CODE"
+          fi
+
+      - name: Verify generated manifest and sha256
+        id: verify_bundle
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const crypto = require('node:crypto');
+            const zlib = require('node:zlib');
+            const manifest = JSON.parse(fs.readFileSync('.tmp/db-out/db-manifest.json', 'utf8'));
+            const gz = fs.readFileSync('.tmp/db-out/db-bundle.json.gz');
+            const actualSha = crypto.createHash('sha256').update(gz).digest('hex');
+            if (actualSha !== manifest.sha256) throw new Error('SHA256 mismatch');
+            const parsed = JSON.parse(zlib.gunzipSync(gz).toString('utf8'));
+            if (!Array.isArray(parsed.cards) || parsed.cards.length !== manifest.cardsCount) {
+              throw new Error('cardsCount mismatch');
+            }
+            console.log('Verified OK:', JSON.stringify(manifest));
+          "
+          NEW_SHA=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).sha256)")
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).version)")
+          UPDATED_AT=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).updatedAt)")
+          CARDS_COUNT=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).cardsCount)")
+          GGR_COUNT=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).ggrCount)")
+          GZIP_BYTES=$(node -e "console.log(JSON.parse(require('fs').readFileSync('.tmp/db-out/db-manifest.json','utf8')).gzipBytes)")
+          echo "new_sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "updated_at=$UPDATED_AT" >> "$GITHUB_OUTPUT"
+          echo "cards_count=$CARDS_COUNT" >> "$GITHUB_OUTPUT"
+          echo "ggr_count=$GGR_COUNT" >> "$GITHUB_OUTPUT"
+          echo "gzip_bytes=$GZIP_BYTES" >> "$GITHUB_OUTPUT"
+
+      - name: Publish rolling GitHub Release (db-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES=$(cat <<EOF
+          Автоматически обновлённая сжатая база EA SPORTS FC 27 (75+ OVR + попозиционные GG-рейтинги).
+
+          - **Версия:** \`${{ steps.verify_bundle.outputs.version }}\`
+          - **Обновлено:** \`${{ steps.verify_bundle.outputs.updated_at }}\`
+          - **Карт:** \`${{ steps.verify_bundle.outputs.cards_count }}\`
+          - **С GG-рейтингом:** \`${{ steps.verify_bundle.outputs.ggr_count }}\`
+          - **Размер \`db-bundle.json.gz\`:** \`${{ steps.verify_bundle.outputs.gzip_bytes }}\` байт
+          - **SHA-256:** \`${{ steps.verify_bundle.outputs.new_sha }}\`
+          EOF
+          )
+
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              .tmp/db-out/db-manifest.json \
+              .tmp/db-out/db-bundle.json.gz \
+              --title "EA FC 27 Database (Latest)" \
+              --notes "$NOTES"
+          else
+            gh release upload "$RELEASE_TAG" \
+              .tmp/db-out/db-manifest.json \
+              .tmp/db-out/db-bundle.json.gz \
+              --clobber
+            gh release edit "$RELEASE_TAG" \
+              --title "EA FC 27 Database (Latest)" \
+              --notes "$NOTES"
+          fi
+
+          {
+            echo "### ✅ Релиз \`$RELEASE_TAG\` успешно обновлён"
+            echo ""
+            echo "| Параметр | Значение |"
+            echo "|---|---|"
+            echo "| Версия | \`${{ steps.verify_bundle.outputs.version }}\` |"
+            echo "| Обновлено | \`${{ steps.verify_bundle.outputs.updated_at }}\` |"
+            echo "| Карт | \`${{ steps.verify_bundle.outputs.cards_count }}\` |"
+            echo "| С GG-рейтингом | \`${{ steps.verify_bundle.outputs.ggr_count }}\` |"
+            echo "| Размер gzip | \`${{ steps.verify_bundle.outputs.gzip_bytes }}\` байт |"
+            echo "| SHA-256 | \`${{ steps.verify_bundle.outputs.new_sha }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

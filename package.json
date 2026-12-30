@@ -19,6 +19,8 @@
     "build:exe:single": "npm run build && node scripts/build-exe.mjs --portable",
     "db:sync:fast": "node scripts/sync-positional-ggr.mjs --mode=delta",
     "db:sync:full": "node scripts/sync-positional-ggr.mjs --mode=full",
+    "db:bundle": "node scripts/build-db-bundle.mjs --from-local",
+    "db:bundle:sync": "node scripts/build-db-bundle.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

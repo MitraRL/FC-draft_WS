@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import type {
   DraftCard,
@@ -16,6 +17,11 @@ import type {
   TunnelState,
 } from '../shared/types';
 import { CardImageCache } from './cardImageCache';
+import {
+  DbBundleManager,
+  type DbBundleSeedLocation,
+  type LoadedDbBundle,
+} from './dbBundleManager';
 import { Fc27DatabaseSyncService, type Fc27DbPaths, type LoadedFc27Db } from './fc27Sync';
 import { FutDbSyncService, type FutDbAssetKind } from './futdbSync';
 import { DraftRoomServer } from './server';
@@ -39,6 +45,8 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null;
 let roomServer: DraftRoomServer | null = null;
 let cardImageCache: CardImageCache | null = null;
+let dbBundleManager: DbBundleManager | null = null;
+let initialBundleLoadPromise: Promise<LoadedDbBundle | null> | null = null;
 let fc27SyncService: Fc27DatabaseSyncService | null = null;
 let specialCardsSyncService: SpecialCardsSyncService | null = null;
 let futDbSyncService: FutDbSyncService | null = null;
@@ -241,6 +249,59 @@ function getFc27SyncService(): Fc27DatabaseSyncService {
   return fc27SyncService;
 }
 
+function resolveDbBundleSeeds(): DbBundleSeedLocation[] {
+  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
+  const execDir = path.dirname(process.execPath);
+  const distDir = path.join(__dirname, '../dist');
+  const projectRoot = path.join(__dirname, '..');
+  const appPath = app.getAppPath();
+  const resourcesDir = process.resourcesPath;
+
+  const candidateDirs = [
+    ...(portableDir ? [path.join(portableDir, 'data')] : []),
+    path.join(execDir, 'data'),
+    ...(resourcesDir ? [path.join(resourcesDir, 'data')] : []),
+    path.join(process.cwd(), 'public', 'data'),
+    path.join(distDir, 'data'),
+    path.join(appPath, 'dist', 'data'),
+    path.join(appPath, 'public', 'data'),
+    path.join(projectRoot, 'public', 'data'),
+  ];
+
+  const seen = new Set<string>();
+  const seeds: DbBundleSeedLocation[] = [];
+  for (const dir of candidateDirs) {
+    const key = path.resolve(dir).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    seeds.push({
+      bundlePath: path.join(dir, 'db-bundle.json.gz'),
+      manifestPath: path.join(dir, 'db-manifest.json'),
+    });
+  }
+  return seeds;
+}
+
+function getDbBundleManager(): DbBundleManager {
+  if (!dbBundleManager) {
+    const dataDir = path.join(resolveAppBaseDir(), 'data');
+    dbBundleManager = new DbBundleManager({
+      dataDir,
+      seedLocations: resolveDbBundleSeeds(),
+      onLog: (line) => appendOnlineSyncLogLine(line),
+      onUpdated: (payload) => {
+        if (payload.cards) {
+          registerCardsInCaches(payload.cards);
+        }
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('cards:dbBundleUpdated', payload);
+        }
+      },
+    });
+  }
+  return dbBundleManager;
+}
+
 function getFutDbSyncService(): FutDbSyncService {
   if (!futDbSyncService) {
     const baseDir = resolveAppBaseDir();
@@ -315,7 +376,7 @@ function getOrCreateRoomServer(): DraftRoomServer {
       ...paths,
       cardImageCache: getCardImageCache(),
       futDbAssetCache: getFutDbSyncService().getAssetCache(),
-      getSourceCards: () => getFc27SyncService().loadLocal()?.cards,
+      getSourceCards: () => getDbBundleManager().getCachedCards() ?? getFc27SyncService().loadLocal()?.cards,
       onTunnelUpdated: (tunnel: TunnelState) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('tunnel:updated', tunnel);
@@ -458,6 +519,14 @@ function registerIpcHandlers(): void {
       }
       getCardImageCache().resetSpecialMisses();
       registerCardsInCaches(result.cards);
+      void getDbBundleManager()
+        .persistCardsToBundleAsync({
+          cards: result.cards,
+          sourceLabel: result.stats.sourceLabel,
+          minGoldOvr: result.stats.minGoldOvr,
+          updatedAt: result.stats.updatedAt ?? undefined,
+        })
+        .catch(() => undefined);
     }
     return result;
   });
@@ -480,6 +549,16 @@ function registerIpcHandlers(): void {
         tierThresholds: db.tierThresholds,
         ovrThresholds: db.ovrThresholds,
       });
+      void getDbBundleManager()
+        .persistCardsToBundleAsync({
+          cards: saved.cards,
+          sourceLabel: saved.stats.sourceLabel,
+          minGoldOvr: saved.stats.minGoldOvr,
+          tierThresholds: db.tierThresholds,
+          ovrThresholds: db.ovrThresholds,
+          updatedAt: saved.stats.updatedAt ?? undefined,
+        })
+        .catch(() => undefined);
       const stored = path.join(resolveAppBaseDir(), 'data', 'futgg_ggr_map.json');
       if (path.resolve(picked.filePaths[0]) !== path.resolve(stored)) {
         fs.mkdirSync(path.dirname(stored), { recursive: true });
@@ -593,6 +672,16 @@ function registerIpcHandlers(): void {
       const updated = service.loadLocal(true);
       if (!updated) throw new Error('Не удалось открыть обновлённую базу.');
       registerCardsInCaches(updated.cards);
+      void getDbBundleManager()
+        .persistCardsToBundleAsync({
+          cards: updated.cards,
+          sourceLabel: updated.stats.sourceLabel,
+          minGoldOvr: updated.stats.minGoldOvr,
+          tierThresholds: updated.tierThresholds,
+          ovrThresholds: updated.ovrThresholds,
+          updatedAt: updated.stats.updatedAt ?? undefined,
+        })
+        .catch(() => undefined);
       return { ok: true as const, status, cards: updated.cards, stats: updated.stats };
     })().catch(error => {
       console.warn('FUT.GG:', error);
@@ -600,12 +689,43 @@ function registerIpcHandlers(): void {
     }).finally(() => { pendingR2 = undefined; });
     return pendingR2;
   });
-  ipcMain.handle('cards:readLocalDb', () => {
+
+  // Еженедельный сжатый бандл базы карточек (`db-bundle.json.gz`) + SWR фоновое обновление + откат `.bak`
+  ipcMain.handle('cards:dbBundleStatus', () => getDbBundleManager().getStatus());
+  ipcMain.handle('cards:dbBundleCheckUpdate', (_event, options?: { isDraftActive?: boolean }) =>
+    getDbBundleManager().checkAndUpdate({
+      manual: true,
+      isDraftActive: Boolean(options?.isDraftActive),
+    }),
+  );
+  ipcMain.handle('cards:dbBundleApplyPending', () => getDbBundleManager().applyPendingUpdate());
+  ipcMain.handle('cards:dbBundleRollback', () => getDbBundleManager().rollbackToBackup());
+
+  ipcMain.handle('cards:readLocalDb', async () => {
+    const manager = getDbBundleManager();
+    const bundleLoaded = await (initialBundleLoadPromise ?? manager.loadLocalAsync());
+    if (bundleLoaded) {
+      registerCardsInCaches(bundleLoaded.cards);
+      return {
+        ok: true as const,
+        cards: bundleLoaded.cards,
+        stats: bundleLoaded.stats,
+        tierThresholds: bundleLoaded.tierThresholds,
+        ovrThresholds: bundleLoaded.ovrThresholds,
+        droppedBelow75: bundleLoaded.droppedBelow75,
+        filePath: bundleLoaded.filePath,
+        loadTimeMs: bundleLoaded.loadTimeMs,
+        bundleStatus: manager.getStatus(),
+      };
+    }
+
+    const t0 = performance.now();
     const service = getFc27SyncService();
     let loaded = service.loadLocal();
     if (!loaded) {
       loaded = service.loadLocal(true);
     }
+    const loadTimeMs = Math.max(1, Math.round(performance.now() - t0));
     const diagnostics = service.getLastLoadDiagnostics();
     logDatabaseLoadResult('ipc', loaded, diagnostics);
     if (!loaded) {
@@ -614,6 +734,7 @@ function registerIpcHandlers(): void {
         error: diagnostics.join(' | '),
       };
     }
+    manager.recordLegacyJsonLoaded(loaded.cards, loaded.stats, loadTimeMs, loaded.filePath);
     registerCardsInCaches(loaded.cards);
     return {
       ok: true as const,
@@ -623,6 +744,8 @@ function registerIpcHandlers(): void {
       ovrThresholds: loaded.ovrThresholds,
       droppedBelow75: loaded.droppedBelow75,
       filePath: loaded.filePath,
+      loadTimeMs,
+      bundleStatus: manager.getStatus(),
     };
   });
 
@@ -642,6 +765,16 @@ function registerIpcHandlers(): void {
       try {
         const saved = getFc27SyncService().saveLocal(payload);
         registerCardsInCaches(saved.cards);
+        void getDbBundleManager()
+          .persistCardsToBundleAsync({
+            cards: saved.cards,
+            sourceLabel: saved.stats.sourceLabel,
+            minGoldOvr: saved.stats.minGoldOvr,
+            tierThresholds: payload.tierThresholds,
+            ovrThresholds: payload.ovrThresholds,
+            updatedAt: saved.stats.updatedAt ?? undefined,
+          })
+          .catch(() => undefined);
         return {
           ok: true as const,
           stats: saved.stats,
@@ -665,6 +798,16 @@ function registerIpcHandlers(): void {
     });
     if (result.ok) {
       registerCardsInCaches(result.cards);
+      void getDbBundleManager()
+        .persistCardsToBundleAsync({
+          cards: result.cards,
+          sourceLabel: result.stats.sourceLabel,
+          minGoldOvr: result.stats.minGoldOvr,
+          tierThresholds: result.tierThresholds,
+          ovrThresholds: request.ovrThresholds,
+          updatedAt: result.stats.updatedAt ?? undefined,
+        })
+        .catch(() => undefined);
     }
     return result;
   });
@@ -689,6 +832,16 @@ function registerIpcHandlers(): void {
       try {
         const result = getFc27SyncService().recalculateTiers(payload);
         registerCardsInCaches(result.cards);
+        void getDbBundleManager()
+          .persistCardsToBundleAsync({
+            cards: result.cards,
+            sourceLabel: result.stats.sourceLabel,
+            minGoldOvr: result.stats.minGoldOvr,
+            tierThresholds: payload.tierThresholds,
+            ovrThresholds: payload.ovrThresholds,
+            updatedAt: result.stats.updatedAt ?? undefined,
+          })
+          .catch(() => undefined);
         return {
           ok: true as const,
           cards: result.cards,
@@ -807,14 +960,31 @@ void app.whenReady().then(() => {
   registerIpcHandlers();
   mainWindow = createMainWindow();
 
-  // Асинхронно прогреваем локальную базу 75+ и кэш URL портретов/эмблем, не блокируя показ окна
-  setImmediate(() => {
-    const service = getFc27SyncService();
-    const preloaded = service.warmUp();
-    logDatabaseLoadResult('warmup', preloaded, service.getLastLoadDiagnostics());
-    if (preloaded) {
-      registerCardsInCaches(preloaded.cards);
+  // Асинхронная неблокирующая распаковка db-bundle.json.gz при старте (UI открывается мгновенно, без ожидания сети)
+  const bundleManager = getDbBundleManager();
+  initialBundleLoadPromise = bundleManager.loadLocalAsync();
+  void initialBundleLoadPromise.then((loaded) => {
+    if (loaded) {
+      registerCardsInCaches(loaded.cards);
+    } else {
+      const t0 = performance.now();
+      const service = getFc27SyncService();
+      const preloaded = service.warmUp();
+      logDatabaseLoadResult('warmup', preloaded, service.getLastLoadDiagnostics());
+      if (preloaded) {
+        bundleManager.recordLegacyJsonLoaded(
+          preloaded.cards,
+          preloaded.stats,
+          performance.now() - t0,
+          preloaded.filePath,
+        );
+        registerCardsInCaches(preloaded.cards);
+      }
     }
+    // Stale-While-Revalidate: тихо проверяем обновления на Amvera (фолбэк GitHub Release db-latest) в фоне
+    setTimeout(() => {
+      void bundleManager.checkAndUpdate({ manual: false });
+    }, 1500);
   });
 
   app.on('activate', () => {

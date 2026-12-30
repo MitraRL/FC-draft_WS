@@ -75,10 +75,12 @@ async function main() {
       fs.cpSync(path.join(source, name), target, { recursive: true, force: true });
     }
 
-    // Гарантируем наличие полной базы карт и кэша позиционных GG в data/ (не затирая существующие файлы пользователя)
+    // Гарантируем наличие сжатого бандла + полной базы карт и кэша позиционных GG в data/ (не затирая свежие файлы пользователя)
     const releaseDataDir = path.join(appDir, 'data');
     fs.mkdirSync(releaseDataDir, { recursive: true });
     const seedPairs = [
+      [path.join(rootDir, 'public', 'data', 'db-bundle.json.gz'), path.join(releaseDataDir, 'db-bundle.json.gz')],
+      [path.join(rootDir, 'public', 'data', 'db-manifest.json'), path.join(releaseDataDir, 'db-manifest.json')],
       [path.join(rootDir, 'public', 'data', 'fc27_cards_db.json'), path.join(releaseDataDir, 'fc27_cards_db.json')],
       [path.join(rootDir, 'futgg_positional_ggr.json'), path.join(releaseDataDir, 'futgg_positional_ggr.json')],
     ];
@@ -87,6 +89,11 @@ async function main() {
         fs.copyFileSync(srcFile, dstFile);
         console.log('[build-exe] Подсеян отсутствующий файл данных: ' + path.basename(dstFile));
       }
+    }
+    const releaseBundlePath = path.join(releaseDataDir, 'db-bundle.json.gz');
+    if (fs.existsSync(releaseBundlePath)) {
+      const kb = (fs.statSync(releaseBundlePath).size / 1024).toFixed(1);
+      console.log('[build-exe] Сжатый бандл в релизе проверен: ' + kb + ' КБ (' + releaseBundlePath + ')');
     }
     const releaseDbPath = path.join(releaseDataDir, 'fc27_cards_db.json');
     if (fs.existsSync(releaseDbPath)) {

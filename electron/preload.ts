@@ -39,6 +39,26 @@ const electronBridge: ElectronBridgeApi = {
   readPersistedData: () => ipcRenderer.invoke('storage:read'),
   writePersistedData: (data: PersistedAppData) => ipcRenderer.invoke('storage:write', data),
   readLocalCardsDb: () => ipcRenderer.invoke('cards:readLocalDb'),
+  getDbBundleStatus: () => ipcRenderer.invoke('cards:dbBundleStatus'),
+  checkDbBundleUpdate: (options?: { isDraftActive?: boolean }) =>
+    ipcRenderer.invoke('cards:dbBundleCheckUpdate', options),
+  applyPendingDbBundle: () => ipcRenderer.invoke('cards:dbBundleApplyPending'),
+  rollbackDbBundle: () => ipcRenderer.invoke('cards:dbBundleRollback'),
+  onDbBundleUpdated: (callback) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: {
+        status: import('../shared/types').DbBundleStatus;
+        pendingApply: boolean;
+        cards?: DraftCard[];
+        stats?: import('../shared/types').CardsDatabaseStats;
+      },
+    ) => callback(payload);
+    ipcRenderer.on('cards:dbBundleUpdated', listener);
+    return () => {
+      ipcRenderer.removeListener('cards:dbBundleUpdated', listener);
+    };
+  },
   clearPortraitCache: () => ipcRenderer.invoke('cards:clearPortraitCache'),
   syncSpecialCards: (request, selectMetadataFile) => ipcRenderer.invoke('cards:syncSpecial', request, selectMetadataFile),
   getFutggR2SyncStatus: () => ipcRenderer.invoke('cards:r2Status'),
