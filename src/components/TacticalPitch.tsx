@@ -737,19 +737,20 @@ export const TacticalPitch = memo(function TacticalPitch({
           })}
         </div>
 
-        {/* Узкая колонка 12-го слота / Ящика Пандоры */}
-        <div className="summary-bench-strip">
+        {/* Укрупнённая колонка 12-го слота («Запас» / Ящик Пандоры) */}
+        <div className="summary-bench-strip" data-bench-strip={side}>
           <div className="w-full">
-            <span className="inline-flex items-center justify-center gap-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-300">
-              <Sparkles className="h-2.5 w-2.5 shrink-0" />
+            <span className="inline-flex items-center justify-center gap-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-300">
+              <Sparkles className="h-3 w-3 shrink-0" />
               12-й
             </span>
-            <p className="mt-0.5 text-[8.5px] leading-tight text-slate-400">
+            <p className="mt-0.5 text-[9.5px] leading-tight text-slate-400">
               {showingBest11Of12 || player.manualSlotArrangement ? 'Запас' : 'Пандора'}
             </p>
           </div>
 
           <div
+            data-bench-card={side}
             className={`summary-bench-card my-1 ${
               !sideSlotCard && selectedSwapSlotId && selectedSwapSlotId !== 'BENCH' && player.pandoraUsed
                 ? 'cursor-pointer rounded-xl ring-1 ring-amber-300/60'
@@ -782,14 +783,14 @@ export const TacticalPitch = memo(function TacticalPitch({
                 onMouseLeave={() => onPitchCardLeave?.(sideSlotCard.id)}
               />
             ) : (
-              <div className="flex h-16 w-full max-w-[66px] flex-col items-center justify-center rounded-xl border border-dashed border-amber-400/25 bg-amber-500/[0.04] px-1 text-[8.5px] text-slate-500">
-                <Sparkles className="mb-0.5 h-3.5 w-3.5 text-amber-400/40" />
+              <div className="flex h-24 w-full max-w-[96px] flex-col items-center justify-center rounded-xl border border-dashed border-amber-400/25 bg-amber-500/[0.04] px-1 text-[9.5px] text-slate-500">
+                <Sparkles className="mb-1 h-4 w-4 text-amber-400/40" />
                 <span>Пусто</span>
               </div>
             )}
           </div>
 
-          <div className="w-full rounded-md border border-white/10 bg-white/[0.04] px-1 py-0.5 text-[8.5px] leading-tight">
+          <div className="w-full rounded-md border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] leading-tight">
             {showingBest11Of12 && benchedCard ? (
               <span className="block truncate font-semibold text-amber-200" title={benchedCard.name}>
                 {pandoraInStartingXi

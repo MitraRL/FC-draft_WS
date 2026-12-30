@@ -3,7 +3,7 @@
 /* ============================================================================
  * EA FC 27 Fantasy Draft — Full-Width 100dvh Summary Screen (zero page scroll)
  * Strict 3-row CSS Grid: Compact Header | Dual Symmetric Pitches (+ OBS Webcams)
- * | Collapsible Checklist + H2H Bar
+ * | Full-Width Compact Collapsible 6×2 Checklist Bar
  * ============================================================================ */
 
 .summary-root {
@@ -43,35 +43,26 @@
 
 @media (min-width: 1024px) {
   .summary-shell {
-    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(176px, 22.8dvh, 222px);
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(106px, 10.4dvh, 114px);
     gap: 5px;
-    padding: 5px 8px 6px;
+    padding: 5px 8px 5px;
   }
 
   /* При включённых вебках отступы и высота шапки 1:1 совпадают с DraftStage (0.00px сдвига OBS) */
   .summary-shell--webcams {
     padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
     gap: var(--obs-shell-gap);
-    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(144px, 19.2dvh, 186px);
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(104px, 10.2dvh, 110px);
   }
 
-  /* Ведущий / локальный режим без чек-листа — компактная полоса H2H во всю ширину */
-  .summary-shell--presenter-only {
-    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(114px, 14.8dvh, 142px);
-  }
-
-  .summary-shell--webcams.summary-shell--presenter-only {
-    grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(106px, 14.2dvh, 132px);
-  }
-
-  /* Свёрнутая нижняя панель — тонкая 34px полоска, вся остальная высота уходит полям;
+  /* Свёрнутый чек-лист — тонкая 34px полоска, вся остальная высота уходит полям;
      верхний край Row 2 (и координаты вебок OBS) при этом не сдвигаются ни на 1px */
   .summary-shell.summary-shell--bottom-collapsed,
   .summary-shell.summary-shell--webcams.summary-shell--bottom-collapsed {
     grid-template-rows: var(--obs-header-h) minmax(0, 1fr) 34px;
   }
 
-  /* Наблюдатель (?watch=) или вкладка Истории: 2 строки на всю высоту */
+  /* Ведущий, наблюдатель (?watch=) или вкладка Истории: 2 строки на всю высоту */
   .summary-shell.summary-shell--history,
   .summary-shell.summary-shell--no-bottom,
   .summary-shell.summary-shell--webcams.summary-shell--history,
@@ -124,7 +115,7 @@
   min-width: 0;
   min-height: 400px;
   height: 100%;
-  padding: 5px 6px;
+  padding: 4px 5px;
   border-radius: 16px;
   border: var(--obs-col-border) solid rgba(255, 255, 255, 0.09);
   background: rgba(12, 18, 34, 0.92);
@@ -139,8 +130,8 @@
   /* В режиме OBS-вебок верхний/боковые отступы и рамка колонки 1:1 совпадают с .draft-player-col (0.00px сдвига OBS),
      при этом нижний отступ и зазор под вебкой сжаты ради большей высоты поля */
   .summary-shell--webcams .summary-team-card {
-    padding: var(--obs-col-pad) var(--obs-col-pad) 4px;
-    gap: 4px;
+    padding: var(--obs-col-pad) var(--obs-col-pad) 3px;
+    gap: 3px;
     border-radius: 14px;
   }
 }
@@ -192,7 +183,7 @@
   }
 }
 
-/* Единая компактная шапка состава (~46-50px) без дублирования */
+/* Единая компактная шапка состава (~34px в одну строку на >=1600px, ~46px на 1024–1599px) */
 .summary-team-header {
   flex-shrink: 0;
   display: flex;
@@ -203,6 +194,22 @@
   border: 1px solid rgba(255, 255, 255, 0.09);
   background: rgba(6, 10, 20, 0.78);
   min-width: 0;
+}
+
+@media (min-width: 1600px) {
+  .summary-team-header:not(.summary-team-header--beside-webcam) {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 34px;
+    padding: 4px 8px;
+  }
+
+  .summary-team-header:not(.summary-team-header--beside-webcam) .summary-team-header__metrics {
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
 }
 
 @media (min-width: 1024px) {
@@ -273,10 +280,10 @@
   font-weight: 800;
 }
 
-/* ==================== PITCH + COMPACT 12TH SLOT ==================== */
+/* ==================== PITCH + ENLARGED 12TH SLOT ==================== */
 .summary-pitch-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(68px, 5.2vw, 88px);
+  grid-template-columns: minmax(0, 1fr) clamp(94px, 6.8vw, 126px);
   gap: 5px;
   flex: 1 1 0%;
   min-height: 0;
@@ -293,17 +300,17 @@
   border-radius: 13px;
   overflow: visible;
   container-type: size;
-  --summary-row-step: 0.2;
+  --summary-row-step: 0.228;
   --summary-max-cols: 4;
   --summary-max-cqw: 0.22;
-  --summary-row-gap: clamp(2px, 0.55cqh, 5px);
-  /* Полный визуальный аспект карты FutCard[size="pitch"]: щит (1.343) + компактные ромбы химии вплотную снизу (0.082) = 1.425 */
-  --summary-card-w-by-h: calc((100cqh * var(--summary-row-step) - var(--summary-row-gap)) / 1.425);
+  --summary-row-gap: clamp(2px, 0.5cqh, 4px);
+  /* Полный визуальный аспект карты FutCard[size="pitch"]: щит (1.343) + компактные ромбы химии вплотную снизу (0.062) = 1.405 */
+  --summary-card-w-by-h: calc((100cqh * var(--summary-row-step) - var(--summary-row-gap)) / 1.405);
   --summary-card-w-by-w: min(
     calc(100cqw * var(--summary-max-cqw)),
-    calc((100cqw - 16px) / var(--summary-max-cols) - 8px)
+    calc((100cqw - 14px) / var(--summary-max-cols) - 6px)
   );
-  --summary-card-w: clamp(34px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 168px);
+  --summary-card-w: clamp(34px, min(var(--summary-card-w-by-h), var(--summary-card-w-by-w)), 188px);
 }
 
 @media (min-width: 1024px) {
@@ -350,7 +357,7 @@
 
 .summary-pitch-slot--filled:hover {
   z-index: 45;
-  transform: translate3d(-50%, -50%, 0) scale(1.16);
+  transform: translate3d(-50%, -50%, 0) scale(1.1);
   will-change: transform;
 }
 
@@ -360,28 +367,39 @@
   -webkit-font-smoothing: antialiased;
 }
 
-/* Повышенная читаемость шрифтов (рейтинг, позиция, имя, 6 статов) на увеличенных картах итогового поля */
-.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face {
+/* Повышенная читаемость шрифтов и эмблем (рейтинг, позиция, имя, 6 статов, клуб/лига/нация) на увеличенных картах */
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__face {
   --fc-rating-value-size: 18.2cqw;
   --fc-position-size: 7.9cqw;
 }
 
-.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face--special {
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face--special,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__face--special {
   --fc-rating-value-size: 17cqw;
 }
 
-.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__name {
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__name,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__name {
   font-weight: 800;
 }
 
-.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats span {
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats span,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__stats span {
   font-size: 5.2cqw;
   font-weight: 800;
 }
 
-.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats strong {
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats strong,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__stats strong {
   font-size: 8.6cqw;
   font-weight: 850;
+}
+
+.summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__emblems > *,
+.summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__emblems > * {
+  width: max(8px, calc(10.4cqw - 1.5px));
+  height: max(8px, calc(10.4cqw - 2px));
 }
 
 /* Скрываем рыночную капсулу под картой на итоговом поле ради единой геометрии и отсутствия наложений */
@@ -395,11 +413,11 @@
   margin-bottom: 0;
 }
 
-/* Компактные ромбы сыгранности вплотную под щитом (gap ~1–2px) и точный резерв 8.2cqw под них */
+/* Компактные ромбы сыгранности вплотную под щитом и точный резерв 6.2cqw под них (итоговый аспект 1.405) */
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry {
-  top: 98.5%;
+  top: 96.5%;
   gap: 3.2cqw;
-  padding: 1.3cqw 4.2cqw;
+  padding: 1.2cqw 4.2cqw;
 }
 
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry span {
@@ -409,7 +427,7 @@
 
 .summary-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry),
 .summary-bench-strip .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry) {
-  margin-bottom: 8.2cqw;
+  margin-bottom: 6.2cqw;
 }
 
 .summary-pitch-canvas .draft-empty-shield {
@@ -417,7 +435,7 @@
   max-width: none;
 }
 
-/* Узкая колонка 12-го слота / Ящика Пандоры */
+/* Укрупнённая колонка 12-го слота («Запас» / Ящик Пандоры) */
 .summary-bench-strip {
   display: flex;
   flex-direction: column;
@@ -439,37 +457,31 @@
   align-items: center;
   justify-content: center;
   width: 100%;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 140ms ease-out;
 }
 
 .summary-bench-card:hover {
   z-index: 45;
-  transform: scale(1.18);
+  transform: scale(1.1);
 }
 
 .summary-bench-strip .fc-card[data-card-size="pitch"] {
-  width: min(100%, 82px);
+  width: min(100%, 116px);
   max-width: none;
+  -webkit-font-smoothing: antialiased;
 }
 
-/* ==================== ROW 3: COLLAPSIBLE CHECKLIST + 2-LEG H2H ==================== */
+/* ==================== ROW 3: COMPACT FULL-WIDTH COLLAPSIBLE 6×2 CHECKLIST ==================== */
 .summary-bottom-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
+  gap: 6px;
   min-height: 0;
   height: 100%;
 }
 
-@media (min-width: 1024px) {
-  .summary-bottom-grid--split {
-    grid-template-columns: minmax(0, 1.32fr) minmax(0, 0.92fr);
-    gap: clamp(8px, 0.65vw, 12px);
-  }
-
-  .summary-bottom-grid--single {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.summary-bottom-grid--single {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .summary-bottom-card {
@@ -478,15 +490,15 @@
   min-width: 0;
   min-height: 0;
   height: 100%;
-  padding: 8px 10px;
-  border-radius: 14px;
+  padding: 5px 10px 6px;
+  border-radius: 13px;
   border: 1px solid rgba(255, 255, 255, 0.1);
   background: rgba(12, 18, 34, 0.93);
   overflow: hidden;
 }
 
 .summary-shell--webcams .summary-bottom-card {
-  padding: 6px 10px;
+  padding: 4px 10px 5px;
 }
 
 /* Тонкая свёрнутая нижняя полоска (~34px) */

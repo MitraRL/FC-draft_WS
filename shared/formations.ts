@@ -374,110 +374,112 @@ export interface SummaryPitchLayout {
 /**
  * Полный визуальный коэффициент высоты карты FutCard[size="pitch"] относительно её ширины
  * на итоговом поле: щит (462 / 344 ≈ 1.343) + компактная капсула ромбов сыгранности
- * вплотную под щитом (0.082) ≈ 1.425.
+ * вплотную под щитом (0.062) ≈ 1.405.
  */
-export const SUMMARY_PITCH_CARD_ASPECT = 1.425;
+export const SUMMARY_PITCH_CARD_ASPECT = 1.405;
 
-/** Максимальная доля ширины поля на одну карту (cqw), чтобы карты в 4- и 3-игроковых линиях не касались */
+/** Максимальная доля ширины поля на одну карту (cqw), чтобы карты в 5-, 4- и 3-игроковых линиях не касались */
 export function getSummaryPitchMaxWidthRatio(maxCols: number): number {
-  return maxCols >= 4 ? 0.22 : 0.24;
+  if (maxCols >= 5) return 0.182;
+  if (maxCols >= 4) return 0.22;
+  return 0.24;
 }
 
 /**
- * Точные симметричные раскладки для экрана итогов (`DraftSummary`):
- * равномерное распределение 5 рядов на y = [10, 30, 50, 70, 90]% (rowStep = 0.200)
- * и 4 рядов на y = [12.5, 37.5, 62.5, 87.5]% (rowStep = 0.250),
- * со строгим совпадением Y у парных позиций и чистыми зазорами по горизонтали и вертикали.
+ * Точные симметричные тактические раскладки для экрана итогов (`DraftSummary`):
+ * используем всю ширину газона и естественное эшелонирование линий полузащиты
+ * (треугольник CAM + 2 CM/CDM в 4-3-3/4-2-1-3 и 5-полосная полузащита в 4-2-3-1/3-5-2),
+ * что позволяет увеличить карты на ~25–35% без единого пересечения и обрезки во всех схемах.
  */
 const SUMMARY_PITCH_PRESETS: Record<FormationId, Omit<SummaryPitchLayout, 'formationId'>> = {
   '4-2-1-3': {
-    lineCount: 5,
+    lineCount: 4,
     maxCols: 4,
-    rowStep: 0.2,
+    rowStep: 0.228,
     slots: {
-      GK: { x: 50, y: 90 },
-      LB: { x: 12.5, y: 70 },
-      CB_1: { x: 37.5, y: 70 },
-      CB_2: { x: 62.5, y: 70 },
-      RB: { x: 87.5, y: 70 },
-      CDM_1: { x: 35, y: 50 },
-      CDM_2: { x: 65, y: 50 },
-      CAM: { x: 50, y: 30 },
-      LW: { x: 17, y: 10 },
-      ST: { x: 50, y: 10 },
-      RW: { x: 83, y: 10 },
+      GK: { x: 50, y: 88.1 },
+      LB: { x: 12.5, y: 65.0 },
+      CB_1: { x: 37.5, y: 65.0 },
+      CB_2: { x: 62.5, y: 65.0 },
+      RB: { x: 87.5, y: 65.0 },
+      CDM_1: { x: 24, y: 41.5 },
+      CDM_2: { x: 76, y: 41.5 },
+      CAM: { x: 50, y: 36.2 },
+      LW: { x: 17, y: 13.0 },
+      ST: { x: 50, y: 12.2 },
+      RW: { x: 83, y: 13.0 },
     },
   },
   '4-4-2': {
     lineCount: 4,
     maxCols: 4,
-    rowStep: 0.25,
+    rowStep: 0.242,
     slots: {
-      GK: { x: 50, y: 87.5 },
-      LB: { x: 12.5, y: 62.5 },
-      CB_1: { x: 37.5, y: 62.5 },
-      CB_2: { x: 62.5, y: 62.5 },
-      RB: { x: 87.5, y: 62.5 },
+      GK: { x: 50, y: 87.4 },
+      LB: { x: 12.5, y: 62.6 },
+      CB_1: { x: 37.5, y: 62.6 },
+      CB_2: { x: 62.5, y: 62.6 },
+      RB: { x: 87.5, y: 62.6 },
       LM: { x: 12.5, y: 37.5 },
       CM_1: { x: 37.5, y: 37.5 },
       CM_2: { x: 62.5, y: 37.5 },
       RM: { x: 87.5, y: 37.5 },
-      ST_1: { x: 35, y: 12.5 },
-      ST_2: { x: 65, y: 12.5 },
+      ST_1: { x: 35, y: 12.6 },
+      ST_2: { x: 65, y: 12.6 },
     },
   },
   '4-3-3 (4)': {
-    lineCount: 5,
+    lineCount: 4,
     maxCols: 4,
-    rowStep: 0.2,
+    rowStep: 0.228,
     slots: {
-      GK: { x: 50, y: 90 },
-      LB: { x: 12.5, y: 70 },
-      CB_1: { x: 37.5, y: 70 },
-      CB_2: { x: 62.5, y: 70 },
-      RB: { x: 87.5, y: 70 },
-      CM_1: { x: 33, y: 50 },
-      CM_2: { x: 67, y: 50 },
-      CAM: { x: 50, y: 30 },
-      LW: { x: 17, y: 10 },
-      ST: { x: 50, y: 10 },
-      RW: { x: 83, y: 10 },
+      GK: { x: 50, y: 88.1 },
+      LB: { x: 12.5, y: 65.0 },
+      CB_1: { x: 37.5, y: 65.0 },
+      CB_2: { x: 62.5, y: 65.0 },
+      RB: { x: 87.5, y: 65.0 },
+      CM_1: { x: 24, y: 41.5 },
+      CM_2: { x: 76, y: 41.5 },
+      CAM: { x: 50, y: 36.2 },
+      LW: { x: 17, y: 13.0 },
+      ST: { x: 50, y: 12.2 },
+      RW: { x: 83, y: 13.0 },
     },
   },
   '4-2-3-1': {
-    lineCount: 5,
-    maxCols: 4,
-    rowStep: 0.2,
+    lineCount: 4,
+    maxCols: 5,
+    rowStep: 0.222,
     slots: {
-      GK: { x: 50, y: 90 },
-      LB: { x: 12.5, y: 70 },
-      CB_1: { x: 37.5, y: 70 },
-      CB_2: { x: 62.5, y: 70 },
-      RB: { x: 87.5, y: 70 },
-      CDM_1: { x: 35, y: 50 },
-      CDM_2: { x: 65, y: 50 },
-      LM: { x: 17, y: 30 },
-      CAM: { x: 50, y: 30 },
-      RM: { x: 83, y: 30 },
-      ST: { x: 50, y: 10 },
+      GK: { x: 50, y: 88.2 },
+      LB: { x: 12.5, y: 65.8 },
+      CB_1: { x: 37.5, y: 65.8 },
+      CB_2: { x: 62.5, y: 65.8 },
+      RB: { x: 87.5, y: 65.8 },
+      CDM_1: { x: 30.5, y: 43.2 },
+      CDM_2: { x: 69.5, y: 43.2 },
+      LM: { x: 11.0, y: 35.0 },
+      CAM: { x: 50, y: 34.4 },
+      RM: { x: 89.0, y: 35.0 },
+      ST: { x: 50, y: 11.8 },
     },
   },
   '3-5-2': {
-    lineCount: 5,
-    maxCols: 3,
-    rowStep: 0.2,
+    lineCount: 4,
+    maxCols: 5,
+    rowStep: 0.222,
     slots: {
-      GK: { x: 50, y: 90 },
-      CB_1: { x: 22, y: 70 },
-      CB_2: { x: 50, y: 70 },
-      CB_3: { x: 78, y: 70 },
-      CDM_1: { x: 35, y: 50 },
-      CDM_2: { x: 65, y: 50 },
-      LM: { x: 14, y: 30 },
-      CAM: { x: 50, y: 30 },
-      RM: { x: 86, y: 30 },
-      ST_1: { x: 35, y: 10 },
-      ST_2: { x: 65, y: 10 },
+      GK: { x: 50, y: 88.2 },
+      CB_1: { x: 22, y: 65.8 },
+      CB_2: { x: 50, y: 65.8 },
+      CB_3: { x: 78, y: 65.8 },
+      CDM_1: { x: 30.5, y: 43.2 },
+      CDM_2: { x: 69.5, y: 43.2 },
+      LM: { x: 11.0, y: 36.0 },
+      CAM: { x: 50, y: 34.4 },
+      RM: { x: 89.0, y: 36.0 },
+      ST_1: { x: 33, y: 11.8 },
+      ST_2: { x: 67, y: 11.8 },
     },
   },
 };
@@ -532,22 +534,22 @@ export function getSummaryPitchLayout(formationInput: FormationPreset | Formatio
 
 /**
  * Чистый расчёт габаритов карты на итоговом поле (идентичен CSS container-query формуле в DraftSummary.css).
- * Масштабирует щит до ~18.2–18.4cqh (5 рядов) и ~22.9–23.1cqh (4 ряда) без искусственного потолка 104px,
- * ограничивая ширину через cqw (<=22% при 4 слотах, <=24% при 3) для 0 пересечений и полного вписывания в поле.
+ * Масштабирует щит до ~21.0–23.0cqh без искусственного потолка, ограничивая ширину через cqw
+ * (<=18.2% при 5-полосной полузащите, <=22% при 4 слотах, <=24% при 3) для 0 пересечений и полного вписывания.
  */
 export function computeSummaryPitchCardSize(
   pitchWidth: number,
   pitchHeight: number,
   layout: Pick<SummaryPitchLayout, 'rowStep' | 'maxCols'>,
 ): { width: number; height: number } {
-  const rowGap = Math.max(2, Math.min(5, pitchHeight * 0.0055));
+  const rowGap = Math.max(2, Math.min(4, pitchHeight * 0.005));
   const widthByHeight = (pitchHeight * layout.rowStep - rowGap) / SUMMARY_PITCH_CARD_ASPECT;
   const maxCqw = getSummaryPitchMaxWidthRatio(layout.maxCols);
   const widthByWidth = Math.min(
     pitchWidth * maxCqw,
-    (pitchWidth - 16) / Math.max(1, layout.maxCols) - 8,
+    (pitchWidth - 14) / Math.max(1, layout.maxCols) - 6,
   );
-  const width = Math.max(34, Math.min(168, Math.min(widthByHeight, widthByWidth)));
+  const width = Math.max(34, Math.min(188, Math.min(widthByHeight, widthByWidth)));
   const height = width * SUMMARY_PITCH_CARD_ASPECT;
   return { width, height };
 }

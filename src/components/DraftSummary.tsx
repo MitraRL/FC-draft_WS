@@ -10,7 +10,6 @@ import {
   Copy,
   Eye,
   History,
-  Save,
   Square,
   Trash2,
   Trophy,
@@ -24,7 +23,6 @@ import type {
   DraftState,
   MatchHistoryEntry,
   PlayerSide,
-  TwoLegMatchScore,
 } from '@shared/types';
 import {
   loadObsWebcamsFlag,
@@ -35,7 +33,6 @@ import {
 import {
   buildSquadSummary,
   computeH2HStats,
-  createMatchHistoryEntry,
   formatCoinsReadable,
   formatDraftSummaryText,
 } from '../utils/storage';
@@ -54,11 +51,11 @@ export interface SummaryRoleInput {
 }
 
 /**
- * Определяет роль текущего зрителя экрана итогов для строгого разграничения чек-листа и H2H:
- * - SPECTATOR: наблюдатель по ссылке ?watch= (без чек-листа и без пустой нижней панели);
+ * Определяет роль текущего зрителя экрана итогов для строгого разграничения чек-листа:
+ * - SPECTATOR: наблюдатель по ссылке ?watch= (без нижней панели, поля на 100% высоты);
  * - PRESENTER: локальный режим на одном ПК (!isOnline) или хост в режиме ведущего (HOST_ONLY)
- *   — без чек-листа, только сворачиваемая панель H2H;
- * - RED / BLUE: онлайн-игрок (хост в режиме PLAYERS или онлайн-гость) — строго чек-лист своей стороны.
+ *   — без чек-листа и без нижней панели (поля на 100% высоты);
+ * - RED / BLUE: онлайн-игрок (хост в режиме PLAYERS или онлайн-гость) — строго компактный 6×2 чек-лист своей стороны.
  */
 export function resolveSummaryViewerRole({
   isOnline,
@@ -260,7 +257,8 @@ export interface DraftSummaryProps {
   spectatorCount?: number;
   watchUrl?: string;
   history: readonly MatchHistoryEntry[];
-  onSaveMatchHistory: (entry: MatchHistoryEntry) => void;
+  /** Необязательный коллбэк для обратной совместимости (панель ввода счёта удалена с экрана итогов) */
+  onSaveMatchHistory?: (entry: MatchHistoryEntry) => void;
   onDeleteHistoryEntry: (id: string) => void;
   onUndo: () => void;
   onSwapSlots?: (side: PlayerSide, fromSlotId: string, toSlotId: string) => void;
@@ -269,10 +267,10 @@ export interface DraftSummaryProps {
 }
 
 /**
- * Финальный экран итогов драфта и Истории друзей (H2H):
- * 2 оптимальных состава (11+1), опциональные OBS-вебки в точных координатах DraftStage,
- * сравнение PTS/монет/химии, бейдж +7 PTS, сворачиваемая нижняя панель с ролевым чек-листом
- * (строго своя сторона для RED/BLUE; скрыт для ведущего и ?watch=) и вводом счёта 2 матчей.
+ * Финальный экран итогов драфта и вкладка Истории матчей:
+ * 2 оптимальных состава (11+1) с увеличенными карточками, опциональные OBS-вебки в точных координатах
+ * DraftStage, сравнение PTS/монет/химии/OVR/GG и компактный сворачиваемый 6×2 чек-лист сборки
+ * во всю ширину (строго своя сторона для RED/BLUE; скрыт для ведущего и ?watch=).
  */
 type SummaryHoveredPlayer = (PitchCardHoverPayload & { side: PlayerSide }) | null;
 
@@ -359,7 +357,6 @@ export function DraftSummary({
   spectatorCount = 0,
   watchUrl,
   history,
-  onSaveMatchHistory,
   onDeleteHistoryEntry,
   onUndo,
   onSwapSlots,
@@ -417,8 +414,7 @@ export function DraftSummary({
   const checklistSide: PlayerSide | null =
     viewerRole === 'RED' ? 'RED' : viewerRole === 'BLUE' ? 'BLUE' : null;
   const showChecklist = checklistSide !== null;
-  const showH2hPanel = viewerRole !== 'SPECTATOR';
-  const hasBottomPanel = showChecklist || showH2hPanel;
+  const hasBottomPanel = showChecklist;
 
   const handleToggleObsWebcams = useCallback(() => {
     setObsWebcams((prev) => {
@@ -436,36 +432,10 @@ export function DraftSummary({
     });
   }, []);
 
-  // Счёт 2 матчей
-  const [m1Red, setM1Red] = useState(0);
-  const [m1Blue, setM1Blue] = useState(0);
-  const [m2Red, setM2Red] = useState(0);
-  const [m2Blue, setM2Blue] = useState(0);
-  const [savedNotice, setSavedNotice] = useState(false);
   const [copiedText, setCopiedText] = useState(false);
 
   const redSummary = useMemo(() => buildSquadSummary(draft.players.RED), [draft.players.RED]);
   const blueSummary = useMemo(() => buildSquadSummary(draft.players.BLUE), [draft.players.BLUE]);
-
-  const legs: TwoLegMatchScore = useMemo(
-    () => ({
-      match1: { redGoals: m1Red, blueGoals: m1Blue },
-      match2: { redGoals: m2Red, blueGoals: m2Blue },
-      totalRedGoals: m1Red + m2Red,
-      totalBlueGoals: m1Blue + m2Blue,
-    }),
-    [m1Blue, m1Red, m2Blue, m2Red],
-  );
-
-  // Определяем обладателя бейджа «+7 PTS НА СЛЕДУЮЩУЮ СТАДИЮ»
-  const stageWinnerSide: PlayerSide | null = useMemo(() => {
-    if (legs.totalRedGoals !== legs.totalBlueGoals) {
-      return legs.totalRedGoals > legs.totalBlueGoals ? 'RED' : 'BLUE';
-    }
-    return null;
-  }, [legs.totalBlueGoals, legs.totalRedGoals]);
-
-  const hasEnteredScore = m1Red + m1Blue + m2Red + m2Blue > 0;
 
   // Список игроков для чек-листа сборки в EA FC 27 (строго для своей стороны RED / BLUE)
   const checklistItems = useMemo(() => {
@@ -498,15 +468,8 @@ export function DraftSummary({
   const checkedCount = checklistItems.filter((item) => checkedCardIds[item.key]).length;
   const emptyLinks = useMemo(() => new Map<string, ChemLinkType[]>(), []);
 
-  const handleSaveResult = () => {
-    const entry = createMatchHistoryEntry(draft, legs);
-    onSaveMatchHistory(entry);
-    setSavedNotice(true);
-    window.setTimeout(() => setSavedNotice(false), 3000);
-  };
-
   const handleCopyText = async () => {
-    const text = formatDraftSummaryText(draft, hasEnteredScore ? legs : undefined);
+    const text = formatDraftSummaryText(draft);
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -521,11 +484,6 @@ export function DraftSummary({
     }
     setCopiedText(true);
     window.setTimeout(() => setCopiedText(false), 2200);
-  };
-
-  const parseGoal = (raw: string): number => {
-    const n = Number(raw);
-    return Number.isFinite(n) ? Math.max(0, Math.min(30, Math.round(n))) : 0;
   };
 
   const redGg = useMemo(
@@ -548,9 +506,7 @@ export function DraftSummary({
         ? 'summary-shell--no-bottom'
         : isBottomCollapsed
           ? 'summary-shell--bottom-collapsed'
-          : !showChecklist
-            ? 'summary-shell--presenter-only'
-            : '',
+          : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -744,7 +700,7 @@ export function DraftSummary({
                   totalCoinPrice: redSummary.totalCoinPrice,
                   averageOvr: redSummary.averageOvr,
                   usedPandora: redSummary.usedPandora,
-                  isStageWinner: stageWinnerSide === 'RED',
+                  isStageWinner: false,
                   leadsGg: redLeadsGg,
                 }}
                 currentRoundSlotIds={EMPTY_ROUND_SLOT_IDS}
@@ -775,7 +731,7 @@ export function DraftSummary({
                   totalCoinPrice: blueSummary.totalCoinPrice,
                   averageOvr: blueSummary.averageOvr,
                   usedPandora: blueSummary.usedPandora,
-                  isStageWinner: stageWinnerSide === 'BLUE',
+                  isStageWinner: false,
                   leadsGg: blueLeadsGg,
                 }}
                 currentRoundSlotIds={EMPTY_ROUND_SLOT_IDS}
@@ -801,8 +757,8 @@ export function DraftSummary({
               blueName={draft.players.BLUE.name}
             />
 
-            {/* СТРОКА 3: Сворачиваемая нижняя панель (ролевой Чек-лист + Результат 2 матчей H2H; скрыта у ?watch=) */}
-            {hasBottomPanel && (
+            {/* СТРОКА 3: Компактный полноширинный сворачиваемый чек-лист сборки (6×2; только для RED/BLUE) */}
+            {hasBottomPanel && checklistSide && (
               isBottomCollapsed ? (
                 <button
                   type="button"
@@ -813,70 +769,56 @@ export function DraftSummary({
                 >
                   <span className="inline-flex min-w-0 items-center gap-2 text-xs font-extrabold text-slate-100">
                     <ChevronUp className="h-4 w-4 shrink-0 text-sky-300" />
-                    <span className="truncate">
-                      {showChecklist
-                        ? 'Показать чек-лист и счёт матчей'
-                        : 'Показать ввод счёта H2H'}
-                    </span>
+                    <span className="truncate">Чек-лист сборки в EA FC 27</span>
                   </span>
 
                   <span className="flex shrink-0 items-center gap-2 text-[11px]">
-                    {showChecklist && checklistSide && (
-                      <span
-                        className={`rounded-md border px-2 py-0.5 font-mono font-bold ${
-                          checklistSide === 'RED'
-                            ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
-                            : 'border-sky-400/35 bg-sky-500/15 text-sky-200'
-                        }`}
-                      >
-                        {draft.players[checklistSide].name}: {checkedCount}/{checklistItems.length}
-                      </span>
-                    )}
-                    <span className="rounded-md border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 font-mono font-bold text-amber-200">
-                      Счёт:{' '}
-                      <span className="text-rose-300">{legs.totalRedGoals}</span>
-                      <span className="mx-0.5 text-slate-400">:</span>
-                      <span className="text-sky-300">{legs.totalBlueGoals}</span>
+                    <span
+                      className={`rounded-md border px-2 py-0.5 font-mono font-bold ${
+                        checklistSide === 'RED'
+                          ? 'border-rose-400/35 bg-rose-500/15 text-rose-200'
+                          : 'border-sky-400/35 bg-sky-500/15 text-sky-200'
+                      }`}
+                    >
+                      {draft.players[checklistSide].name}: {checkedCount}/{checklistItems.length}
                     </span>
-                    <span className="hidden rounded-md border border-white/15 bg-white/5 px-2 py-0.5 font-bold text-slate-300 sm:inline">
-                      Развернуть
+                    <span className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/5 px-2 py-0.5 font-bold text-slate-200">
+                      <ChevronUp className="h-3.5 w-3.5 text-sky-300" />
+                      <span>Развернуть</span>
                     </span>
                   </span>
                 </button>
               ) : (
                 <section
-                  className={`summary-bottom-grid ${
-                    showChecklist ? 'summary-bottom-grid--split' : 'summary-bottom-grid--single'
-                  }`}
+                  className="summary-bottom-grid summary-bottom-grid--single"
                   data-testid="summary-bottom-panel"
                 >
-                  {/* Чек-лист сборки в EA FC 27 — строго только для своей стороны RED / BLUE */}
-                  {showChecklist && checklistSide && (
-                    <div
-                      className="summary-bottom-card"
-                      data-testid="summary-checklist"
-                      data-checklist-side={checklistSide}
-                    >
-                      <div className="flex shrink-0 items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <h3 className="truncate text-xs font-extrabold text-white xl:text-sm">
-                            Чек-лист сборки в EA FC 27
-                          </h3>
-                          <span
-                            className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-extrabold ${
-                              checklistSide === 'RED'
-                                ? 'border-rose-400/40 bg-rose-500/20 text-rose-100'
-                                : 'border-sky-400/40 bg-sky-500/20 text-sky-100'
-                            }`}
-                          >
-                            {draft.players[checklistSide].name}
-                          </span>
-                          <span className="shrink-0 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
-                            {checkedCount}/{checklistItems.length}
-                          </span>
-                        </div>
+                  <div
+                    className="summary-bottom-card"
+                    data-testid="summary-checklist"
+                    data-checklist-side={checklistSide}
+                  >
+                    <div className="flex shrink-0 items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <h3 className="truncate text-xs font-extrabold text-white">
+                          Чек-лист сборки в EA FC 27
+                        </h3>
+                        <span
+                          className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-extrabold leading-none ${
+                            checklistSide === 'RED'
+                              ? 'border-rose-400/40 bg-rose-500/20 text-rose-100'
+                              : 'border-sky-400/40 bg-sky-500/20 text-sky-100'
+                          }`}
+                        >
+                          {draft.players[checklistSide].name}
+                        </span>
+                        <span className="shrink-0 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-emerald-200">
+                          {checkedCount}/{checklistItems.length}
+                        </span>
+                      </div>
 
-                        <div className="hidden h-1.5 w-20 shrink-0 overflow-hidden rounded-full bg-white/10 sm:block xl:w-28">
+                      <div className="flex shrink-0 items-center gap-2">
+                        <div className="hidden h-1.5 w-24 shrink-0 overflow-hidden rounded-full bg-white/10 sm:block xl:w-32">
                           <div
                             style={{
                               width: `${checklistItems.length > 0 ? Math.round((checkedCount / checklistItems.length) * 100) : 0}%`,
@@ -884,294 +826,70 @@ export function DraftSummary({
                             className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-200"
                           />
                         </div>
-                      </div>
-
-                      <div className="summary-checklist-scroll mt-1.5 pr-0.5">
-                        <div className="grid grid-cols-2 content-start gap-1.5 sm:grid-cols-3 xl:grid-cols-4">
-                          {checklistItems.map((item) => {
-                            const checked = Boolean(checkedCardIds[item.key]);
-                            return (
-                              <button
-                                key={item.key}
-                                type="button"
-                                onClick={() =>
-                                  setCheckedCardIds((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
-                                }
-                                className={`flex min-h-[34px] items-center justify-between gap-1.5 rounded-lg border px-2 py-1 text-left transition xl:min-h-[38px] ${
-                                  checked
-                                    ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
-                                    : 'border-white/10 bg-slate-950/60 text-slate-200 hover:bg-white/10'
-                                }`}
-                              >
-                                <div className="flex min-w-0 items-center gap-1.5">
-                                  {checked ? (
-                                    <CheckSquare className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                                  ) : (
-                                    <Square className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                                  )}
-                                  <div className="min-w-0">
-                                    <p
-                                      className={`truncate text-[11px] font-bold leading-tight ${
-                                        checked ? 'line-through opacity-75' : ''
-                                      }`}
-                                    >
-                                      {item.card.name}
-                                    </p>
-                                    <p className="truncate text-[9.5px] leading-tight text-slate-400">
-                                      {item.slotLabel} · {item.card.ovr} · {item.card.clubName}
-                                    </p>
-                                  </div>
-                                </div>
-                                <span className="shrink-0 font-mono text-[10px] font-bold text-amber-300">
-                                  {formatCoinsReadable(item.card.coinPrice)}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Блок счёта 2 матчей и сохранения в H2H */}
-                  {showH2hPanel && (
-                    <div
-                      className={`summary-bottom-card justify-between ${
-                        obsWebcams ? 'gap-1' : 'gap-1.5'
-                      }`}
-                      data-testid="summary-h2h-card"
-                    >
-                      <div className="flex shrink-0 items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <h3 className="truncate text-xs font-extrabold text-white xl:text-sm">
-                            Результат 2 матчей в EA FC 27 и запись в H2H
-                          </h3>
-                          <span className="shrink-0 rounded-md border border-amber-400/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                            Победителю +7 PTS
-                          </span>
-                        </div>
 
                         <button
                           type="button"
                           onClick={handleToggleBottomCollapsed}
                           data-testid="summary-bottom-toggle"
                           aria-expanded={true}
-                          title="Свернуть нижнюю панель (увеличит поля составов)"
+                          title="Свернуть чек-лист (увеличит поля составов)"
                           className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] font-bold text-slate-200 transition hover:border-sky-400/45 hover:bg-white/10 hover:text-white"
                         >
                           <ChevronDown className="h-3.5 w-3.5 text-sky-300" />
                           <span>Свернуть</span>
                         </button>
                       </div>
-
-                      {showChecklist ? (
-                        <>
-                          {/* Компактный вертикальный H2H-блок (рядом с чек-листом) */}
-                          <div className="grid shrink-0 grid-cols-2 gap-1.5">
-                            <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2 py-1">
-                              <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 1</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={30}
-                                value={m1Red}
-                                onChange={(e) => setM1Red(parseGoal(e.target.value))}
-                                aria-label="Голы Красного в Матче 1"
-                                title={redSummary.playerName}
-                                className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
-                              />
-                              <span className="font-mono text-xs font-bold text-slate-500">:</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={30}
-                                value={m1Blue}
-                                onChange={(e) => setM1Blue(parseGoal(e.target.value))}
-                                aria-label="Голы Синего в Матче 1"
-                                title={blueSummary.playerName}
-                                className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
-                              />
-                            </div>
-
-                            <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2 py-1">
-                              <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 2</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={30}
-                                value={m2Red}
-                                onChange={(e) => setM2Red(parseGoal(e.target.value))}
-                                aria-label="Голы Красного в Матче 2"
-                                title={redSummary.playerName}
-                                className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
-                              />
-                              <span className="font-mono text-xs font-bold text-slate-500">:</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={30}
-                                value={m2Blue}
-                                onChange={(e) => setM2Blue(parseGoal(e.target.value))}
-                                aria-label="Голы Синего в Матче 2"
-                                title={blueSummary.playerName}
-                                className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
-                              />
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-2.5 py-1">
-                            <span className="text-[11px] font-bold text-amber-100">
-                              Сумма 2 матчей:{' '}
-                              <span className="ml-1 font-mono text-sm font-black">
-                                <span className="text-rose-300">{legs.totalRedGoals}</span>
-                                <span className="mx-1 text-slate-400">:</span>
-                                <span className="text-sky-300">{legs.totalBlueGoals}</span>
-                              </span>
-                            </span>
-
-                            <span className="truncate text-[11px] font-extrabold text-amber-200">
-                              {stageWinnerSide === 'RED'
-                                ? `🏆 ${redSummary.playerName} (+7 PTS)`
-                                : stageWinnerSide === 'BLUE'
-                                  ? `🏆 ${blueSummary.playerName} (+7 PTS)`
-                                  : 'Ничья (введите счёт)'}
-                            </span>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={handleSaveResult}
-                              data-testid="summary-save-h2h"
-                              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300"
-                            >
-                              {savedNotice ? (
-                                <>
-                                  <Check className="h-3.5 w-3.5" />
-                                  Сохранено в историю!
-                                </>
-                              ) : (
-                                <>
-                                  <Save className="h-3.5 w-3.5" />
-                                  Сохранить результат в историю
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setActiveTab('HISTORY')}
-                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1 text-xs font-bold text-slate-200 transition hover:bg-white/10"
-                            >
-                              <History className="h-3.5 w-3.5" />
-                              Таблица H2H
-                            </button>
-                          </div>
-                        </>
-                      ) : (
-                        /* Горизонтальный полноширинный H2H-блок для ведущего / локального режима (без дыры слева) */
-                        <div className="grid shrink-0 grid-cols-1 items-center gap-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.15fr)_auto]">
-                          <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2.5 py-1.5">
-                            <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 1</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={30}
-                              value={m1Red}
-                              onChange={(e) => setM1Red(parseGoal(e.target.value))}
-                              aria-label="Голы Красного в Матче 1"
-                              title={redSummary.playerName}
-                              className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
-                            />
-                            <span className="font-mono text-xs font-bold text-slate-500">:</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={30}
-                              value={m1Blue}
-                              onChange={(e) => setM1Blue(parseGoal(e.target.value))}
-                              aria-label="Голы Синего в Матче 1"
-                              title={blueSummary.playerName}
-                              className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
-                            />
-                          </div>
-
-                          <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-slate-950/65 px-2.5 py-1.5">
-                            <span className="shrink-0 text-[11px] font-bold text-slate-300">Матч 2</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={30}
-                              value={m2Red}
-                              onChange={(e) => setM2Red(parseGoal(e.target.value))}
-                              aria-label="Голы Красного в Матче 2"
-                              title={redSummary.playerName}
-                              className="w-full min-w-0 rounded-md border border-rose-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-rose-200 outline-none focus:border-rose-400"
-                            />
-                            <span className="font-mono text-xs font-bold text-slate-500">:</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={30}
-                              value={m2Blue}
-                              onChange={(e) => setM2Blue(parseGoal(e.target.value))}
-                              aria-label="Голы Синего в Матче 2"
-                              title={blueSummary.playerName}
-                              className="w-full min-w-0 rounded-md border border-sky-500/45 bg-slate-900 py-0.5 text-center font-mono text-sm font-black text-sky-200 outline-none focus:border-sky-400"
-                            />
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/30 bg-amber-500/10 px-3 py-1.5">
-                            <span className="text-[11px] font-bold text-amber-100">
-                              Сумма:{' '}
-                              <span className="ml-1 font-mono text-sm font-black">
-                                <span className="text-rose-300">{legs.totalRedGoals}</span>
-                                <span className="mx-1 text-slate-400">:</span>
-                                <span className="text-sky-300">{legs.totalBlueGoals}</span>
-                              </span>
-                            </span>
-                            <span className="truncate text-[11px] font-extrabold text-amber-200">
-                              {stageWinnerSide === 'RED'
-                                ? `🏆 ${redSummary.playerName} (+7 PTS)`
-                                : stageWinnerSide === 'BLUE'
-                                  ? `🏆 ${blueSummary.playerName} (+7 PTS)`
-                                  : 'Ничья (введите счёт)'}
-                            </span>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={handleSaveResult}
-                              data-testid="summary-save-h2h"
-                              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300"
-                            >
-                              {savedNotice ? (
-                                <>
-                                  <Check className="h-3.5 w-3.5" />
-                                  Сохранено!
-                                </>
-                              ) : (
-                                <>
-                                  <Save className="h-3.5 w-3.5" />
-                                  Сохранить результат в историю
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => setActiveTab('HISTORY')}
-                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-bold text-slate-200 transition hover:bg-white/10"
-                            >
-                              <History className="h-3.5 w-3.5" />
-                              Таблица H2H
-                            </button>
-                          </div>
-                        </div>
-                      )}
                     </div>
-                  )}
+
+                    <div className="summary-checklist-scroll mt-1">
+                      <div
+                        className="summary-checklist-grid grid grid-cols-2 content-start gap-1 sm:grid-cols-3 lg:grid-cols-6 xl:gap-1.5"
+                        data-testid="summary-checklist-grid"
+                      >
+                        {checklistItems.map((item) => {
+                          const checked = Boolean(checkedCardIds[item.key]);
+                          return (
+                            <button
+                              key={item.key}
+                              type="button"
+                              data-checklist-item={item.key}
+                              onClick={() =>
+                                setCheckedCardIds((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
+                              }
+                              className={`flex min-h-[28px] items-center justify-between gap-1.5 rounded-lg border px-2 py-[2px] text-left transition xl:min-h-[30px] ${
+                                checked
+                                  ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100'
+                                  : 'border-white/10 bg-slate-950/60 text-slate-200 hover:bg-white/10'
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                {checked ? (
+                                  <CheckSquare className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <Square className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                                )}
+                                <div className="min-w-0">
+                                  <p
+                                    className={`truncate text-[11px] font-bold leading-[1.12] ${
+                                      checked ? 'line-through opacity-75' : ''
+                                    }`}
+                                  >
+                                    {item.card.name}
+                                  </p>
+                                  <p className="truncate text-[9.5px] leading-[1.12] text-slate-400">
+                                    {item.slotLabel} · {item.card.ovr} · {item.card.clubName}
+                                  </p>
+                                </div>
+                              </div>
+                              <span className="shrink-0 font-mono text-[10px] font-bold text-amber-300">
+                                {formatCoinsReadable(item.card.coinPrice)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
                 </section>
               )
             )}

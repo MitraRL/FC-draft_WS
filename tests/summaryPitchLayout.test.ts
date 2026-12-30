@@ -205,7 +205,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
     }
   });
 
-  it('гарантирует 0 пересечений карт (включая ромбы химии) и 0 выходов за границы поля в режимах Вебки ВКЛ/ВЫКЛ × Низ свёрнут/развёрнут на 1920×1080, 1440×900, 1366×768 и 1280×720', () => {
+  it('гарантирует 0 пересечений карт (включая ромбы химии), 0 обрезки и укрупнение карт (+25–35%+) в режимах Вебки ВКЛ/ВЫКЛ × Низ свёрнут/развёрнут на 1920×1080, 1440×900, 1366×768 и 1280×720', () => {
     const clamp = (min: number, val: number, max: number) => Math.max(min, Math.min(max, val));
     const SHIELD_ASPECT = 462 / 344;
     const screens = [
@@ -220,20 +220,21 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
       width: number;
       height: number;
       screen: string;
-      mode: 'ON-exp' | 'ON-col' | 'OFF-exp' | 'OFF-col';
+      mode: 'ON-exp' | 'ON-col' | 'ON-nob' | 'OFF-exp' | 'OFF-col' | 'OFF-nob';
     }> = [];
 
     for (const s of screens) {
       const obs = computeObsWebcamGeometry(s.vw, s.vh);
       const gridGap = clamp(8, s.vw * 0.0065, 12);
-      const benchW = clamp(68, s.vw * 0.052, 88);
+      const benchW = clamp(94, s.vw * 0.068, 126);
+      const headerOffH = s.vw >= 1600 ? 34 : 46;
       const teamOuterWWebcams = (s.vw - obs.shellPadX * 2 - gridGap) / 2;
       const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 5;
 
-      // 1) Вебки ВКЛ + нижняя панель развёрнута (самый плотный сценарий)
-      const bottomExpandedWebcams = clamp(144, s.vh * 0.192, 186);
+      // 1) Вебки ВКЛ + компактный 6×2 чек-лист развёрнут
+      const bottomExpandedWebcams = clamp(104, s.vh * 0.102, 110);
       const row2HExpanded = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - bottomExpandedWebcams;
-      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 4 + 2) - (obs.webcamHeight + 2) - 4;
+      const pitchHWebcamsExpanded = row2HExpanded - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
       pitchViewports.push({
         label: `${s.label} [webcams ON, expanded]`,
         screen: s.label,
@@ -242,9 +243,9 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         height: pitchHWebcamsExpanded,
       });
 
-      // 2) Вебки ВКЛ + нижняя панель свёрнута (34px)
+      // 2) Вебки ВКЛ + чек-лист свёрнут (34px)
       const row2HCollapsed = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap * 2 - 34;
-      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 4 + 2) - (obs.webcamHeight + 2) - 4;
+      const pitchHWebcamsCollapsed = row2HCollapsed - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
       pitchViewports.push({
         label: `${s.label} [webcams ON, collapsed]`,
         screen: s.label,
@@ -253,11 +254,22 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         height: pitchHWebcamsCollapsed,
       });
 
-      // 3) Вебки ВЫКЛ + нижняя панель развёрнута
-      const bottomExpandedOff = clamp(176, s.vh * 0.228, 222);
+      // 3) Вебки ВКЛ + без нижней панели (ведущий / зритель)
+      const row2HNoBottom = s.vh - obs.shellPadY * 2 - obs.headerHeight - obs.shellGap;
+      const pitchHWebcamsNoBottom = row2HNoBottom - (obs.colPad + 3 + 2) - (obs.webcamHeight + 2) - 3;
+      pitchViewports.push({
+        label: `${s.label} [webcams ON, no-bottom]`,
+        screen: s.label,
+        mode: 'ON-nob',
+        width: pitchWWebcams,
+        height: pitchHWebcamsNoBottom,
+      });
+
+      // 4) Вебки ВЫКЛ + компактный 6×2 чек-лист развёрнут
+      const bottomExpandedOff = clamp(106, s.vh * 0.104, 114);
       const teamOuterWOff = (s.vw - 16 - gridGap) / 2;
-      const pitchWOff = teamOuterWOff - 14 - benchW - 5;
-      const pitchHOffExpanded = s.vh - 11 - 48 - 10 - bottomExpandedOff - 12 - 52 - 4;
+      const pitchWOff = teamOuterWOff - 12 - benchW - 5;
+      const pitchHOffExpanded = s.vh - 10 - 48 - 10 - bottomExpandedOff - 10 - headerOffH - 4;
       pitchViewports.push({
         label: `${s.label} [webcams OFF, expanded]`,
         screen: s.label,
@@ -266,14 +278,24 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         height: pitchHOffExpanded,
       });
 
-      // 4) Вебки ВЫКЛ + нижняя панель свёрнута (34px)
-      const pitchHOffCollapsed = s.vh - 11 - 48 - 10 - 34 - 12 - 52 - 4;
+      // 5) Вебки ВЫКЛ + чек-лист свёрнут (34px)
+      const pitchHOffCollapsed = s.vh - 10 - 48 - 10 - 34 - 10 - headerOffH - 4;
       pitchViewports.push({
         label: `${s.label} [webcams OFF, collapsed]`,
         screen: s.label,
         mode: 'OFF-col',
         width: pitchWOff,
         height: pitchHOffCollapsed,
+      });
+
+      // 6) Вебки ВЫКЛ + без нижней панели (ведущий / зритель)
+      const pitchHOffNoBottom = s.vh - 10 - 48 - 5 - 10 - headerOffH - 4;
+      pitchViewports.push({
+        label: `${s.label} [webcams OFF, no-bottom]`,
+        screen: s.label,
+        mode: 'OFF-nob',
+        width: pitchWOff,
+        height: pitchHOffNoBottom,
       });
     }
 
@@ -283,21 +305,22 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
         const size = computeSummaryPitchCardSize(vp.width, vp.height, layout);
         const rects = buildSlotRects(formation.id, vp.width, vp.height);
 
-        // Целевые доли высоты щита: ~18.2–18.8cqh для 5 рядов и ~22.5–23.5cqh для 4 рядов
+        // Каждая карта максимально заполняет поле либо по высоте (>=20.4cqh), либо по ширине (при узком 16:10)
         const shieldCqhPct = ((size.width * SHIELD_ASPECT) / vp.height) * 100;
-        if (layout.lineCount === 5) {
-          expect(shieldCqhPct, `${vp.label} ${formation.id} 5-row shieldCqh`).toBeGreaterThanOrEqual(18.2);
-          expect(shieldCqhPct, `${vp.label} ${formation.id} 5-row shieldCqh`).toBeLessThanOrEqual(18.8);
-        } else {
-          expect(shieldCqhPct, `${vp.label} ${formation.id} 4-row shieldCqh`).toBeGreaterThanOrEqual(22.5);
-          expect(shieldCqhPct, `${vp.label} ${formation.id} 4-row shieldCqh`).toBeLessThanOrEqual(23.5);
-        }
+        const widthCqwPct = (size.width / vp.width) * 100;
+        const maxCqwPct = (layout.maxCols >= 5 ? 18.2 : layout.maxCols >= 4 ? 22 : 24) - 1.5;
+        expect(
+          shieldCqhPct >= 20.4 || widthCqwPct >= maxCqwPct,
+          `${vp.label} ${formation.id}: shieldCqh=${shieldCqhPct.toFixed(1)}%, widthCqw=${widthCqwPct.toFixed(1)}%`,
+        ).toBe(true);
+        expect(shieldCqhPct, `${vp.label} ${formation.id} shieldCqh`).toBeLessThanOrEqual(23.6);
 
-        // Убран старый потолок 104px при свёрнутом низе на 1920×1080 (вебки ВЫКЛ)
-        if (vp.screen === '1920x1080' && vp.mode === 'OFF-col') {
-          expect(size.width, `${vp.label} ${formation.id} uncapped width`).toBeGreaterThan(
-            layout.lineCount === 4 ? 145 : 118,
-          );
+        // На 1920×1080 с развёрнутым компактным 6×2 чек-листом карты крупнее на ~30%+ против старых 98px (OFF) / 70px (ON)
+        if (vp.screen === '1920x1080' && vp.mode === 'OFF-exp') {
+          expect(size.width, `${vp.label} ${formation.id} enlarged width`).toBeGreaterThanOrEqual(130);
+        }
+        if (vp.screen === '1920x1080' && vp.mode === 'ON-exp') {
+          expect(size.width, `${vp.label} ${formation.id} enlarged webcams ON width`).toBeGreaterThanOrEqual(90);
         }
 
         // Все 11 карточек целиком внутри границ поля без обрезки
@@ -306,9 +329,9 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
           expect(rect.right, `${vp.label} ${formation.id} ${rect.slotId} right`).toBeLessThanOrEqual(
             vp.width - 4,
           );
-          expect(rect.top, `${vp.label} ${formation.id} ${rect.slotId} top`).toBeGreaterThanOrEqual(0.99);
+          expect(rect.top, `${vp.label} ${formation.id} ${rect.slotId} top`).toBeGreaterThanOrEqual(1.5);
           expect(rect.bottom, `${vp.label} ${formation.id} ${rect.slotId} bottom`).toBeLessThanOrEqual(
-            vp.height - 0.99,
+            vp.height - 1.5,
           );
         }
 
@@ -328,7 +351,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
               expect(
                 vGap,
                 `${vp.label} ${formation.id}: верт. зазор ${a.slotId}<->${b.slotId} слишком мал (${vGap.toFixed(1)}px)`,
-              ).toBeGreaterThanOrEqual(1.99);
+              ).toBeGreaterThanOrEqual(2);
             }
 
             const yOverlap = a.top < b.bottom && a.bottom > b.top;
@@ -337,14 +360,14 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
               expect(
                 hGap,
                 `${vp.label} ${formation.id}: гориз. зазор ${a.slotId}<->${b.slotId} слишком мал (${hGap.toFixed(1)}px)`,
-              ).toBeGreaterThanOrEqual(8);
+              ).toBeGreaterThanOrEqual(6);
             }
           }
         }
       }
     }
 
-    // При сворачивании нижней панели карточки строго увеличиваются на обоих режимах вебок
+    // При сворачивании чек-листа карточки строго увеличиваются на обоих режимах вебок
     for (const screen of ['1920x1080', '1366x768'] as const) {
       for (const prefix of ['ON', 'OFF'] as const) {
         const expVp = pitchViewports.find((v) => v.screen === screen && v.mode === `${prefix}-exp`)!;
@@ -354,7 +377,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
           const expSize = computeSummaryPitchCardSize(expVp.width, expVp.height, layout);
           const colSize = computeSummaryPitchCardSize(colVp.width, colVp.height, layout);
           expect(colSize.width, `${screen} ${prefix} ${formation.id} collapsed > expanded`).toBeGreaterThan(
-            expSize.width * 1.15,
+            expSize.width * 1.07,
           );
         }
       }
@@ -418,7 +441,7 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     ).toBe('SPECTATOR');
   });
 
-  it('роль RED: рендерит ТОЛЬКО чек-лист Красного (11 игроков) без переключателя Красный/Синий', () => {
+  it('роль RED: рендерит полноширинный 6×2 чек-лист Красного с кнопкой «Свернуть», без блока результатов матчей H2H, но с вкладкой «История» в шапке', () => {
     const html = renderSummary(finished433, {
       mySide: 'RED',
       isHost: true,
@@ -428,21 +451,31 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     expect(html).toContain('data-summary-role="RED"');
     expect(html).toContain('data-testid="summary-checklist"');
     expect(html).toContain('data-checklist-side="RED"');
+    expect(html).toContain('summary-bottom-grid--single');
+    expect(html).toContain('lg:grid-cols-6');
     expect(html).toContain('Чек-лист сборки в EA FC 27');
     expect(html).toContain('0/11');
+    expect(html).toContain('История (0)');
+    expect(html).toContain('data-testid="summary-bottom-toggle"');
 
-    // Извлекаем HTML самого чек-листа и проверяем, что в нём ровно игроки RED и нет переключателя RED/BLUE
+    // Блок ввода результатов матчей H2H полностью удалён с экрана итогов
+    expect(html).not.toContain('data-testid="summary-h2h-card"');
+    expect(html).not.toContain('data-testid="summary-save-h2h"');
+    expect(html).not.toContain('Результат 2 матчей');
+    expect(html).not.toContain('Сумма 2 матчей');
+    expect(html).not.toContain('Сохранить результат в историю');
+    expect(html).not.toContain('Таблица H2H');
+
     const checklistStart = html.indexOf('data-testid="summary-checklist"');
-    const h2hStart = html.indexOf('data-testid="summary-h2h-card"');
     expect(checklistStart).toBeGreaterThan(-1);
-    expect(h2hStart).toBeGreaterThan(checklistStart);
-    const checklistHtml = html.slice(checklistStart, h2hStart);
+    const checklistHtml = html.slice(checklistStart);
 
-    // В чек-листе ровно 11 кнопок-строк игроков (и ни одной лишней кнопки переключения Красный/Синий)
-    const checklistButtons = checklistHtml.match(/<button /g) ?? [];
-    expect(checklistButtons).toHaveLength(11);
+    // В чек-листе ровно 11 кнопок-строк игроков + кнопка «Свернуть» в заголовке (без переключателя Красный/Синий)
+    const checklistItemButtons = checklistHtml.match(/data-checklist-item="/g) ?? [];
+    expect(checklistItemButtons).toHaveLength(11);
     expect(checklistHtml).toContain('Красный');
     expect(checklistHtml).not.toContain('>Синий<');
+    expect(checklistHtml).toContain('Свернуть');
 
     for (const assignment of finished433.players.RED.optimalSquad.startingAssignments) {
       if (assignment.card) {
@@ -451,7 +484,7 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     }
   });
 
-  it('роль BLUE: рендерит ТОЛЬКО чек-лист Синего (11 игроков) без переключателя Красный/Синий', () => {
+  it('роль BLUE: рендерит полноширинный 6×2 чек-лист Синего без блока результатов матчей H2H', () => {
     const html = renderSummary(finished433, {
       mySide: 'BLUE',
       isHost: false,
@@ -461,14 +494,16 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     expect(html).toContain('data-summary-role="BLUE"');
     expect(html).toContain('data-testid="summary-checklist"');
     expect(html).toContain('data-checklist-side="BLUE"');
+    expect(html).toContain('lg:grid-cols-6');
     expect(html).toContain('0/11');
+    expect(html).not.toContain('data-testid="summary-h2h-card"');
+    expect(html).not.toContain('Сохранить результат в историю');
 
     const checklistStart = html.indexOf('data-testid="summary-checklist"');
-    const h2hStart = html.indexOf('data-testid="summary-h2h-card"');
-    const checklistHtml = html.slice(checklistStart, h2hStart);
+    const checklistHtml = html.slice(checklistStart);
 
-    const checklistButtons = checklistHtml.match(/<button /g) ?? [];
-    expect(checklistButtons).toHaveLength(11);
+    const checklistItemButtons = checklistHtml.match(/data-checklist-item="/g) ?? [];
+    expect(checklistItemButtons).toHaveLength(11);
     expect(checklistHtml).toContain('Синий');
     expect(checklistHtml).not.toContain('>Красный<');
 
@@ -479,7 +514,7 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     }
   });
 
-  it('роль ведущего (HOST_ONLY / локальный режим): чек-лист НЕ рендерится вообще, H2H занимает всю ширину', () => {
+  it('роль ведущего (HOST_ONLY / локальный режим): ни чек-лист, ни блок H2H не рендерятся, поля занимают 100% высоты', () => {
     const hostOnlyDraft = buildFinishedDraft('4-3-3 (4)', {
       appMode: 'ONLINE',
       controlMode: 'HOST_ONLY',
@@ -490,15 +525,18 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
       renderSummary(finished433, { isOnline: false, isHost: true, mySide: 'RED' }),
     ]) {
       expect(html).toContain('data-summary-role="PRESENTER"');
+      expect(html).toContain('summary-shell--no-bottom');
+      expect(html).toContain('История (0)');
       expect(html).not.toContain('data-testid="summary-checklist"');
       expect(html).not.toContain('Чек-лист сборки в EA FC 27');
-      expect(html).toContain('data-testid="summary-h2h-card"');
-      expect(html).toContain('summary-bottom-grid--single');
-      expect(html).toContain('summary-shell--presenter-only');
+      expect(html).not.toContain('data-testid="summary-h2h-card"');
+      expect(html).not.toContain('data-testid="summary-bottom-panel"');
+      expect(html).not.toContain('data-testid="summary-bottom-collapsed-bar"');
+      expect(html).not.toContain('data-testid="summary-save-h2h"');
     }
   });
 
-  it('роль наблюдателя (?watch=): не рендерит ни чек-лист, ни пустую нижнюю панель', () => {
+  it('роль наблюдателя (?watch=): не рендерит ни чек-лист, ни блок H2H, ни пустую нижнюю панель', () => {
     const html = renderSummary(finished433, {
       isOnline: true,
       isHost: false,
@@ -510,12 +548,13 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     expect(html).toContain('summary-shell--no-bottom');
     expect(html).not.toContain('data-testid="summary-checklist"');
     expect(html).not.toContain('Чек-лист сборки в EA FC 27');
+    expect(html).not.toContain('data-testid="summary-h2h-card"');
     expect(html).not.toContain('data-testid="summary-bottom-panel"');
     expect(html).not.toContain('data-testid="summary-bottom-collapsed-bar"');
     expect(html).not.toContain('data-testid="summary-save-h2h"');
   });
 
-  it('поддерживает сворачивание/разворачивание нижней панели и сохранение флага в localStorage', () => {
+  it('поддерживает сворачивание/разворачивание чек-листа в заголовке и сохранение флага в localStorage', () => {
     // Развёрнутое состояние (игрок)
     const expandedPlayer = renderSummary(finished433, {
       mySide: 'RED',
@@ -536,17 +575,10 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     expect(collapsedPlayer).toContain('data-bottom-collapsed="true"');
     expect(collapsedPlayer).toContain('summary-shell--bottom-collapsed');
     expect(collapsedPlayer).toContain('data-testid="summary-bottom-collapsed-bar"');
-    expect(collapsedPlayer).toContain('Показать чек-лист и счёт матчей');
+    expect(collapsedPlayer).toContain('Чек-лист сборки в EA FC 27');
+    expect(collapsedPlayer).toContain('Развернуть');
+    expect(collapsedPlayer).not.toContain('Счёт:');
     expect(collapsedPlayer).not.toContain('data-testid="summary-bottom-panel"');
-
-    // Свёрнутое состояние (ведущий)
-    const collapsedPresenter = renderSummary(finished433, {
-      isOnline: false,
-      initialBottomCollapsed: true,
-    });
-    expect(collapsedPresenter).toContain('data-summary-role="PRESENTER"');
-    expect(collapsedPresenter).toContain('Показать ввод счёта H2H');
-    expect(collapsedPresenter).not.toContain('Показать чек-лист и счёт матчей');
 
     // Проверка сохранения состояния в localStorage (для нижней панели и вебок OBS)
     const store = new Map<string, string>();
@@ -576,7 +608,7 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
     }
   });
 
-  it('рендерит слоты OBS-вебок (RED и BLUE) при включённом режиме и сохраняет 22 слота для 4-3-3 (4), 4-2-3-1 и 3-5-2', () => {
+  it('рендерит слоты OBS-вебок (RED и BLUE), укрупнённый 12-й слот и 22 слота для 4-3-3 (4), 4-2-3-1 и 3-5-2', () => {
     for (const draft of [finished433, finished4231, finished352]) {
       expect(draft.status).toBe('FINISHED');
 
@@ -590,11 +622,13 @@ describe('DraftSummary role-based checklist, collapsible bottom bar & OBS webcam
       expect(htmlOn).toContain('summary-shell--webcams');
       expect(htmlOn).toContain('data-summary-webcam="RED"');
       expect(htmlOn).toContain('data-summary-webcam="BLUE"');
+      expect(htmlOn).toContain('data-bench-strip="RED"');
+      expect(htmlOn).toContain('data-bench-strip="BLUE"');
       expect(htmlOn).toContain('summary-team-webcam-row--red');
       expect(htmlOn).toContain('summary-team-webcam-row--blue');
       expect(htmlOn).toContain('OBS CAM · 16:9');
       expect(htmlOn).toContain(`data-formation-id="${draft.players.RED.formation.id}"`);
-      expect(htmlOn).toContain('data-line-count="5"');
+      expect(htmlOn).toContain('data-line-count="4"');
       expect(htmlOn).not.toContain('Потрачено PTS');
       expect(htmlOn).not.toContain('Авто-тренер');
       expect(htmlOn).toContain('summary-metric-pill__label">OVR</span>');
