@@ -275,9 +275,16 @@ function isFutggHotlinkHost(url: string | undefined): boolean {
  */
 export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
   const migrated = migrateEaCardPortrait(card);
-  const rawDynamicUrl =
-    migrated.specialImageIsDynamic === true ? getSpecialDynamicImageUrl(migrated) : undefined;
-  const dynamicUrl = isDirectHttpsUrl(rawDynamicUrl) ? rawDynamicUrl : undefined;
+  const rawSpecialPortraitUrl = getSpecialDynamicImageUrl(migrated);
+  const validSpecialPortraitUrl = isDirectHttpsUrl(rawSpecialPortraitUrl)
+    ? rawSpecialPortraitUrl
+    : undefined;
+  const dynamicUrl =
+    migrated.specialImageIsDynamic === true ? validSpecialPortraitUrl : undefined;
+  // У части базовых Кумиров и Героев (например Kolo Touré 86, Sami Hyypiä 86, David Silva 88)
+  // EA Pulse CDN возвращает 403, хотя у карты есть рабочий студийный портрет в `dynamicImageUrl`.
+  const staticSpecialFallbackUrl =
+    migrated.specialImageIsDynamic !== true ? validSpecialPortraitUrl : undefined;
 
   const eaBaseId = isNumericId(migrated.basePlayerId);
   const httpsSourcePortrait = isDirectHttpsUrl(migrated.sourceImageUrl)
@@ -291,7 +298,7 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
     (httpsImagePortrait && httpsImagePortrait !== dynamicUrl ? httpsImagePortrait : undefined) ??
     (eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined);
 
-  const resolvedPortraitUrl = dynamicUrl ?? fallbackPortraitUrl;
+  const resolvedPortraitUrl = dynamicUrl ?? fallbackPortraitUrl ?? staticSpecialFallbackUrl;
 
   const nationNumeric =
     isNumericId(migrated.futdbNationId) ??
@@ -383,6 +390,7 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
   if (resolvedPortraitUrl) compact.imageUrl = resolvedPortraitUrl;
   if (dynamicUrl) {
     compact.specialImageIsDynamic = true;
+    compact.dynamicImageUrl = dynamicUrl;
     // Передаём резервный sourceImageUrl, только если он отличается от стандартного EA FC27 URL по basePlayerId
     // (стандартный buildEaPortraitUrl(basePlayerId) восстанавливается детерминированно на клиенте без лишних байт).
     const canonicalEaFallback = eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined;
@@ -393,6 +401,8 @@ export function sanitizeCardForPublicSnapshot(card: DraftCard): DraftCard {
     ) {
       compact.sourceImageUrl = fallbackPortraitUrl;
     }
+  } else if (staticSpecialFallbackUrl && staticSpecialFallbackUrl !== resolvedPortraitUrl) {
+    compact.dynamicImageUrl = staticSpecialFallbackUrl;
   }
   if (resolvedNationUrl) compact.nationImageUrl = resolvedNationUrl;
   if (resolvedClubUrl) compact.clubImageUrl = resolvedClubUrl;
@@ -507,10 +517,20 @@ function packCardForWire(card: DraftCard, ctx: WirePackContext): PublicDraftCard
     if (sanitized.sourceImageUrl) {
       packed.sourceImageUrl = sanitized.sourceImageUrl;
     }
-  } else if (sanitized.imageUrl) {
-    const canonicalEa = eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined;
-    if (sanitized.imageUrl !== canonicalEa) {
-      packed.imageUrl = sanitized.imageUrl;
+  } else {
+    if (sanitized.imageUrl) {
+      const canonicalEa = eaBaseId ? buildEaPortraitUrl(eaBaseId) : undefined;
+      if (sanitized.imageUrl !== canonicalEa) {
+        packed.imageUrl = sanitized.imageUrl;
+      }
+    }
+    if (sanitized.dynamicImageUrl) {
+      if (sanitized.dynamicImageUrl.startsWith(PUBLIC_DYNAMIC_IMAGE_BASE_URL)) {
+        packed.imgPath = sanitized.dynamicImageUrl.slice(PUBLIC_DYNAMIC_IMAGE_BASE_URL.length);
+        ctx.usedImageBase = true;
+      } else {
+        packed.dynamicImageUrl = sanitized.dynamicImageUrl;
+      }
     }
   }
 
@@ -1141,15 +1161,31 @@ export function hydratePublicSnapshotToRoomSnapshot(
     }
 
     const eaBaseId = isNumericId(basePlayerId);
-    if (!restored.imageUrl) {
-      if (typeof raw.imgPath === 'string' && raw.imgPath.length > 0) {
-        restored.imageUrl = `${imageBaseUrl}${raw.imgPath}`;
-      } else if (!restored.specialImageIsDynamic && eaBaseId && isWireCompact) {
+    const expandedImgPath =
+      typeof raw.imgPath === 'string' && raw.imgPath.length > 0
+        ? `${imageBaseUrl}${raw.imgPath}`
+        : undefined;
+
+    if (restored.specialImageIsDynamic) {
+      if (!restored.imageUrl && expandedImgPath) {
+        restored.imageUrl = expandedImgPath;
+      }
+      if (!restored.dynamicImageUrl && isDirectHttpsUrl(restored.imageUrl)) {
+        restored.dynamicImageUrl = restored.imageUrl;
+      }
+      if (!restored.sourceImageUrl && eaBaseId) {
+        restored.sourceImageUrl = buildEaPortraitUrl(eaBaseId);
+      }
+    } else {
+      if (!restored.imageUrl && eaBaseId && isWireCompact) {
         restored.imageUrl = buildEaPortraitUrl(eaBaseId);
       }
-    }
-    if (restored.specialImageIsDynamic && !restored.sourceImageUrl && eaBaseId) {
-      restored.sourceImageUrl = buildEaPortraitUrl(eaBaseId);
+      if (!restored.dynamicImageUrl && expandedImgPath) {
+        restored.dynamicImageUrl = expandedImgPath;
+      }
+      if (!restored.sourceImageUrl && eaBaseId && isWireCompact) {
+        restored.sourceImageUrl = buildEaPortraitUrl(eaBaseId);
+      }
     }
 
     if (isWireCompact) {

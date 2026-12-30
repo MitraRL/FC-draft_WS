@@ -875,6 +875,11 @@ export function migrateEaCardPortrait(card: DraftCard): DraftCard {
   };
 }
 
+/** Строит резервный URL портрета игрока FC 27 на FutWiz CDN (выручает, если EA Pulse отдаёт 403) */
+export function buildFutwizFaceUrl(playerId: string | number): string {
+  return `https://cdn.futwiz.com/assets/img/fc27/faces/${String(playerId).trim()}.png`;
+}
+
 /** Строит резервный URL эмблемы клуба FC 27 (используется ТОЛЬКО если у импортированной карты нет официального team.imageUrl) */
 export function buildFutwizClubBadgeUrl(clubId: string | number): string {
   return `https://cdn.futwiz.com/assets/img/fc27/badges/${String(clubId).trim()}.png`;

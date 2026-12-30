@@ -1,5 +1,7 @@
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server as SocketIOServer } from 'socket.io';
@@ -12,6 +14,177 @@ const ROOM_CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // раз в 10 минут
 const PENDING_ACTION_TTL_MS = 30 * 1000; // 30 секунд буфера при кратком отвале хоста
 const MAX_PENDING_ACTIONS = 64;
 const MAX_HTTP_BUFFER_SIZE = 2 * 1024 * 1024; // 2 МБ
+const IMAGE_PROXY_TIMEOUT_MS = 6000; // 6 секунд
+const MAX_IMAGE_PROXY_BYTES = 2 * 1024 * 1024; // 2 МБ
+const MAX_IMAGE_PROXY_REDIRECTS = 2;
+const IMAGE_PROXY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 часа
+const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 180;
+const DEFAULT_MAX_IMAGE_CACHE_BYTES = 24 * 1024 * 1024; // ~24 МБ RAM
+const IMAGE_PROXY_USER_AGENT = 'FC27DraftImageProxy/1.0';
+
+/**
+ * Строгий белый список CDN-хостов футбольных изображений (портреты, эмблемы клубов, флаги, лиги).
+ * Синхронизирован с `shared/imageProxy.ts`.
+ */
+export const ALLOWED_IMAGE_PROXY_HOSTS = new Set([
+  'game-assets.fut.gg',
+  'ratings-images-prod.pulse.ea.com',
+  'cdn.futwiz.com',
+  'drop-assets.ea.com',
+  'media.contentapi.ea.com',
+  'www.ea.com',
+  'futmcp.com',
+  'media.api-sports.io',
+  'toppserien.no',
+]);
+
+function isPrivateOrReservedIpv4(ip) {
+  const parts = ip.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmark 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+export function isPrivateOrReservedIp(rawIp) {
+  if (typeof rawIp !== 'string') return true;
+  const cleaned = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  const ipVersion = net.isIP(cleaned);
+  if (ipVersion === 4) {
+    return isPrivateOrReservedIpv4(cleaned);
+  }
+  if (ipVersion === 6) {
+    if (cleaned === '::' || cleaned === '::1') return true;
+    const mappedDotted = cleaned.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mappedDotted) {
+      return isPrivateOrReservedIpv4(mappedDotted[1]);
+    }
+    const mappedHex = cleaned.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      return isPrivateOrReservedIpv4(ipv4);
+    }
+    const firstHextet = cleaned.split(':')[0] || '';
+    const firstNum = parseInt(firstHextet, 16);
+    if (Number.isFinite(firstNum)) {
+      if ((firstNum & 0xfe00) === 0xfc00) return true; // Unique local fc00::/7
+      if ((firstNum & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+      if ((firstNum & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+    }
+    return false;
+  }
+  return true;
+}
+
+export function validateProxyImageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, status: 400, error: 'MISSING_URL' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return { ok: false, status: 400, error: 'INVALID_URL' };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, status: 400, error: 'INVALID_URL' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, status: 403, error: 'FORBIDDEN_PROTOCOL' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, status: 403, error: 'FORBIDDEN_CREDENTIALS' };
+  }
+  if (parsed.port && parsed.port !== '443') {
+    return { ok: false, status: 403, error: 'FORBIDDEN_PORT' };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host || net.isIP(host) !== 0) {
+    return { ok: false, status: 403, error: 'FORBIDDEN_HOST' };
+  }
+  if (!ALLOWED_IMAGE_PROXY_HOSTS.has(host)) {
+    return { ok: false, status: 403, error: 'FORBIDDEN_HOST' };
+  }
+  return { ok: true, url: parsed.href, hostname: host };
+}
+
+function isAllowedImageContentType(rawContentType) {
+  if (typeof rawContentType !== 'string') return null;
+  const mime = rawContentType.split(';')[0].trim().toLowerCase();
+  if (!mime.startsWith('image/')) return null;
+  // Запрещаем SVG через прокси ради исключения XSS на домене релея
+  if (mime === 'image/svg+xml') return null;
+  return mime;
+}
+
+async function readResponseBufferWithLimit(response, maxBytes) {
+  const declaredLen = Number(response.headers?.get?.('content-length') ?? NaN);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      // ignore cancel errors
+    }
+    return { ok: false, status: 413, error: 'IMAGE_TOO_LARGE' };
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel errors
+          }
+          return { ok: false, status: 413, error: 'IMAGE_TOO_LARGE' };
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore release errors
+      }
+    }
+    const buffer = Buffer.concat(chunks, total);
+    if (buffer.length === 0) {
+      return { ok: false, status: 502, error: 'EMPTY_IMAGE' };
+    }
+    return { ok: true, buffer };
+  }
+
+  const rawBuf = Buffer.from(await response.arrayBuffer());
+  if (rawBuf.length === 0) {
+    return { ok: false, status: 502, error: 'EMPTY_IMAGE' };
+  }
+  if (rawBuf.length > maxBytes) {
+    return { ok: false, status: 413, error: 'IMAGE_TOO_LARGE' };
+  }
+  return { ok: true, buffer: rawBuf };
+}
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -144,8 +317,232 @@ function sendFileResponse(res, filePath, relUrlPath, method) {
 export function createRelayServer(options = {}) {
   const publicDir = path.resolve(options.publicDir ?? path.join(__dirname, 'public'));
   const roomTtlMs = typeof options.roomTtlMs === 'number' ? options.roomTtlMs : ROOM_TTL_MS;
+  const maxImageCacheItems =
+    typeof options.maxImageCacheItems === 'number' && options.maxImageCacheItems > 0
+      ? Math.floor(options.maxImageCacheItems)
+      : DEFAULT_MAX_IMAGE_CACHE_ITEMS;
+  const maxImageCacheBytes =
+    typeof options.maxImageCacheBytes === 'number' && options.maxImageCacheBytes > 0
+      ? Math.floor(options.maxImageCacheBytes)
+      : DEFAULT_MAX_IMAGE_CACHE_BYTES;
+  const imageProxyTimeoutMs =
+    typeof options.imageProxyTimeoutMs === 'number' && options.imageProxyTimeoutMs > 0
+      ? Math.floor(options.imageProxyTimeoutMs)
+      : IMAGE_PROXY_TIMEOUT_MS;
+  const imageProxyFetch =
+    typeof options.imageProxyFetch === 'function' ? options.imageProxyFetch : globalThis.fetch;
+  const imageProxyDnsLookup =
+    typeof options.imageProxyDnsLookup === 'function'
+      ? options.imageProxyDnsLookup
+      : (hostname) => dns.lookup(hostname, { all: true });
+
   const startedAtMs = Date.now();
   const rooms = new Map();
+  const imageCache = new Map();
+  let imageCacheBytes = 0;
+  const inFlightImages = new Map();
+
+  const getCachedImage = (urlKey) => {
+    const entry = imageCache.get(urlKey);
+    if (!entry) return null;
+    if (Date.now() - entry.cachedAt > IMAGE_PROXY_CACHE_TTL_MS) {
+      imageCache.delete(urlKey);
+      imageCacheBytes = Math.max(0, imageCacheBytes - entry.buffer.length);
+      return null;
+    }
+    // Обновляем позицию в LRU (перемещаем в конец Map)
+    imageCache.delete(urlKey);
+    imageCache.set(urlKey, entry);
+    return entry;
+  };
+
+  const putCachedImage = (urlKey, contentType, buffer) => {
+    if (buffer.length > maxImageCacheBytes) return;
+    const prev = imageCache.get(urlKey);
+    if (prev) {
+      imageCache.delete(urlKey);
+      imageCacheBytes = Math.max(0, imageCacheBytes - prev.buffer.length);
+    }
+    imageCache.set(urlKey, { contentType, buffer, cachedAt: Date.now() });
+    imageCacheBytes += buffer.length;
+    while (imageCache.size > maxImageCacheItems || imageCacheBytes > maxImageCacheBytes) {
+      const oldestKey = imageCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = imageCache.get(oldestKey);
+      imageCache.delete(oldestKey);
+      if (oldest) {
+        imageCacheBytes = Math.max(0, imageCacheBytes - oldest.buffer.length);
+      }
+    }
+  };
+
+  const verifyPublicDns = async (hostname) => {
+    try {
+      const records = await imageProxyDnsLookup(hostname);
+      const list = Array.isArray(records) ? records : records ? [records] : [];
+      if (list.length === 0) {
+        return { ok: false, status: 502, error: 'DNS_EMPTY' };
+      }
+      for (const rec of list) {
+        const addr = typeof rec === 'string' ? rec : rec?.address;
+        if (isPrivateOrReservedIp(addr)) {
+          return { ok: false, status: 403, error: 'FORBIDDEN_PRIVATE_IP' };
+        }
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, status: 502, error: 'DNS_FAILED' };
+    }
+  };
+
+  const fetchProxiedImage = async (initialUrl) => {
+    let currentUrl = initialUrl;
+    for (let redirectCount = 0; redirectCount <= MAX_IMAGE_PROXY_REDIRECTS; redirectCount += 1) {
+      const validated = validateProxyImageUrl(currentUrl);
+      if (!validated.ok) {
+        return validated;
+      }
+      const dnsCheck = await verifyPublicDns(validated.hostname);
+      if (!dnsCheck.ok) {
+        return dnsCheck;
+      }
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), imageProxyTimeoutMs);
+      let upstream;
+      try {
+        upstream = await imageProxyFetch(validated.url, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': IMAGE_PROXY_USER_AGENT,
+            Accept: 'image/webp,image/png,image/jpeg,image/avif,*/*;q=0.8',
+          },
+        });
+      } catch (err) {
+        clearTimeout(timeoutId);
+        const isTimeout = err && (err.name === 'AbortError' || String(err).includes('abort'));
+        return { ok: false, status: isTimeout ? 504 : 502, error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_FETCH_FAILED' };
+      }
+
+      if (
+        upstream.status === 301 ||
+        upstream.status === 302 ||
+        upstream.status === 303 ||
+        upstream.status === 307 ||
+        upstream.status === 308
+      ) {
+        clearTimeout(timeoutId);
+        const location = upstream.headers?.get?.('location');
+        if (!location || redirectCount >= MAX_IMAGE_PROXY_REDIRECTS) {
+          return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
+        }
+        try {
+          currentUrl = new URL(location, validated.url).href;
+        } catch {
+          return { ok: false, status: 403, error: 'FORBIDDEN_REDIRECT_HOST' };
+        }
+        continue;
+      }
+
+      if (!upstream.ok) {
+        clearTimeout(timeoutId);
+        const mappedStatus = upstream.status === 404 ? 404 : upstream.status === 403 ? 502 : 502;
+        return { ok: false, status: mappedStatus, error: `UPSTREAM_HTTP_${upstream.status}` };
+      }
+
+      const contentType = isAllowedImageContentType(upstream.headers?.get?.('content-type'));
+      if (!contentType) {
+        clearTimeout(timeoutId);
+        try {
+          await upstream.body?.cancel?.();
+        } catch {
+          // ignore
+        }
+        return { ok: false, status: 415, error: 'UNSUPPORTED_CONTENT_TYPE' };
+      }
+
+      try {
+        const bodyRes = await readResponseBufferWithLimit(upstream, MAX_IMAGE_PROXY_BYTES);
+        clearTimeout(timeoutId);
+        if (!bodyRes.ok) return bodyRes;
+        return { ok: true, contentType, buffer: bodyRes.buffer };
+      } catch (err) {
+        clearTimeout(timeoutId);
+        const isTimeout = err && (err.name === 'AbortError' || String(err).includes('abort'));
+        return { ok: false, status: isTimeout ? 504 : 502, error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_READ_FAILED' };
+      }
+    }
+    return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
+  };
+
+  const handleImageProxyRequest = async (req, res, parsedUrl, method) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (method === 'OPTIONS') {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.statusCode = 405;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    const rawTarget = parsedUrl.searchParams.get('u');
+    const validated = validateProxyImageUrl(rawTarget);
+    if (!validated.ok) {
+      res.statusCode = validated.status;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(validated.error);
+      return;
+    }
+
+    const cacheKey = validated.url;
+    const cached = getCachedImage(cacheKey);
+    if (cached) {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', cached.contentType);
+      res.setHeader('Content-Length', String(cached.buffer.length));
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+      res.setHeader('X-Image-Proxy-Cache', 'HIT');
+      res.end(method === 'HEAD' ? undefined : cached.buffer);
+      return;
+    }
+
+    let pending = inFlightImages.get(cacheKey);
+    if (!pending) {
+      pending = fetchProxiedImage(cacheKey).finally(() => {
+        inFlightImages.delete(cacheKey);
+      });
+      inFlightImages.set(cacheKey, pending);
+    }
+
+    const result = await pending;
+    if (res.writableEnded) return;
+    if (!result.ok) {
+      res.statusCode = result.status;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(result.error);
+      return;
+    }
+
+    putCachedImage(cacheKey, result.contentType, result.buffer);
+    res.statusCode = 200;
+    res.setHeader('Content-Type', result.contentType);
+    res.setHeader('Content-Length', String(result.buffer.length));
+    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    res.setHeader('X-Image-Proxy-Cache', 'MISS');
+    res.end(method === 'HEAD' ? undefined : result.buffer);
+  };
 
   const httpServer = http.createServer((req, res) => {
     const method = (req.method || 'GET').toUpperCase();
@@ -154,6 +551,20 @@ export function createRelayServer(options = {}) {
 
     // Socket.IO обрабатывает /socket.io/* самостоятельно
     if (pathname.startsWith('/socket.io/')) {
+      return;
+    }
+
+    // Безопасный image-proxy для портретов и эмблем футбольных CDN
+    if (pathname === '/api/img') {
+      void handleImageProxyRequest(req, res, parsedUrl, method).catch(() => {
+        if (!res.headersSent) {
+          res.statusCode = 502;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('IMAGE_PROXY_ERROR');
+        } else {
+          res.destroy();
+        }
+      });
       return;
     }
 
@@ -614,6 +1025,8 @@ export function createRelayServer(options = {}) {
     httpServer,
     io,
     rooms,
+    imageCache,
+    getImageCacheBytes: () => imageCacheBytes,
     listen(port = Number(process.env.PORT) || 80, host = '0.0.0.0') {
       return new Promise((resolve, reject) => {
         const onError = (err) => {

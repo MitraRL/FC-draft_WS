@@ -185,11 +185,27 @@
 .fc-card[data-card-size="mini"] .fc-card__portrait { inset: 9% 9% 11%; }
 .fc-card__provided-render { position: absolute; inset: 0; }
 
+.fc-card__silhouette {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+
+.fc-card__silhouette svg {
+  width: 88%;
+  height: 92%;
+  align-self: end;
+}
+
 .fc-card__initials {
-  align-self: center;
-  font-size: 19cqw;
+  position: absolute;
+  bottom: 14%;
+  font-size: 15cqw;
   font-weight: 850;
-  opacity: .8;
+  opacity: .88;
 }
 
 .fc-card__rating {
