@@ -74,17 +74,43 @@ export function resolveWebImageProxyBase(): string | null {
   return '';
 }
 
+/** Допустимые ширины ресайза через серверный WebP-прокси `/api/img` */
+export type ProxyImageWidth = 64 | 280 | 400;
+
+export const ALLOWED_IMAGE_PROXY_WIDTHS: ReadonlySet<ProxyImageWidth> = new Set([64, 280, 400]);
+export const PORTRAIT_PROXY_WIDTH: ProxyImageWidth = 280;
+export const EMBLEM_PROXY_WIDTH: ProxyImageWidth = 64;
+
+export interface BuildRelayImageProxyOptions {
+  /** Целевая ширина ресайза на сервере (белый список: 64 | 280 | 400) */
+  width?: ProxyImageWidth;
+  /** Резервный HTTPS URL (тоже из белого списка) для серверного фолбэка в том же запросе */
+  fallbackUrl?: string;
+}
+
 /**
- * Строит URL через безопасный image-proxy релея (`/api/img?u=...`).
- * `proxyBase === ''` означает same-origin (`/api/img?u=...`), `proxyBase === null` отключает прокси.
+ * Строит URL через безопасный WebP image-proxy релея (`/api/img?u=...&w=...&fb=...`).
+ * `proxyBase === ''` означает same-origin (`/api/img?...`), `proxyBase === null` отключает прокси.
  */
 export function buildRelayImageProxyUrl(
   remoteUrl: string | undefined,
   proxyBase?: string | null,
+  options?: BuildRelayImageProxyOptions,
 ): string | undefined {
   if (!isAllowedImageProxyUrl(remoteUrl)) return undefined;
   const resolvedBase = proxyBase === undefined ? resolveWebImageProxyBase() : proxyBase;
   if (resolvedBase === null) return undefined;
   const cleanBase = resolvedBase.replace(/\/+$/, '');
-  return `${cleanBase}/api/img?u=${encodeURIComponent(remoteUrl)}`;
+  const parts: string[] = [`u=${encodeURIComponent(remoteUrl)}`];
+  if (options?.width && ALLOWED_IMAGE_PROXY_WIDTHS.has(options.width)) {
+    parts.push(`w=${options.width}`);
+  }
+  if (
+    options?.fallbackUrl &&
+    options.fallbackUrl !== remoteUrl &&
+    isAllowedImageProxyUrl(options.fallbackUrl)
+  ) {
+    parts.push(`fb=${encodeURIComponent(options.fallbackUrl)}`);
+  }
+  return `${cleanBase}/api/img?${parts.join('&')}`;
 }

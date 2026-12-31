@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { Server as SocketIOServer } from 'socket.io';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -15,15 +16,208 @@ const ROOM_CLEANUP_INTERVAL_MS = 10 * 60 * 1000; // раз в 10 минут
 const PENDING_ACTION_TTL_MS = 30 * 1000; // 30 секунд буфера при кратком отвале хоста
 const MAX_PENDING_ACTIONS = 64;
 const MAX_HTTP_BUFFER_SIZE = 2 * 1024 * 1024; // 2 МБ
-const IMAGE_PROXY_TIMEOUT_MS = 4500; // 4.5 секунды — быстрый таймаут на зависший внешний CDN
+const IMAGE_PROXY_TIMEOUT_MS = 3500; // 3.5 секунды — быстрый таймаут с мгновенным серверным фолбэком
 const MAX_IMAGE_PROXY_BYTES = 2 * 1024 * 1024; // 2 МБ
 const MAX_IMAGE_PROXY_REDIRECTS = 2;
 const IMAGE_PROXY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 дней для горячего кэша
+const IMAGE_PROXY_FALLBACK_TRANSIENT_TTL_MS = 5 * 60 * 1000; // 5 минут для фолбэка при сетевой ошибке
 const IMAGE_PROXY_CACHE_CONTROL = 'public, max-age=31536000, immutable';
-const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 500;
-const DEFAULT_MAX_IMAGE_CACHE_BYTES = 40 * 1024 * 1024; // ~40 МБ RAM (клубы/лиги/нации/портреты)
-const DEFAULT_MAX_DISK_CACHE_BYTES = 200 * 1024 * 1024; // ~200 МБ постоянного кэша (/data/img-cache)
+const IMAGE_PROXY_TRANSIENT_CACHE_CONTROL = 'public, max-age=300';
+const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 2000; // В WebP ~15 КБ/портрет и ~2 КБ/иконка
+const DEFAULT_MAX_IMAGE_CACHE_BYTES = 48 * 1024 * 1024; // ~48 МБ RAM LRU
+const DEFAULT_MAX_DISK_CACHE_BYTES = 300 * 1024 * 1024; // ~300 МБ постоянного кэша (/data/img-cache -> 15 000+ WebP карт)
+const DEFAULT_PREWARM_CONCURRENCY = 12;
 const IMAGE_PROXY_USER_AGENT = 'FC27DraftImageProxy/1.0';
+const PUBLIC_DYNAMIC_IMAGE_BASE_URL =
+  'https://game-assets.fut.gg/cdn-cgi/image/quality=85,format=auto,width=300/2027/player-item/';
+
+export const ALLOWED_IMAGE_PROXY_WIDTHS = new Set([64, 280, 400]);
+
+let cachedSharpPromise = null;
+async function loadDefaultSharp() {
+  if (!cachedSharpPromise) {
+    cachedSharpPromise = import('sharp')
+      .then((mod) => {
+        const fn = mod?.default ?? mod;
+        if (typeof fn === 'function') {
+          try {
+            const conc = Number(process.env.SHARP_CONCURRENCY) || 2;
+            fn.concurrency?.(Math.max(1, Math.min(4, conc)));
+            fn.cache?.({ memory: 32, files: 0, items: 64 });
+          } catch {
+            // ignore sharp tuning errors
+          }
+          return fn;
+        }
+        return null;
+      })
+      .catch(() => null);
+  }
+  return cachedSharpPromise;
+}
+
+export function parseProxyImageWidth(rawWidth) {
+  if (rawWidth === null || rawWidth === undefined || String(rawWidth).trim() === '') {
+    return { ok: true, width: null };
+  }
+  const str = String(rawWidth).trim();
+  if (!/^\d{2,3}$/.test(str)) {
+    return { ok: false, status: 400, error: 'INVALID_WIDTH' };
+  }
+  const num = Number(str);
+  if (!ALLOWED_IMAGE_PROXY_WIDTHS.has(num)) {
+    return { ok: false, status: 400, error: 'INVALID_WIDTH' };
+  }
+  return { ok: true, width: num };
+}
+
+export function buildImageCacheKey(url, width) {
+  return width ? `${url}#w=${width}:webp` : `${url}#orig:webp`;
+}
+
+function isSafeStaticSvgBuffer(buffer) {
+  try {
+    const text = buffer.toString('utf8');
+    if (!/<svg[\s>]/i.test(text)) return false;
+    // Блокируем любой активный контент в SVG ради исключения XSS на домене релея
+    if (/<script\b|\bon[a-z]+\s*=|javascript\s*:|<foreignObject\b|<iframe\b|<object\b|<embed\b/i.test(text)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Извлекает все уникальные цели прогрева изображений из компактного или полного снапшота комнаты:
+ * - портреты карт текущего раунда, составов и Пандоры (`w=280` + серверный `fallbackUrl`);
+ * - логотипы клубов, лиг и флаги наций (`w=64`).
+ */
+export function extractSnapshotImageTargets(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return [];
+  const imageBaseUrl =
+    typeof snapshot.imageBaseUrl === 'string' && snapshot.imageBaseUrl.trim()
+      ? snapshot.imageBaseUrl.trim()
+      : PUBLIC_DYNAMIC_IMAGE_BASE_URL;
+
+  const cards = [];
+  const collectCards = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const c of list) {
+      if (c && typeof c === 'object') cards.push(c);
+    }
+  };
+
+  const draft = snapshot.draft && typeof snapshot.draft === 'object' ? snapshot.draft : null;
+  if (draft) {
+    if (Array.isArray(draft.rounds)) {
+      for (const r of draft.rounds) {
+        collectCards(r?.cards);
+      }
+    }
+    for (const side of ['RED', 'BLUE']) {
+      const player = draft.players?.[side];
+      if (!player || typeof player !== 'object') continue;
+      if (player.slots && typeof player.slots === 'object') {
+        for (const c of Object.values(player.slots)) {
+          if (c && typeof c === 'object') cards.push(c);
+        }
+      }
+      if (player.pandoraCard && typeof player.pandoraCard === 'object') {
+        cards.push(player.pandoraCard);
+      }
+      if (player.benchedCard && typeof player.benchedCard === 'object') {
+        cards.push(player.benchedCard);
+      }
+    }
+  }
+
+  const seen = new Map();
+  const addTarget = (url, width, fallbackUrl) => {
+    if (!url || typeof url !== 'string') return;
+    const valid = validateProxyImageUrl(url);
+    if (!valid.ok) return;
+    let validFb = null;
+    if (fallbackUrl && typeof fallbackUrl === 'string' && fallbackUrl !== valid.url) {
+      const fbCheck = validateProxyImageUrl(fallbackUrl);
+      if (fbCheck.ok && fbCheck.url !== valid.url) {
+        validFb = fbCheck.url;
+      }
+    }
+    const key = buildImageCacheKey(valid.url, width);
+    if (!seen.has(key)) {
+      seen.set(key, { url: valid.url, width, fallbackUrl: validFb });
+    }
+  };
+
+  const numericId = (val) => {
+    if (val === undefined || val === null) return null;
+    const s = String(val).trim();
+    return /^\d{1,12}$/.test(s) && Number(s) > 0 ? s : null;
+  };
+
+  for (const card of cards) {
+    const baseId = numericId(card.basePlayerId);
+    const eaPortrait = baseId
+      ? `https://ratings-images-prod.pulse.ea.com/FC27/components/players/p${baseId}.webp`
+      : null;
+    const futwizFace = baseId
+      ? `https://cdn.futwiz.com/assets/img/fc27/faces/${baseId}.png`
+      : null;
+    const dynamicFromPath =
+      typeof card.imgPath === 'string' && card.imgPath.trim()
+        ? `${imageBaseUrl}${card.imgPath.trim()}`
+        : null;
+    const dynamicUrl =
+      dynamicFromPath ||
+      (typeof card.dynamicImageUrl === 'string' && /^https:\/\//i.test(card.dynamicImageUrl)
+        ? card.dynamicImageUrl
+        : null);
+    const explicitImage =
+      typeof card.imageUrl === 'string' && /^https:\/\//i.test(card.imageUrl)
+        ? card.imageUrl
+        : null;
+    const explicitSource =
+      typeof card.sourceImageUrl === 'string' && /^https:\/\//i.test(card.sourceImageUrl)
+        ? card.sourceImageUrl
+        : null;
+
+    if (card.specialImageIsDynamic) {
+      const primaryPortrait = dynamicUrl || explicitImage || explicitSource || eaPortrait;
+      const fallbackPortrait = explicitSource || eaPortrait || futwizFace;
+      addTarget(primaryPortrait, 280, fallbackPortrait);
+    } else {
+      const primaryPortrait = explicitImage || eaPortrait || dynamicUrl;
+      const fallbackPortrait = dynamicUrl || explicitSource || futwizFace;
+      addTarget(primaryPortrait, 280, fallbackPortrait);
+    }
+
+    // Эмблемы (w=64): нация, лига, клуб (для ICON/HERO клубный герб — локальный SVG)
+    const nationId = numericId(card.futdbNationId) ?? numericId(card.nationId);
+    const futwizNation = nationId
+      ? `https://cdn.futwiz.com/assets/img/fc27/flags/${nationId}.png`
+      : null;
+    addTarget(card.nationImageUrl || futwizNation, 64, futwizNation);
+
+    const isIconOrHero = card.cardType === 'ICON' || card.cardType === 'HERO';
+    if (!isIconOrHero) {
+      const clubId = numericId(card.futdbClubId) ?? numericId(card.clubId);
+      const futwizClub = clubId
+        ? `https://cdn.futwiz.com/assets/img/fc27/badges/${clubId}.png`
+        : null;
+      addTarget(card.clubImageUrl || futwizClub, 64, futwizClub);
+    }
+
+    const leagueId = numericId(card.futdbLeagueId) ?? numericId(card.leagueId);
+    const futwizLeague = leagueId
+      ? `https://cdn.futwiz.com/assets/img/fc27/leagues/${leagueId}.png`
+      : null;
+    addTarget(card.leagueImageUrl || futwizLeague, 64, futwizLeague);
+  }
+
+  return Array.from(seen.values());
+}
 const DEFAULT_DB_MANIFEST_TTL_MS = 15 * 60 * 1000; // 15 минут TTL кэша манифеста БД
 const DEFAULT_DB_UPSTREAM_TIMEOUT_MS = 20 * 1000; // 20 секунд таймаут на GitHub Releases
 const MAX_DB_BUNDLE_BYTES = 16 * 1024 * 1024; // 16 МБ верхний предел безопасности
@@ -198,8 +392,6 @@ function isAllowedImageContentType(rawContentType) {
   if (typeof rawContentType !== 'string') return null;
   const mime = rawContentType.split(';')[0].trim().toLowerCase();
   if (!mime.startsWith('image/')) return null;
-  // Запрещаем SVG через прокси ради исключения XSS на домене релея
-  if (mime === 'image/svg+xml') return null;
   return mime;
 }
 
@@ -341,13 +533,13 @@ function resolveStaticFilePath(publicDir, rawPathname) {
 
 function applyCacheHeaders(res, relUrlPath) {
   const normalized = String(relUrlPath || '/').replace(/^\/+/, '');
-  if (!normalized || normalized === 'index.html' || normalized === 'version.json') {
+  if (!normalized || normalized === 'index.html' || normalized === 'version.json' || normalized === 'sw.js') {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     return;
   }
-  if (normalized.startsWith('assets/')) {
+  if (normalized.startsWith('assets/') || normalized.startsWith('shells/')) {
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     return;
   }
@@ -417,6 +609,20 @@ export function createRelayServer(options = {}) {
     typeof options.imageProxyDnsLookup === 'function'
       ? options.imageProxyDnsLookup
       : (hostname) => dns.lookup(hostname, { all: true });
+  const prewarmConcurrency =
+    typeof options.prewarmConcurrency === 'number' && options.prewarmConcurrency > 0
+      ? Math.min(24, Math.floor(options.prewarmConcurrency))
+      : DEFAULT_PREWARM_CONCURRENCY;
+  const enableSnapshotPrewarm = options.enableSnapshotPrewarm !== false;
+  const disableSharp = Boolean(options.disableSharp);
+  const customSharpImpl = typeof options.sharpImpl === 'function' ? options.sharpImpl : null;
+  let isServerClosed = false;
+
+  const resolveSharp = async () => {
+    if (disableSharp) return null;
+    if (customSharpImpl) return customSharpImpl;
+    return loadDefaultSharp();
+  };
 
   // Настройки быстрого кэш-зеркала базы карточек (GitHub Release db-latest -> /data/db-cache)
   const dbCacheDir =
@@ -845,7 +1051,8 @@ export function createRelayServer(options = {}) {
   const getCachedImage = (urlKey) => {
     const entry = imageCache.get(urlKey);
     if (!entry) return null;
-    if (Date.now() - entry.cachedAt > IMAGE_PROXY_CACHE_TTL_MS) {
+    const ttlMs = typeof entry.ttlMs === 'number' && entry.ttlMs > 0 ? entry.ttlMs : IMAGE_PROXY_CACHE_TTL_MS;
+    if (Date.now() - entry.cachedAt > ttlMs) {
       imageCache.delete(urlKey);
       imageCacheBytes = Math.max(0, imageCacheBytes - entry.buffer.length);
       return null;
@@ -856,8 +1063,19 @@ export function createRelayServer(options = {}) {
     return entry;
   };
 
-  const putCachedImage = (urlKey, contentType, buffer, etag = computeImageEtag(buffer)) => {
-    const entry = { contentType, buffer, etag, cachedAt: Date.now() };
+  const putCachedImage = (
+    urlKey,
+    contentType,
+    buffer,
+    etag = computeImageEtag(buffer),
+    metaOpts = {},
+  ) => {
+    const ttlMs =
+      typeof metaOpts.ttlMs === 'number' && metaOpts.ttlMs > 0
+        ? metaOpts.ttlMs
+        : IMAGE_PROXY_CACHE_TTL_MS;
+    const source = metaOpts.source === 'fallback' ? 'fallback' : 'primary';
+    const entry = { contentType, buffer, etag, cachedAt: Date.now(), ttlMs, source };
     if (buffer.length > maxImageCacheBytes) return entry;
     const prev = imageCache.get(urlKey);
     if (prev) {
@@ -878,6 +1096,23 @@ export function createRelayServer(options = {}) {
     return entry;
   };
 
+  const hasValidDiskCachedImage = (urlKey) => {
+    if (!diskCacheEnabled || !imageCacheDir) return false;
+    const hash = hashImageCacheKey(urlKey);
+    const binPath = path.join(imageCacheDir, `${hash}.bin`);
+    const metaPath = path.join(imageCacheDir, `${hash}.json`);
+    try {
+      if (!fs.existsSync(binPath) || !fs.existsSync(metaPath)) return false;
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const ttlMs = typeof meta?.ttlMs === 'number' && meta.ttlMs > 0 ? meta.ttlMs : IMAGE_PROXY_CACHE_TTL_MS;
+      const savedAt = typeof meta?.savedAt === 'number' ? meta.savedAt : 0;
+      if (savedAt > 0 && Date.now() - savedAt > ttlMs) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const readDiskCachedImage = (urlKey) => {
     if (!diskCacheEnabled || !imageCacheDir) return null;
     const hash = hashImageCacheKey(urlKey);
@@ -888,9 +1123,15 @@ export function createRelayServer(options = {}) {
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
       const contentType = isAllowedImageContentType(meta?.contentType);
       if (!contentType) return null;
+      const ttlMs = typeof meta?.ttlMs === 'number' && meta.ttlMs > 0 ? meta.ttlMs : IMAGE_PROXY_CACHE_TTL_MS;
+      const savedAt = typeof meta?.savedAt === 'number' ? meta.savedAt : 0;
+      if (savedAt > 0 && Date.now() - savedAt > ttlMs) {
+        return null;
+      }
       const buffer = fs.readFileSync(binPath);
       if (!buffer || buffer.length === 0 || buffer.length > MAX_IMAGE_PROXY_BYTES) return null;
       const etag = typeof meta.etag === 'string' && meta.etag ? meta.etag : computeImageEtag(buffer);
+      const source = meta?.source === 'fallback' ? 'fallback' : 'primary';
       // Обновляем mtime для дискового LRU (best-effort)
       const nowSec = Date.now() / 1000;
       try {
@@ -898,7 +1139,7 @@ export function createRelayServer(options = {}) {
       } catch {
         // ignore utimes errors
       }
-      return { contentType, buffer, etag };
+      return { contentType, buffer, etag, ttlMs, source };
     } catch {
       return null;
     }
@@ -940,9 +1181,14 @@ export function createRelayServer(options = {}) {
     }
   };
 
-  const writeDiskCachedImage = (urlKey, contentType, buffer, etag) => {
+  const writeDiskCachedImage = (urlKey, contentType, buffer, etag, metaOpts = {}) => {
     if (!diskCacheEnabled || !imageCacheDir) return;
     if (!buffer || buffer.length === 0 || buffer.length > maxDiskCacheBytes) return;
+    const ttlMs =
+      typeof metaOpts.ttlMs === 'number' && metaOpts.ttlMs > 0
+        ? metaOpts.ttlMs
+        : IMAGE_PROXY_CACHE_TTL_MS;
+    const source = metaOpts.source === 'fallback' ? 'fallback' : 'primary';
     const hash = hashImageCacheKey(urlKey);
     const binPath = path.join(imageCacheDir, `${hash}.bin`);
     const metaPath = path.join(imageCacheDir, `${hash}.json`);
@@ -954,7 +1200,7 @@ export function createRelayServer(options = {}) {
       fs.writeFileSync(tmpBin, buffer);
       fs.writeFileSync(
         tmpMeta,
-        JSON.stringify({ contentType, etag, size: buffer.length, savedAt: Date.now() }),
+        JSON.stringify({ contentType, etag, size: buffer.length, savedAt: Date.now(), ttlMs, source }),
         'utf8',
       );
       fs.renameSync(tmpBin, binPath);
@@ -972,6 +1218,43 @@ export function createRelayServer(options = {}) {
         // ignore
       }
     }
+  };
+
+  const optimizeProxiedImageBuffer = async (buffer, contentType, targetWidth) => {
+    if (contentType === 'image/svg+xml') {
+      return { contentType, buffer };
+    }
+    // Если ресайз не запрошен и исходник уже WebP — отдаём как есть (без лишней перекодировки)
+    if (!targetWidth && contentType === 'image/webp') {
+      return { contentType, buffer };
+    }
+    const sharpFn = await resolveSharp();
+    if (!sharpFn) {
+      return { contentType, buffer };
+    }
+    try {
+      let pipeline = sharpFn(buffer, { failOn: 'none', limitInputPixels: 25_000_000 });
+      if (targetWidth) {
+        pipeline = pipeline.resize({
+          width: targetWidth,
+          withoutEnlargement: true,
+          fit: 'inside',
+        });
+      }
+      const webpOptions =
+        targetWidth === 64
+          ? { quality: 82, alphaQuality: 92, effort: 4 }
+          : targetWidth === 280
+            ? { quality: 80, alphaQuality: 90, effort: 4 }
+            : { quality: 82, alphaQuality: 92, effort: 4 };
+      const converted = await pipeline.webp(webpOptions).toBuffer();
+      if (converted && converted.length > 0) {
+        return { contentType: 'image/webp', buffer: converted };
+      }
+    } catch {
+      // Мягкий фолбэк на исходный буфер при ошибке декодирования sharp
+    }
+    return { contentType, buffer };
   };
 
   const verifyPublicDns = async (hostname) => {
@@ -993,7 +1276,7 @@ export function createRelayServer(options = {}) {
     }
   };
 
-  const fetchProxiedImage = async (initialUrl) => {
+  const fetchProxiedImage = async (initialUrl, targetWidth = null) => {
     let currentUrl = initialUrl;
     for (let redirectCount = 0; redirectCount <= MAX_IMAGE_PROXY_REDIRECTS; redirectCount += 1) {
       const validated = validateProxyImageUrl(currentUrl);
@@ -1032,6 +1315,7 @@ export function createRelayServer(options = {}) {
           ok: false,
           status: isTimeout ? 504 : 502,
           error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_FETCH_FAILED',
+          transient: true,
         };
       }
 
@@ -1044,7 +1328,7 @@ export function createRelayServer(options = {}) {
       ) {
         const location = upstream.headers?.get?.('location');
         if (!location || redirectCount >= MAX_IMAGE_PROXY_REDIRECTS) {
-          return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
+          return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS', transient: true };
         }
         try {
           currentUrl = new URL(location, validated.url).href;
@@ -1056,7 +1340,12 @@ export function createRelayServer(options = {}) {
 
       if (!upstream.ok) {
         const mappedStatus = upstream.status === 404 ? 404 : 502;
-        return { ok: false, status: mappedStatus, error: `UPSTREAM_HTTP_${upstream.status}` };
+        return {
+          ok: false,
+          status: mappedStatus,
+          error: `UPSTREAM_HTTP_${upstream.status}`,
+          transient: upstream.status !== 404 && upstream.status !== 410,
+        };
       }
 
       const contentType = isAllowedImageContentType(upstream.headers?.get?.('content-type'));
@@ -1072,8 +1361,19 @@ export function createRelayServer(options = {}) {
       try {
         const bodyRes = await readResponseBufferWithLimit(upstream, MAX_IMAGE_PROXY_BYTES);
         if (!bodyRes.ok) return bodyRes;
-        const etag = computeImageEtag(bodyRes.buffer);
-        return { ok: true, contentType, buffer: bodyRes.buffer, etag };
+
+        if (contentType === 'image/svg+xml' && !isSafeStaticSvgBuffer(bodyRes.buffer)) {
+          return { ok: false, status: 415, error: 'UNSAFE_SVG_CONTENT' };
+        }
+
+        const optimized = await optimizeProxiedImageBuffer(bodyRes.buffer, contentType, targetWidth);
+        const etag = computeImageEtag(optimized.buffer);
+        return {
+          ok: true,
+          contentType: optimized.contentType,
+          buffer: optimized.buffer,
+          etag,
+        };
       } catch (err) {
         const isTimeout =
           err && (err.name === 'AbortError' || err.name === 'TimeoutError' || String(err).includes('abort'));
@@ -1081,16 +1381,161 @@ export function createRelayServer(options = {}) {
           ok: false,
           status: isTimeout ? 504 : 502,
           error: isTimeout ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_READ_FAILED',
+          transient: true,
         };
       }
     }
-    return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS' };
+    return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS', transient: true };
+  };
+
+  /**
+   * Забирает, оптимизирует в WebP (с ресайзом `width`) и кэширует картинку по ключу `(url, width, webp)`.
+   * Если основной `primaryUrl` вернул ошибку/404/таймаут и передан валидный `fallbackUrl`,
+   * мгновенно забирает `fallbackUrl` в том же запросе и кэширует под ключом `(primaryUrl, width)`.
+   */
+  const resolveOrFetchProxiedImage = async (primaryUrl, targetWidth = null, fallbackUrl = null) => {
+    const cacheKey = buildImageCacheKey(primaryUrl, targetWidth);
+    const cached = getCachedImage(cacheKey);
+    if (cached) {
+      return { ok: true, entry: cached, cacheState: 'HIT' };
+    }
+
+    const diskHit = readDiskCachedImage(cacheKey);
+    if (diskHit) {
+      const promoted = putCachedImage(cacheKey, diskHit.contentType, diskHit.buffer, diskHit.etag, {
+        ttlMs: diskHit.ttlMs,
+        source: diskHit.source,
+      });
+      return { ok: true, entry: promoted, cacheState: 'DISK' };
+    }
+
+    let pending = inFlightImages.get(cacheKey);
+    const isOriginator = !pending;
+    if (!pending) {
+      pending = (async () => {
+        const primaryRes = await fetchProxiedImage(primaryUrl, targetWidth);
+        if (primaryRes.ok) {
+          const entry = putCachedImage(
+            cacheKey,
+            primaryRes.contentType,
+            primaryRes.buffer,
+            primaryRes.etag,
+            { ttlMs: IMAGE_PROXY_CACHE_TTL_MS, source: 'primary' },
+          );
+          writeDiskCachedImage(
+            cacheKey,
+            primaryRes.contentType,
+            primaryRes.buffer,
+            primaryRes.etag,
+            { ttlMs: IMAGE_PROXY_CACHE_TTL_MS, source: 'primary' },
+          );
+          return { ok: true, entry };
+        }
+
+        // Серверный фолбэк в одном запросе (без второго круга из браузера)
+        if (fallbackUrl && fallbackUrl !== primaryUrl) {
+          const fbRes = await fetchProxiedImage(fallbackUrl, targetWidth);
+          if (fbRes.ok) {
+            const ttlMs =
+              primaryRes.status === 404
+                ? IMAGE_PROXY_CACHE_TTL_MS
+                : IMAGE_PROXY_FALLBACK_TRANSIENT_TTL_MS;
+            const entry = putCachedImage(cacheKey, fbRes.contentType, fbRes.buffer, fbRes.etag, {
+              ttlMs,
+              source: 'fallback',
+            });
+            writeDiskCachedImage(cacheKey, fbRes.contentType, fbRes.buffer, fbRes.etag, {
+              ttlMs,
+              source: 'fallback',
+            });
+            return { ok: true, entry };
+          }
+        }
+
+        return primaryRes;
+      })().finally(() => {
+        inFlightImages.delete(cacheKey);
+      });
+      inFlightImages.set(cacheKey, pending);
+    }
+
+    const result = await pending;
+    if (!result.ok) {
+      return result;
+    }
+    return {
+      ok: true,
+      entry: result.entry,
+      cacheState: isOriginator ? 'MISS' : 'COALESCED',
+    };
+  };
+
+  /**
+   * Асинхронный фоновый прогрев массива целей `{ url, width, fallbackUrl }` пулом воркеров (10–12).
+   * Не блокирует рассылку снапшотов и мгновенно пропускает уже закэшированные (RAM/диск) картинки.
+   */
+  const prewarmImageTargets = async (targets) => {
+    if (!Array.isArray(targets) || targets.length === 0 || isServerClosed) {
+      return { total: 0, warmed: 0, cached: 0, failed: 0 };
+    }
+    let idx = 0;
+    let warmed = 0;
+    let cachedCount = 0;
+    let failed = 0;
+    const workerCount = Math.max(1, Math.min(prewarmConcurrency, targets.length));
+
+    const worker = async () => {
+      while (!isServerClosed) {
+        const current = idx;
+        idx += 1;
+        if (current >= targets.length) break;
+        const item = targets[current];
+        if (!item?.url) continue;
+        const key = buildImageCacheKey(item.url, item.width ?? null);
+        if (getCachedImage(key) || hasValidDiskCachedImage(key)) {
+          cachedCount += 1;
+          continue;
+        }
+        try {
+          const res = await resolveOrFetchProxiedImage(
+            item.url,
+            item.width ?? null,
+            item.fallbackUrl ?? null,
+          );
+          if (res.ok) {
+            if (res.cacheState === 'HIT' || res.cacheState === 'DISK') {
+              cachedCount += 1;
+            } else {
+              warmed += 1;
+            }
+          } else {
+            failed += 1;
+          }
+        } catch {
+          failed += 1;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return { total: targets.length, warmed, cached: cachedCount, failed };
+  };
+
+  const scheduleSnapshotImagePrewarm = (snapshot) => {
+    if (!enableSnapshotPrewarm || isServerClosed) return;
+    setImmediate(() => {
+      if (isServerClosed) return;
+      const targets = extractSnapshotImageTargets(snapshot);
+      if (targets.length === 0) return;
+      void prewarmImageTargets(targets).catch(() => undefined);
+    });
   };
 
   const handleImageProxyRequest = async (req, res, parsedUrl, method) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, If-None-Match');
+    res.setHeader('Access-Control-Expose-Headers', 'ETag, X-Image-Proxy-Cache, X-Image-Proxy-Source');
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (method === 'OPTIONS') {
@@ -1115,10 +1560,44 @@ export function createRelayServer(options = {}) {
       return;
     }
 
+    const parsedWidth = parseProxyImageWidth(parsedUrl.searchParams.get('w'));
+    if (!parsedWidth.ok) {
+      res.statusCode = parsedWidth.status;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(parsedWidth.error);
+      return;
+    }
+
+    let validatedFallbackUrl = null;
+    const rawFallback = parsedUrl.searchParams.get('fb');
+    if (rawFallback !== null && rawFallback.trim() !== '') {
+      const fbCheck = validateProxyImageUrl(rawFallback);
+      if (!fbCheck.ok) {
+        res.statusCode = fbCheck.status;
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(`FALLBACK_${fbCheck.error}`);
+        return;
+      }
+      if (fbCheck.url !== validated.url) {
+        validatedFallbackUrl = fbCheck.url;
+      }
+    }
+
     const sendImageEntry = (entry, cacheState) => {
-      res.setHeader('Cache-Control', IMAGE_PROXY_CACHE_CONTROL);
+      const isTransient =
+        typeof entry.ttlMs === 'number' && entry.ttlMs < IMAGE_PROXY_CACHE_TTL_MS;
+      res.setHeader(
+        'Cache-Control',
+        isTransient ? IMAGE_PROXY_TRANSIENT_CACHE_CONTROL : IMAGE_PROXY_CACHE_CONTROL,
+      );
       res.setHeader('ETag', entry.etag);
       res.setHeader('X-Image-Proxy-Cache', cacheState);
+      res.setHeader('X-Image-Proxy-Source', entry.source || 'primary');
+      if (entry.contentType === 'image/svg+xml') {
+        res.setHeader('Content-Security-Policy', 'sandbox');
+      }
       if (matchesIfNoneMatch(req.headers['if-none-match'], entry.etag)) {
         res.statusCode = 304;
         res.end();
@@ -1126,42 +1605,36 @@ export function createRelayServer(options = {}) {
       }
       res.statusCode = 200;
       res.setHeader('Content-Type', entry.contentType);
+
+      if (entry.contentType === 'image/svg+xml' && method !== 'HEAD') {
+        const acceptEncoding = String(req.headers['accept-encoding'] || '').toLowerCase();
+        if (acceptEncoding.includes('br')) {
+          const compressed = zlib.brotliCompressSync(entry.buffer);
+          res.setHeader('Content-Encoding', 'br');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          res.end(compressed);
+          return;
+        }
+        if (acceptEncoding.includes('gzip')) {
+          const compressed = zlib.gzipSync(entry.buffer);
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(compressed.length));
+          res.end(compressed);
+          return;
+        }
+      }
+
       res.setHeader('Content-Length', String(entry.buffer.length));
       res.end(method === 'HEAD' ? undefined : entry.buffer);
     };
 
-    const cacheKey = validated.url;
-    const cached = getCachedImage(cacheKey);
-    if (cached) {
-      sendImageEntry(cached, 'HIT');
-      return;
-    }
-
-    const diskHit = readDiskCachedImage(cacheKey);
-    if (diskHit) {
-      const promoted = putCachedImage(cacheKey, diskHit.contentType, diskHit.buffer, diskHit.etag);
-      sendImageEntry(promoted, 'DISK');
-      return;
-    }
-
-    let pending = inFlightImages.get(cacheKey);
-    const isOriginator = !pending;
-    if (!pending) {
-      pending = fetchProxiedImage(cacheKey)
-        .then((resObj) => {
-          if (resObj.ok) {
-            putCachedImage(cacheKey, resObj.contentType, resObj.buffer, resObj.etag);
-            writeDiskCachedImage(cacheKey, resObj.contentType, resObj.buffer, resObj.etag);
-          }
-          return resObj;
-        })
-        .finally(() => {
-          inFlightImages.delete(cacheKey);
-        });
-      inFlightImages.set(cacheKey, pending);
-    }
-
-    const result = await pending;
+    const result = await resolveOrFetchProxiedImage(
+      validated.url,
+      parsedWidth.width,
+      validatedFallbackUrl,
+    );
     if (res.writableEnded) return;
     if (!result.ok) {
       res.statusCode = result.status;
@@ -1171,10 +1644,7 @@ export function createRelayServer(options = {}) {
       return;
     }
 
-    sendImageEntry(
-      { contentType: result.contentType, buffer: result.buffer, etag: result.etag },
-      isOriginator ? 'MISS' : 'COALESCED',
-    );
+    sendImageEntry(result.entry, result.cacheState);
   };
 
   const httpServer = http.createServer((req, res) => {
@@ -1427,6 +1897,8 @@ export function createRelayServer(options = {}) {
       });
 
       flushPendingActionsToHost(room);
+      // Фоновый неблокирующий прогрев всех уникальных портретов (w=280) и эмблем (w=64) текущего пула в /data/img-cache
+      scheduleSnapshotImagePrewarm(room.snapshot);
     });
 
     socket.on('host:toast', (rawPayload) => {
@@ -1687,6 +2159,7 @@ export function createRelayServer(options = {}) {
     rooms,
     imageCache,
     getImageCacheBytes: () => imageCacheBytes,
+    prewarmImageTargets,
     listen(port = Number(process.env.PORT) || 80, host = '0.0.0.0') {
       return new Promise((resolve, reject) => {
         const onError = (err) => {
@@ -1705,6 +2178,7 @@ export function createRelayServer(options = {}) {
       });
     },
     async close() {
+      isServerClosed = true;
       clearInterval(cleanupTimer);
       await new Promise((resolve) => {
         io.close(() => resolve());

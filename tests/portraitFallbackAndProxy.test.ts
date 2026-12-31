@@ -1,11 +1,25 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { io as createSocketClient } from 'socket.io-client';
 import { afterEach, describe, expect, it } from 'vitest';
-// @ts-expect-error ESM-сервер релея без d.ts
-import { createRelayServer, ALLOWED_IMAGE_PROXY_HOSTS, isPrivateOrReservedIp, validateProxyImageUrl } from '../relay-server/server.mjs';
+import {
+  createRelayServer,
+  ALLOWED_IMAGE_PROXY_HOSTS,
+  buildImageCacheKey,
+  extractSnapshotImageTargets,
+  isPrivateOrReservedIp,
+  validateProxyImageUrl,
+  // @ts-expect-error ESM-сервер релея без d.ts
+} from '../relay-server/server.mjs';
 import { generateDraftPack } from '../shared/data/mockCards';
 import { createInitialDraftState } from '../shared/engine/draftEngine';
-import { ALLOWED_IMAGE_PROXY_HOSTS as CLIENT_ALLOWED_HOSTS, buildRelayImageProxyUrl } from '../shared/imageProxy';
+import {
+  ALLOWED_IMAGE_PROXY_HOSTS as CLIENT_ALLOWED_HOSTS,
+  EMBLEM_PROXY_WIDTH,
+  PORTRAIT_PROXY_WIDTH,
+  buildRelayImageProxyUrl,
+} from '../shared/imageProxy';
 import {
   buildPublicDraftSnapshot,
   hydratePublicSnapshotToRoomSnapshot,
@@ -20,6 +34,14 @@ import {
   resolveEmblemCandidateUrls,
   resolvedUrlCache,
 } from '../src/utils/imageResolver';
+
+const relayRequire = createRequire(path.resolve('relay-server/package.json'));
+type SharpInstance = {
+  png: (opts?: Record<string, unknown>) => { toBuffer: () => Promise<Buffer> };
+  metadata: () => Promise<{ format?: string; width?: number; height?: number }>;
+};
+type SharpFn = (input: Buffer | Record<string, unknown>, opts?: Record<string, unknown>) => SharpInstance;
+const loadRelaySharp = (): SharpFn => relayRequire('sharp') as SharpFn;
 
 const realDb = JSON.parse(
   fs.readFileSync(path.resolve('public/data/fc27_cards_db.json'), 'utf8'),
@@ -111,15 +133,18 @@ describe('Портреты, эмблемы в wireCompact, единый imageRes
       expect(new Set(srcs).size).toBe(srcs.length);
 
       if (spec.expectDynamic) {
-        // 1-й шаг на Amvera: динамический портрет сразу через /api/img?u=...
+        // 1-й шаг на Amvera: динамический портрет сразу через /api/img?u=...&w=280&fb=<headshot>
         expect(portraitCandidates[0]!.isDynamic).toBe(true);
         expect(portraitCandidates[0]!.src).toBe(
-          `/api/img?u=${encodeURIComponent(card!.dynamicImageUrl!)}`,
+          buildRelayImageProxyUrl(card!.dynamicImageUrl!, '', {
+            width: PORTRAIT_PROXY_WIDTH,
+            fallbackUrl: card!.sourceImageUrl!,
+          }),
         );
-        // 2-й шаг: базовый headshot EA FC27 через /api/img?u=... со снятием isDynamic
+        // 2-й шаг: базовый headshot EA FC27 через /api/img?u=...&w=280 со снятием isDynamic
         const eaProxyIdx = portraitCandidates.findIndex(
           (c) =>
-            c.src === `/api/img?u=${encodeURIComponent(card!.sourceImageUrl!)}` &&
+            c.src.startsWith(`/api/img?u=${encodeURIComponent(card!.sourceImageUrl!)}&w=${PORTRAIT_PROXY_WIDTH}`) &&
             c.isDynamic === false,
         );
         expect(eaProxyIdx).toBeGreaterThan(0);
@@ -127,53 +152,65 @@ describe('Портреты, эмблемы в wireCompact, единый imageRes
         expect(srcs).toContain(card!.dynamicImageUrl);
         expect(srcs).toContain(card!.sourceImageUrl);
       } else {
-        // Kolo Touré 86 (Base Hero, EA 403): обязан иметь студийный FUT.GG и FutWiz через /api/img и напрямую
+        // Kolo Touré 86 (Base Hero, EA 403): 1-й шаг уже содержит серверный &fb= на FUT.GG студийный портрет (w=280)
         expect(portraitCandidates.every((c) => c.isDynamic === false)).toBe(true);
-        expect(srcs).toContain(`/api/img?u=${encodeURIComponent(card!.dynamicImageUrl!)}`);
+        expect(portraitCandidates[0]!.src).toBe(
+          buildRelayImageProxyUrl(card!.imageUrl!, '', {
+            width: PORTRAIT_PROXY_WIDTH,
+            fallbackUrl: card!.dynamicImageUrl!,
+          }),
+        );
+        expect(
+          srcs.some((s) =>
+            s.startsWith(`/api/img?u=${encodeURIComponent(card!.dynamicImageUrl!)}&w=${PORTRAIT_PROXY_WIDTH}`),
+          ),
+        ).toBe(true);
         expect(srcs).toContain(card!.dynamicImageUrl);
         const futwizUrl = `https://cdn.futwiz.com/assets/img/fc27/faces/${spec.basePlayerId}.png`;
-        expect(srcs).toContain(`/api/img?u=${encodeURIComponent(futwizUrl)}`);
+        expect(srcs).toContain(`/api/img?u=${encodeURIComponent(futwizUrl)}&w=${PORTRAIT_PROXY_WIDTH}`);
         expect(srcs).toContain(futwizUrl);
       }
     }
   });
 
-  it('resolvedUrlCache мгновенно отдаёт рабочий URL на индексе 0 при повторном рендере (окно предпросмотра / поле / эмблемы)', () => {
+  it('resolvedUrlCache мгновенно отдаёт рабочий URL (единый w=280 / w=64) на индексе 0 при повторном рендере', () => {
     const donnarumma = realCards.find((c) => c.id === '50562269')!;
     const toure = realCards.find((c) => c.id === '119152')!;
 
-    // 1. Портрет: имитируем, что на доске Donnarumma 90 сфолбэчился на базовый headshot (isDynamic: false)
+    // 1. Портрет: имитируем, что на доске Donnarumma 90 сфолбэчился на базовый headshot (isDynamic: false, w=280)
     const firstPass = buildCardPortraitCandidates(donnarumma, { isElectron: false, proxyBase: '' });
-    const baseHeadshotProxy = `/api/img?u=${encodeURIComponent(donnarumma.sourceImageUrl!)}`;
+    const baseHeadshotProxy = `/api/img?u=${encodeURIComponent(donnarumma.sourceImageUrl!)}&w=${PORTRAIT_PROXY_WIDTH}`;
     expect(firstPass.portraitCandidates[0]!.src).not.toBe(baseHeadshotProxy);
 
     rememberResolvedPortrait(firstPass.cacheKeys, { src: baseHeadshotProxy, isDynamic: false });
     expect(resolvedUrlCache.get(firstPass.cacheKeys[0]!)).toBe(baseHeadshotProxy);
 
     // Повторный рендер (например, открытие окна предпросмотра size="preview"):
-    // мгновенно ставит рабочий URL на индекс 0 без повторного прохода по сломанному URL!
+    // мгновенно ставит рабочий URL на индекс 0 с тем же w=280 (0 мс из memory cache)!
     const previewPass = buildCardPortraitCandidates(donnarumma, { isElectron: false, proxyBase: '' });
     expect(previewPass.portraitCandidates[0]).toEqual({
       src: baseHeadshotProxy,
       isDynamic: false,
     });
 
-    // 2. Kolo Touré 86 (EA 403 -> FUT.GG студийный портрет через /api/img)
+    // 2. Kolo Touré 86 (EA 403 -> FUT.GG студийный портрет через /api/img w=280)
     const toureFirst = buildCardPortraitCandidates(toure, { isElectron: false, proxyBase: '' });
-    const toureWorking = `/api/img?u=${encodeURIComponent(toure.dynamicImageUrl!)}`;
+    const toureWorking = `/api/img?u=${encodeURIComponent(toure.dynamicImageUrl!)}&w=${PORTRAIT_PROXY_WIDTH}`;
     rememberResolvedPortrait(toureFirst.cacheKeys, { src: toureWorking, isDynamic: false });
     const tourePreview = buildCardPortraitCandidates(toure, { isElectron: false, proxyBase: '' });
     expect(tourePreview.portraitCandidates[0]).toEqual({ src: toureWorking, isDynamic: false });
 
-    // 3. Эмблемы клуба, лиги и нации: сразу используют /api/img на Amvera и кэшируются в resolvedUrlCache
+    // 3. Эмблемы клуба, лиги и нации: сразу используют /api/img?u=...&w=64&fb=... на Amvera и кэшируются
     const clubRaw = 'https://cdn.futwiz.com/assets/img/fc27/badges/10.png';
     const clubAlt = 'https://game-assets.fut.gg/2027/club/10.png';
     const emblemFirst = resolveEmblemCandidateUrls(clubRaw, clubAlt, {
       isElectron: false,
       proxyBase: '',
     });
-    expect(emblemFirst.candidates[0]).toBe(`/api/img?u=${encodeURIComponent(clubRaw)}`);
-    const altWorking = `/api/img?u=${encodeURIComponent(clubAlt)}`;
+    expect(emblemFirst.candidates[0]).toBe(
+      `/api/img?u=${encodeURIComponent(clubRaw)}&w=${EMBLEM_PROXY_WIDTH}&fb=${encodeURIComponent(clubAlt)}`,
+    );
+    const altWorking = `/api/img?u=${encodeURIComponent(clubAlt)}&w=${EMBLEM_PROXY_WIDTH}`;
     rememberResolvedUrl(emblemFirst.cacheKeys, altWorking);
 
     const emblemPreview = resolveEmblemCandidateUrls(clubRaw, clubAlt, {
@@ -485,14 +522,265 @@ describe('Ускоренный image-proxy GET /api/img в relay-server/server.m
     expect((await fetch(`${base}/api/img?u=${encodeURIComponent(u1)}`)).headers.get('x-image-proxy-cache')).toBe('HIT');
     expect((await fetch(`${base}/api/img?u=${encodeURIComponent(u3)}`)).headers.get('x-image-proxy-cache')).toBe('MISS');
     expect(relay.imageCache.size).toBe(2);
-    expect(relay.imageCache.has(u1)).toBe(true);
-    expect(relay.imageCache.has(u3)).toBe(true);
-    expect(relay.imageCache.has(u2)).toBe(false);
+    expect(relay.imageCache.has(buildImageCacheKey(u1, null))).toBe(true);
+    expect(relay.imageCache.has(buildImageCacheKey(u3, null))).toBe(true);
+    expect(relay.imageCache.has(buildImageCacheKey(u2, null))).toBe(false);
 
     const missing = await fetch(
       `${base}/api/img?u=${encodeURIComponent('https://game-assets.fut.gg/2027/player-item/missing.webp')}`,
     );
     expect(missing.status).toBe(404);
     expect(missing.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('конвертирует PNG в сжатый WebP с ресайзом w=280 и w=64, отклоняет неразрешённую ширину и сжимает безопасный SVG', async () => {
+    const sharp = loadRelaySharp();
+
+    // Генерируем реальный крупный PNG-портрет (600x800 RGBA) и эмблему (256x256 RGBA)
+    const portraitRawPixels = Buffer.alloc(600 * 800 * 4);
+    for (let y = 0; y < 800; y += 1) {
+      for (let x = 0; x < 600; x += 1) {
+        const idx = (y * 600 + x) * 4;
+        portraitRawPixels[idx] = (x * 3 + y) & 255;
+        portraitRawPixels[idx + 1] = (y * 2 + (x ^ y)) & 255;
+        portraitRawPixels[idx + 2] = ((x * 5 + y * 7) >> 2) & 255;
+        portraitRawPixels[idx + 3] = x > 40 && x < 560 && y > 30 ? 255 : 0;
+      }
+    }
+    const bigPortraitPng = await sharp(portraitRawPixels, {
+      raw: { width: 600, height: 800, channels: 4 },
+    })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+
+    const badgeRawPixels = Buffer.alloc(256 * 256 * 4);
+    for (let y = 0; y < 256; y += 1) {
+      for (let x = 0; x < 256; x += 1) {
+        const idx = (y * 256 + x) * 4;
+        badgeRawPixels[idx] = (x * 2) & 255;
+        badgeRawPixels[idx + 1] = (y * 2) & 255;
+        badgeRawPixels[idx + 2] = ((x + y) * 3) & 255;
+        badgeRawPixels[idx + 3] = 255;
+      }
+    }
+    const bigBadgePng = await sharp(badgeRawPixels, {
+      raw: { width: 256, height: 256, channels: 4 },
+    })
+      .png({ compressionLevel: 6 })
+      .toBuffer();
+
+    const cleanSvg = Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="28" fill="#38bdf8"/></svg>',
+      'utf8',
+    );
+
+    const diskDir = createTempDiskCacheDir('webp-cache-');
+    const relay = createRelayServer({
+      imageCacheDir: diskDir,
+      imageProxyDnsLookup: async () => [{ address: '104.18.12.34', family: 4 }],
+      imageProxyFetch: async (url: string) => {
+        if (url.includes('portrait.png')) {
+          return new Response(new Uint8Array(bigPortraitPng), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        if (url.includes('badge.png')) {
+          return new Response(new Uint8Array(bigBadgePng), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        if (url.includes('clean.svg')) {
+          return new Response(new Uint8Array(cleanSvg), { status: 200, headers: { 'content-type': 'image/svg+xml' } });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+    runningRelays.push(relay);
+    const { port } = await relay.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Портрет w=280 -> WebP, ширина 280px, существенно меньше PNG
+    const portraitUrl = 'https://game-assets.fut.gg/2027/player-item/portrait.png';
+    const pRes = await fetch(`${base}/api/img?u=${encodeURIComponent(portraitUrl)}&w=280`);
+    expect(pRes.status).toBe(200);
+    expect(pRes.headers.get('content-type')).toBe('image/webp');
+    expect(pRes.headers.get('x-image-proxy-source')).toBe('primary');
+    const pBuf = Buffer.from(await pRes.arrayBuffer());
+    const pMeta = await sharp(pBuf).metadata();
+    expect(pMeta.format).toBe('webp');
+    expect(pMeta.width).toBe(280);
+    expect(pBuf.length).toBeLessThan(bigPortraitPng.length / 4);
+
+    // 2. Иконка w=64 -> WebP, ширина 64px, крошечный размер
+    const badgeUrl = 'https://cdn.futwiz.com/assets/img/fc27/badges/badge.png';
+    const bRes = await fetch(`${base}/api/img?u=${encodeURIComponent(badgeUrl)}&w=64`);
+    expect(bRes.status).toBe(200);
+    expect(bRes.headers.get('content-type')).toBe('image/webp');
+    const bBuf = Buffer.from(await bRes.arrayBuffer());
+    const bMeta = await sharp(bBuf).metadata();
+    expect(bMeta.format).toBe('webp');
+    expect(bMeta.width).toBe(64);
+    expect(bBuf.length).toBeLessThan(bigBadgePng.length / 3);
+
+    // 3. Неразрешённая ширина -> 400 INVALID_WIDTH
+    const badW = await fetch(`${base}/api/img?u=${encodeURIComponent(portraitUrl)}&w=999`);
+    expect(badW.status).toBe(400);
+
+    // 4. Чистый статический SVG проходит без sharp с sandbox CSP и gzip/br
+    const svgUrl = 'https://media.contentapi.ea.com/clean.svg';
+    const svgRes = await fetch(`${base}/api/img?u=${encodeURIComponent(svgUrl)}&w=64`, {
+      headers: { 'Accept-Encoding': 'gzip' },
+    });
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.headers.get('content-type')).toBe('image/svg+xml');
+    expect(svgRes.headers.get('content-security-policy')).toBe('sandbox');
+    const svgBody = await svgRes.text();
+    expect(svgBody).toContain('<circle');
+  });
+
+  it('серверный фолбэк &fb=... при 404 и сетевой ошибке отдаёт 200 WebP за 1 запрос и кэширует под ключом (u, w)', async () => {
+    const sharp = loadRelaySharp();
+    const fallbackPng = await sharp({
+      create: { width: 320, height: 320, channels: 4, background: { r: 22, g: 163, b: 74, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const fetchedUrls: string[] = [];
+    const relay = createRelayServer({
+      imageCacheDir: createTempDiskCacheDir('fb-cache-'),
+      imageProxyDnsLookup: async () => [{ address: '104.18.12.34', family: 4 }],
+      imageProxyFetch: async (url: string) => {
+        fetchedUrls.push(url);
+        if (url.includes('missing-404.webp')) {
+          return new Response('Not found', { status: 404 });
+        }
+        if (url.includes('flaky-502.webp')) {
+          return new Response('Bad gateway', { status: 502 });
+        }
+        if (url.includes('headshot-ok.png')) {
+          return new Response(new Uint8Array(fallbackPng), { status: 200, headers: { 'content-type': 'image/png' } });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+    runningRelays.push(relay);
+    const { port } = await relay.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${port}`;
+
+    const missingPrimary = 'https://game-assets.fut.gg/2027/player-item/missing-404.webp';
+    const okFallback = 'https://ratings-images-prod.pulse.ea.com/FC27/components/players/headshot-ok.png';
+
+    // 1. 404 у основного + валидный fb -> 200 OK WebP за 1 запрос + долгий immutable Cache-Control
+    const r1 = await fetch(
+      `${base}/api/img?u=${encodeURIComponent(missingPrimary)}&w=280&fb=${encodeURIComponent(okFallback)}`,
+    );
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get('content-type')).toBe('image/webp');
+    expect(r1.headers.get('x-image-proxy-source')).toBe('fallback');
+    expect(r1.headers.get('cache-control')).toBe('public, max-age=31536000, immutable');
+    const b1 = Buffer.from(await r1.arrayBuffer());
+    expect((await sharp(b1).metadata()).width).toBe(280);
+    expect(fetchedUrls).toEqual([missingPrimary, okFallback]);
+
+    // 2. Повторный запрос того же (u, w=280) -> RAM HIT с 0 новых обращений к upstream!
+    const r2 = await fetch(
+      `${base}/api/img?u=${encodeURIComponent(missingPrimary)}&w=280&fb=${encodeURIComponent(okFallback)}`,
+    );
+    expect(r2.status).toBe(200);
+    expect(r2.headers.get('x-image-proxy-cache')).toBe('HIT');
+    expect(fetchedUrls).toHaveLength(2);
+
+    // 3. Сетевая ошибка (502) у основного + fb -> 200 OK WebP с коротким TTL (max-age=300)
+    const flakyPrimary = 'https://game-assets.fut.gg/2027/player-item/flaky-502.webp';
+    const r3 = await fetch(
+      `${base}/api/img?u=${encodeURIComponent(flakyPrimary)}&w=280&fb=${encodeURIComponent(okFallback)}`,
+    );
+    expect(r3.status).toBe(200);
+    expect(r3.headers.get('content-type')).toBe('image/webp');
+    expect(r3.headers.get('x-image-proxy-source')).toBe('fallback');
+    expect(r3.headers.get('cache-control')).toBe('public, max-age=300');
+
+    // 4. Неразрешённый домен в fb блокируется (403 SSRF защита)
+    const badFb = await fetch(
+      `${base}/api/img?u=${encodeURIComponent(missingPrimary)}&w=280&fb=${encodeURIComponent('https://evil.example.com/x.png')}`,
+    );
+    expect(badFb.status).toBe(403);
+  });
+
+  it('фоновый автопрогрев при получении снапшота host:publish заранее наполняет кэш портретами (w=280) и эмблемами (w=64)', async () => {
+    const sharp = loadRelaySharp();
+    const tinyPng = await sharp({
+      create: { width: 120, height: 120, channels: 4, background: { r: 56, g: 189, b: 248, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+
+    const pack = generateDraftPack('4-2-1-3', { seed: 202777 }, realCards);
+    const state = createInitialDraftState({
+      settings: { formationId: '4-2-1-3', appMode: 'ONLINE', initialControlMode: 'PLAYERS' },
+      pack,
+      seed: 202777,
+    });
+    const pub = buildPublicDraftSnapshot(state, { roomId: 'WARM01', stateVersion: 1 });
+    const extracted = extractSnapshotImageTargets(pub);
+    expect(extracted.some((t: { width: number }) => t.width === 280)).toBe(true);
+    expect(extracted.some((t: { width: number }) => t.width === 64)).toBe(true);
+
+    let prewarmFetchCount = 0;
+    const diskDir = createTempDiskCacheDir('prewarm-cache-');
+    const relay = createRelayServer({
+      imageCacheDir: diskDir,
+      prewarmConcurrency: 12,
+      imageProxyDnsLookup: async () => [{ address: '104.18.12.34', family: 4 }],
+      imageProxyFetch: async () => {
+        prewarmFetchCount += 1;
+        return new Response(new Uint8Array(tinyPng), { status: 200, headers: { 'content-type': 'image/png' } });
+      },
+    });
+    runningRelays.push(relay);
+    const { port } = await relay.listen(0, '127.0.0.1');
+    const base = `http://127.0.0.1:${port}`;
+
+    const hostSocket = createSocketClient(base, { transports: ['polling'], forceNew: true });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        hostSocket.once('connect', () => resolve());
+        hostSocket.once('connect_error', reject);
+      });
+
+      const ack = await new Promise<{ ok: boolean }>((resolve) => {
+        hostSocket.emit(
+          'host:publish',
+          {
+            roomCode: 'WARM01',
+            hostSecret: 'secret-host-token-1234',
+            rev: 1,
+            phase: 'in_progress',
+            hostBuildId: 'test123',
+            snapshot: pub,
+          },
+          resolve,
+        );
+      });
+      expect(ack.ok).toBe(true);
+
+      // Ждём завершения асинхронного фонового прогрева (не более 2с для мокнутого fetch)
+      const deadline = Date.now() + 3000;
+      while (relay.imageCache.size < extracted.length && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(relay.imageCache.size).toBe(extracted.length);
+      expect(prewarmFetchCount).toBe(extracted.length);
+
+      // Гость запрашивает первую картинку из прогретого раунда -> мгновенный RAM HIT (0 upstream fetch!)
+      const firstTarget = extracted[0]!;
+      const beforeGuestCalls = prewarmFetchCount;
+      const guestRes = await fetch(
+        `${base}/api/img?u=${encodeURIComponent(firstTarget.url)}&w=${firstTarget.width}`,
+      );
+      expect(guestRes.status).toBe(200);
+      expect(guestRes.headers.get('content-type')).toBe('image/webp');
+      expect(guestRes.headers.get('x-image-proxy-cache')).toBe('HIT');
+      expect(prewarmFetchCount).toBe(beforeGuestCalls);
+    } finally {
+      hostSocket.disconnect();
+    }
   });
 });

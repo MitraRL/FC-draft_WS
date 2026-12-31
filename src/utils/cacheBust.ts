@@ -40,9 +40,11 @@ export function buildVersionedReloadUrl(currentHref: string, targetBuildId: stri
   }
 }
 
+export const IMAGE_SW_SCRIPT_NAME = 'sw.js';
+
 /**
- * Удаляет любые устаревшие регистрации Service Worker в веб-клиенте,
- * чтобы браузер не отдавал старые HTML/JS бандлы из SW-кэша.
+ * Удаляет любые устаревшие/сторонние регистрации Service Worker в веб-клиенте,
+ * сохраняя только актуальный image-only `sw.js` (который НИКОГДА не кэширует HTML/JS/version.json).
  */
 export async function unregisterStaleServiceWorkers(): Promise<number> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
@@ -53,6 +55,14 @@ export async function unregisterStaleServiceWorkers(): Promise<number> {
     let count = 0;
     for (const reg of regs) {
       try {
+        const scriptUrl =
+          reg.active?.scriptURL ?? reg.waiting?.scriptURL ?? reg.installing?.scriptURL ?? '';
+        const isCurrentImageSw =
+          scriptUrl.endsWith(`/${IMAGE_SW_SCRIPT_NAME}`) ||
+          scriptUrl.includes(`/${IMAGE_SW_SCRIPT_NAME}?`);
+        if (isCurrentImageSw) {
+          continue;
+        }
         const ok = await reg.unregister();
         if (ok) count += 1;
       } catch {
@@ -62,6 +72,34 @@ export async function unregisterStaleServiceWorkers(): Promise<number> {
     return count;
   } catch {
     return 0;
+  }
+}
+
+/**
+ * Регистрирует лёгкий CacheFirst Service Worker (`./sw.js`) исключительно для картинок
+ * (`/api/img?...`, `/shells/*.webp`), только в production веб-сборке (не в Electron и не в Vite dev).
+ */
+export async function registerImageCacheServiceWorker(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if ((window as Window & { electronBridge?: unknown }).electronBridge) return false;
+  if (!('serviceWorker' in navigator)) return false;
+
+  const { protocol, hostname, port } = window.location;
+  if (protocol !== 'https:' && !(protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1'))) {
+    return false;
+  }
+  // В Vite dev-сервере SW не нужен
+  if (port === '5173') {
+    return false;
+  }
+
+  try {
+    await navigator.serviceWorker.register(`./${IMAGE_SW_SCRIPT_NAME}`, {
+      updateViaCache: 'none',
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 

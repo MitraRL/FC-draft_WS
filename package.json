@@ -21,6 +21,7 @@
     "db:sync:full": "node scripts/sync-positional-ggr.mjs --mode=full",
     "db:bundle": "node scripts/build-db-bundle.mjs --from-local",
     "db:bundle:sync": "node scripts/build-db-bundle.mjs",
+    "warm:amvera": "node scripts/warm-amvera-cache.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

@@ -761,16 +761,17 @@ export const FutCard = memo(function FutCard({
   const shellConfig = SHELL_CONFIGS[shellId] ?? SHELL_CONFIGS.gold_rare;
   const shellCandidates = useMemo(() => {
     const list: string[] = [];
+    const pushUnique = (relPath: string) => {
+      const url = resolvePublicAssetUrl(relPath);
+      if (!list.includes(url)) list.push(url);
+    };
     if (card.rarityId !== undefined) {
-      list.push(resolvePublicAssetUrl(`shells/rarity-${card.rarityId}.png`));
+      pushUnique(`shells/rarity-${card.rarityId}.webp`);
     }
-    const generic = resolvePublicAssetUrl(`shells/${shellId}.png`);
-    if (!list.includes(generic)) {
-      list.push(generic);
-    }
+    pushUnique(`shells/${shellId}.webp`);
     return list;
   }, [card.rarityId, shellId]);
-  const genericShellSrc = shellCandidates[shellCandidates.length - 1] ?? resolvePublicAssetUrl(`shells/${shellId}.png`);
+  const genericShellSrc = shellCandidates[shellCandidates.length - 1] ?? resolvePublicAssetUrl(`shells/${shellId}.webp`);
   const [shellIndex, setShellIndex] = useState(0);
   const shellKey = `${card.rarityId ?? ''}|${shellId}`;
   useEffect(() => {
@@ -913,7 +914,7 @@ export const FutCard = memo(function FutCard({
       decoding="async"
       draggable={false}
       referrerPolicy="no-referrer"
-      fetchPriority={isDetail ? 'high' : undefined}
+      fetchPriority={isBoard || isDetail ? 'high' : undefined}
       onLoad={() => {
         if (resolvedPortraitSrc && activePortrait) {
           portraitLoadedSrcRef.current = resolvedPortraitSrc;
@@ -1006,7 +1007,7 @@ export const FutCard = memo(function FutCard({
                 decoding="async"
                 draggable={false}
                 referrerPolicy="no-referrer"
-                fetchPriority={isDetail ? 'high' : undefined}
+                fetchPriority={isBoard || isDetail ? 'high' : undefined}
                 onError={() => setShellIndex((idx) => idx + 1)}
               />
             ) : (
@@ -1056,7 +1057,7 @@ export const FutCard = memo(function FutCard({
                     label={card.nationName}
                     abbreviation={card.nationId.length <= 3 ? card.nationId.toUpperCase() : undefined}
                     eager={isBoard || isDetail}
-                    highPriority={isDetail}
+                    highPriority={isBoard || isDetail}
                   />
                   <Emblem
                     src={leagueUrl}
@@ -1064,7 +1065,7 @@ export const FutCard = memo(function FutCard({
                     label={card.leagueName}
                     league
                     eager={isBoard || isDetail}
-                    highPriority={isDetail}
+                    highPriority={isBoard || isDetail}
                   />
                   {card.cardType === 'ICON' ? (
                     <Fc27IconCrest primary={shellConfig.emblemPrimary} secondary={shellConfig.emblemSecondary} className="fc-card__crest" />
@@ -1076,7 +1077,7 @@ export const FutCard = memo(function FutCard({
                       fallbackSrc={clubFallbackUrl}
                       label={card.clubName}
                       eager={isBoard || isDetail}
-                      highPriority={isDetail}
+                      highPriority={isBoard || isDetail}
                     />
                   )}
                 </div>

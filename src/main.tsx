@@ -4,13 +4,14 @@ import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   checkAndAutoReloadIfOutdated,
+  registerImageCacheServiceWorker,
   unregisterStaleServiceWorkers,
 } from './utils/cacheBust';
 import './index.css';
 
-// Автоочистка старых Service Worker и однократный автосброс кэша GitHub Pages (без Ctrl+F5 / Инкогнито)
+// Автоочистка устаревших SW, регистрация image-only CacheFirst SW и автосброс кэша при новой сборке
 if (typeof window !== 'undefined' && !(window as Window & { electronBridge?: unknown }).electronBridge) {
-  void unregisterStaleServiceWorkers();
+  void unregisterStaleServiceWorkers().then(() => registerImageCacheServiceWorker());
   void checkAndAutoReloadIfOutdated();
 }
 

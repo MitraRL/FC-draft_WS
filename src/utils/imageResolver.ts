@@ -1,4 +1,10 @@
-import { buildRelayImageProxyUrl, resolveWebImageProxyBase } from '@shared/imageProxy';
+import {
+  EMBLEM_PROXY_WIDTH,
+  PORTRAIT_PROXY_WIDTH,
+  buildRelayImageProxyUrl,
+  resolveWebImageProxyBase,
+  type ProxyImageWidth,
+} from '@shared/imageProxy';
 import { getSpecialDynamicImageUrl } from '@shared/specialCardDetails';
 import {
   buildEaOfficialAvatarUrl,
@@ -151,7 +157,12 @@ function isFutggImageUrl(url: string | undefined): boolean {
  */
 export function buildProxiedAndDirectUrls(
   rawUrl: string | undefined,
-  options: { isElectron?: boolean; proxyBase?: string | null } = {},
+  options: {
+    isElectron?: boolean;
+    proxyBase?: string | null;
+    width?: ProxyImageWidth;
+    fallbackUrl?: string;
+  } = {},
 ): string[] {
   if (!rawUrl) return [];
   const isElectron =
@@ -161,7 +172,10 @@ export function buildProxiedAndDirectUrls(
 
   const proxyBase =
     options.proxyBase !== undefined ? options.proxyBase : resolveWebImageProxyBase();
-  const proxied = buildRelayImageProxyUrl(rawUrl, proxyBase);
+  const proxied = buildRelayImageProxyUrl(rawUrl, proxyBase, {
+    width: options.width,
+    fallbackUrl: options.fallbackUrl,
+  });
   if (proxied) {
     return [proxied, rawUrl];
   }
@@ -170,7 +184,8 @@ export function buildProxiedAndDirectUrls(
 
 /**
  * Формирует детерминированную конечную цепочку URL для логотипов клубов, лиг и флагов наций.
- * Если рабочий URL уже закэширован в `resolvedUrlCache`, он ставится на индекс 0 (мгновенный рендер за 0 мс).
+ * Всегда использует единую каноническую ширину `w=64` (WebP) и серверный фолбэк `&fb=...`,
+ * чтобы при открытии предпросмотра / поля / банов картинка отдавалась за 0 мс из memory cache.
  */
 export function resolveEmblemCandidateUrls(
   src?: string,
@@ -202,10 +217,15 @@ export function resolveEmblemCandidateUrls(
     pushUnique(cached);
   }
 
-  // 2. В вебе на релее (Amvera): прокси-версии (/api/img?u=...) идут ПЕРВЫМИ, затем прямые URL
+  // 2. В вебе на релее (Amvera): прокси WebP w=64 с серверным &fb= идёт ПЕРВЫМ, затем запасные варианты
   if (!isElectron && proxyBase !== null) {
-    const proxiedPrimary = buildRelayImageProxyUrl(src, proxyBase);
-    const proxiedFallback = buildRelayImageProxyUrl(fallbackSrc, proxyBase);
+    const proxiedPrimary = buildRelayImageProxyUrl(src, proxyBase, {
+      width: EMBLEM_PROXY_WIDTH,
+      fallbackUrl: fallbackSrc,
+    });
+    const proxiedFallback = buildRelayImageProxyUrl(fallbackSrc, proxyBase, {
+      width: EMBLEM_PROXY_WIDTH,
+    });
     pushUnique(proxiedPrimary);
     pushUnique(proxiedFallback);
     pushUnique(src);
@@ -320,20 +340,66 @@ export function resolvePortraitCandidateList(
     pushCandidate(futwizFaceUrl, false);
     pushCandidate(eaFc25Url, false);
   } else if (useProxyFirst) {
-    // На домене Amvera: сначала ВСЕ быстрые прокси-варианты (/api/img?u=...), затем прямые резервы
+    // На домене Amvera: единая каноническая ширина w=280 (WebP) для ВСЕХ размеров карт
+    // (сетка, предпросмотр, поле, баны -> 0 мс из memory cache) + серверный &fb= в одном запросе
+    const serverFallbackForDynamic = httpsSource ?? eaFc27Url ?? futwizFaceUrl;
+    const serverFallbackForStatic = staticSpecialPortraitUrl ?? httpsSource ?? futwizFaceUrl ?? eaFc25Url;
+
     if (dynamicCandidateUrl) {
-      pushCandidate(buildRelayImageProxyUrl(dynamicCandidateUrl, proxyBase), true);
+      pushCandidate(
+        buildRelayImageProxyUrl(dynamicCandidateUrl, proxyBase, {
+          width: PORTRAIT_PROXY_WIDTH,
+          fallbackUrl: serverFallbackForDynamic,
+        }),
+        true,
+      );
       if (versionedPrimary && versionedPrimary !== dynamicCandidateUrl) {
-        pushCandidate(buildRelayImageProxyUrl(versionedPrimary, proxyBase), false);
+        pushCandidate(
+          buildRelayImageProxyUrl(versionedPrimary, proxyBase, {
+            width: PORTRAIT_PROXY_WIDTH,
+            fallbackUrl: futwizFaceUrl,
+          }),
+          false,
+        );
       }
     } else {
-      pushCandidate(buildRelayImageProxyUrl(versionedPrimary, proxyBase), false);
+      pushCandidate(
+        buildRelayImageProxyUrl(versionedPrimary, proxyBase, {
+          width: PORTRAIT_PROXY_WIDTH,
+          fallbackUrl: serverFallbackForStatic,
+        }),
+        false,
+      );
     }
-    pushCandidate(buildRelayImageProxyUrl(httpsSource, proxyBase), false);
-    pushCandidate(buildRelayImageProxyUrl(eaFc27Url, proxyBase), false);
-    pushCandidate(buildRelayImageProxyUrl(staticSpecialPortraitUrl, proxyBase), false);
-    pushCandidate(buildRelayImageProxyUrl(futwizFaceUrl, proxyBase), false);
-    pushCandidate(buildRelayImageProxyUrl(eaFc25Url, proxyBase), false);
+    pushCandidate(
+      buildRelayImageProxyUrl(httpsSource, proxyBase, {
+        width: PORTRAIT_PROXY_WIDTH,
+        fallbackUrl: staticSpecialPortraitUrl ?? futwizFaceUrl,
+      }),
+      false,
+    );
+    pushCandidate(
+      buildRelayImageProxyUrl(eaFc27Url, proxyBase, {
+        width: PORTRAIT_PROXY_WIDTH,
+        fallbackUrl: staticSpecialPortraitUrl ?? futwizFaceUrl,
+      }),
+      false,
+    );
+    pushCandidate(
+      buildRelayImageProxyUrl(staticSpecialPortraitUrl, proxyBase, {
+        width: PORTRAIT_PROXY_WIDTH,
+        fallbackUrl: futwizFaceUrl,
+      }),
+      false,
+    );
+    pushCandidate(
+      buildRelayImageProxyUrl(futwizFaceUrl, proxyBase, { width: PORTRAIT_PROXY_WIDTH }),
+      false,
+    );
+    pushCandidate(
+      buildRelayImageProxyUrl(eaFc25Url, proxyBase, { width: PORTRAIT_PROXY_WIDTH }),
+      false,
+    );
 
     // Прямые URL как последний резерв, если сам /api/img временно недоступен
     if (dynamicCandidateUrl) {

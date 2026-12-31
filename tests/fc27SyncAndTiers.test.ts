@@ -474,7 +474,7 @@ describe('EA FC 27 75+ OVR база, автотиры, Промо-патчи и 
   it('отдаёт динамическое фото в приоритете и помнит 404 после перезапуска кэша', async () => {
     const dir = makeTempDir();
     const cacheDir = path.join(dir, 'cards_cache');
-    const png = fs.readFileSync(path.resolve('public/shells/gold_rare.png'));
+    const png = fs.readFileSync(path.resolve('public/favicon.png'));
     const basePortrait = 'https://ratings-images-prod.pulse.ea.com/FC27/components/players/p220901.webp';
     const dynamicRoot = 'https://ratings-images-prod.pulse.ea.com/FC27/components/players_dyn';
     const cards: DraftCard[] = ['50552549', '67329765'].map((id) => ({
