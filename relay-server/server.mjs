@@ -24,8 +24,11 @@ const IMAGE_PROXY_FALLBACK_TRANSIENT_TTL_MS = 5 * 60 * 1000; // 5 минут д�
 const IMAGE_PROXY_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const IMAGE_PROXY_TRANSIENT_CACHE_CONTROL = 'public, max-age=300';
 const DEFAULT_MAX_IMAGE_CACHE_ITEMS = 2000; // В WebP ~15 КБ/портрет и ~2 КБ/иконка
-const DEFAULT_MAX_IMAGE_CACHE_BYTES = 48 * 1024 * 1024; // ~48 МБ RAM LRU
+const DEFAULT_MAX_IMAGE_CACHE_BYTES = 32 * 1024 * 1024; // ~32 МБ RAM LRU (бережно к RAM контейнера Amvera)
 const DEFAULT_MAX_DISK_CACHE_BYTES = 300 * 1024 * 1024; // ~300 МБ постоянного кэша (/data/img-cache -> 15 000+ WebP карт)
+const DISK_CACHE_PRUNE_EVERY_WRITES = 200;
+const DISK_CACHE_PRUNE_MIN_INTERVAL_MS = 60 * 1000;
+const MAX_CONCURRENT_SHARP = Math.max(1, Math.min(4, Number(process.env.SHARP_CONCURRENCY) || 2));
 const DEFAULT_PREWARM_CONCURRENCY = 12;
 const IMAGE_PROXY_USER_AGENT = 'FC27DraftImageProxy/1.0';
 const PUBLIC_DYNAMIC_IMAGE_BASE_URL =
@@ -655,7 +658,27 @@ export function createRelayServer(options = {}) {
   let imageCacheBytes = 0;
   let diskCacheEnabled = Boolean(imageCacheDir);
   let diskCacheWritesSincePrune = 0;
+  let lastDiskCachePruneMs = 0;
+  let isDiskCachePruning = false;
+  let activeSharpJobs = 0;
+  const sharpWaitQueue = [];
   const inFlightImages = new Map();
+
+  const runWithSharpSlot = async (fn) => {
+    if (activeSharpJobs >= MAX_CONCURRENT_SHARP) {
+      await new Promise((resolve) => {
+        sharpWaitQueue.push(resolve);
+      });
+    }
+    activeSharpJobs += 1;
+    try {
+      return await fn();
+    } finally {
+      activeSharpJobs = Math.max(0, activeSharpJobs - 1);
+      const next = sharpWaitQueue.shift();
+      if (next) next();
+    }
+  };
 
   let dbDiskCacheEnabled = Boolean(dbCacheDir);
   if (dbDiskCacheEnabled && dbCacheDir) {
@@ -1096,14 +1119,17 @@ export function createRelayServer(options = {}) {
     return entry;
   };
 
-  const hasValidDiskCachedImage = (urlKey) => {
+  const hasValidDiskCachedImage = async (urlKey) => {
     if (!diskCacheEnabled || !imageCacheDir) return false;
     const hash = hashImageCacheKey(urlKey);
     const binPath = path.join(imageCacheDir, `${hash}.bin`);
     const metaPath = path.join(imageCacheDir, `${hash}.json`);
     try {
-      if (!fs.existsSync(binPath) || !fs.existsSync(metaPath)) return false;
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const [metaRaw] = await Promise.all([
+        fs.promises.readFile(metaPath, 'utf8'),
+        fs.promises.access(binPath, fs.constants.R_OK),
+      ]);
+      const meta = JSON.parse(metaRaw);
       const ttlMs = typeof meta?.ttlMs === 'number' && meta.ttlMs > 0 ? meta.ttlMs : IMAGE_PROXY_CACHE_TTL_MS;
       const savedAt = typeof meta?.savedAt === 'number' ? meta.savedAt : 0;
       if (savedAt > 0 && Date.now() - savedAt > ttlMs) return false;
@@ -1113,14 +1139,17 @@ export function createRelayServer(options = {}) {
     }
   };
 
-  const readDiskCachedImage = (urlKey) => {
+  const readDiskCachedImage = async (urlKey) => {
     if (!diskCacheEnabled || !imageCacheDir) return null;
     const hash = hashImageCacheKey(urlKey);
     const binPath = path.join(imageCacheDir, `${hash}.bin`);
     const metaPath = path.join(imageCacheDir, `${hash}.json`);
     try {
-      if (!fs.existsSync(binPath) || !fs.existsSync(metaPath)) return null;
-      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      const [metaRaw, buffer] = await Promise.all([
+        fs.promises.readFile(metaPath, 'utf8'),
+        fs.promises.readFile(binPath),
+      ]);
+      const meta = JSON.parse(metaRaw);
       const contentType = isAllowedImageContentType(meta?.contentType);
       if (!contentType) return null;
       const ttlMs = typeof meta?.ttlMs === 'number' && meta.ttlMs > 0 ? meta.ttlMs : IMAGE_PROXY_CACHE_TTL_MS;
@@ -1128,49 +1157,57 @@ export function createRelayServer(options = {}) {
       if (savedAt > 0 && Date.now() - savedAt > ttlMs) {
         return null;
       }
-      const buffer = fs.readFileSync(binPath);
       if (!buffer || buffer.length === 0 || buffer.length > MAX_IMAGE_PROXY_BYTES) return null;
       const etag = typeof meta.etag === 'string' && meta.etag ? meta.etag : computeImageEtag(buffer);
       const source = meta?.source === 'fallback' ? 'fallback' : 'primary';
-      // Обновляем mtime для дискового LRU (best-effort)
-      const nowSec = Date.now() / 1000;
-      try {
-        fs.utimesSync(binPath, nowSec, nowSec);
-      } catch {
-        // ignore utimes errors
-      }
       return { contentType, buffer, etag, ttlMs, source };
     } catch {
       return null;
     }
   };
 
-  const pruneDiskCacheIfNeeded = () => {
-    if (!diskCacheEnabled || !imageCacheDir) return;
+  const pruneDiskCacheIfNeeded = async () => {
+    if (!diskCacheEnabled || !imageCacheDir || isDiskCachePruning || isServerClosed) return;
+    isDiskCachePruning = true;
+    lastDiskCachePruneMs = Date.now();
     try {
-      const entries = fs.readdirSync(imageCacheDir, { withFileTypes: true });
+      const entries = await fs.promises.readdir(imageCacheDir, { withFileTypes: true });
       const binFiles = [];
       let totalBytes = 0;
-      for (const d of entries) {
-        if (!d.isFile() || !d.name.endsWith('.bin')) continue;
-        const fullPath = path.join(imageCacheDir, d.name);
-        try {
-          const st = fs.statSync(fullPath);
-          totalBytes += st.size;
-          binFiles.push({ name: d.name, fullPath, size: st.size, mtimeMs: st.mtimeMs });
-        } catch {
-          // ignore race
+      // Выполняем stat асинхронно маленькими пачками, чтобы никогда не блокировать event loop / /health на сетевом PVC
+      const STAT_BATCH = 32;
+      const onlyBins = entries.filter((d) => d.isFile() && d.name.endsWith('.bin'));
+      for (let i = 0; i < onlyBins.length; i += STAT_BATCH) {
+        if (isServerClosed) return;
+        const slice = onlyBins.slice(i, i + STAT_BATCH);
+        const stats = await Promise.all(
+          slice.map(async (d) => {
+            const fullPath = path.join(imageCacheDir, d.name);
+            try {
+              const st = await fs.promises.stat(fullPath);
+              return { name: d.name, fullPath, size: st.size, mtimeMs: st.mtimeMs };
+            } catch {
+              return null;
+            }
+          }),
+        );
+        for (const item of stats) {
+          if (!item) continue;
+          totalBytes += item.size;
+          binFiles.push(item);
         }
       }
       if (totalBytes <= maxDiskCacheBytes) return;
       const targetBytes = Math.floor(maxDiskCacheBytes * 0.85);
       binFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
       for (const file of binFiles) {
-        if (totalBytes <= targetBytes) break;
+        if (totalBytes <= targetBytes || isServerClosed) break;
         const metaPath = file.fullPath.replace(/\.bin$/, '.json');
         try {
-          fs.rmSync(file.fullPath, { force: true });
-          fs.rmSync(metaPath, { force: true });
+          await Promise.all([
+            fs.promises.rm(file.fullPath, { force: true }),
+            fs.promises.rm(metaPath, { force: true }),
+          ]);
           totalBytes -= file.size;
         } catch {
           // ignore cleanup errors
@@ -1178,10 +1215,12 @@ export function createRelayServer(options = {}) {
       }
     } catch {
       // ignore directory errors
+    } finally {
+      isDiskCachePruning = false;
     }
   };
 
-  const writeDiskCachedImage = (urlKey, contentType, buffer, etag, metaOpts = {}) => {
+  const writeDiskCachedImage = async (urlKey, contentType, buffer, etag, metaOpts = {}) => {
     if (!diskCacheEnabled || !imageCacheDir) return;
     if (!buffer || buffer.length === 0 || buffer.length > maxDiskCacheBytes) return;
     const ttlMs =
@@ -1196,24 +1235,37 @@ export function createRelayServer(options = {}) {
     const tmpBin = `${binPath}.tmp-${suffix}`;
     const tmpMeta = `${metaPath}.tmp-${suffix}`;
     try {
-      fs.mkdirSync(imageCacheDir, { recursive: true });
-      fs.writeFileSync(tmpBin, buffer);
-      fs.writeFileSync(
-        tmpMeta,
-        JSON.stringify({ contentType, etag, size: buffer.length, savedAt: Date.now(), ttlMs, source }),
-        'utf8',
-      );
-      fs.renameSync(tmpBin, binPath);
-      fs.renameSync(tmpMeta, metaPath);
+      await Promise.all([
+        fs.promises.writeFile(tmpBin, buffer),
+        fs.promises.writeFile(
+          tmpMeta,
+          JSON.stringify({ contentType, etag, size: buffer.length, savedAt: Date.now(), ttlMs, source }),
+          'utf8',
+        ),
+      ]);
+      await Promise.all([
+        fs.promises.rename(tmpBin, binPath),
+        fs.promises.rename(tmpMeta, metaPath),
+      ]);
       diskCacheWritesSincePrune += 1;
-      if (diskCacheWritesSincePrune >= 20 || buffer.length * 2 > maxDiskCacheBytes) {
+      const nowMs = Date.now();
+      const shouldPrune =
+        !isDiskCachePruning &&
+        ((diskCacheWritesSincePrune >= DISK_CACHE_PRUNE_EVERY_WRITES &&
+          nowMs - lastDiskCachePruneMs >= DISK_CACHE_PRUNE_MIN_INTERVAL_MS) ||
+          buffer.length * 2 > maxDiskCacheBytes);
+      if (shouldPrune) {
         diskCacheWritesSincePrune = 0;
-        pruneDiskCacheIfNeeded();
+        setImmediate(() => {
+          void pruneDiskCacheIfNeeded();
+        });
       }
     } catch {
       try {
-        fs.rmSync(tmpBin, { force: true });
-        fs.rmSync(tmpMeta, { force: true });
+        await Promise.all([
+          fs.promises.rm(tmpBin, { force: true }),
+          fs.promises.rm(tmpMeta, { force: true }),
+        ]);
       } catch {
         // ignore
       }
@@ -1232,29 +1284,31 @@ export function createRelayServer(options = {}) {
     if (!sharpFn) {
       return { contentType, buffer };
     }
-    try {
-      let pipeline = sharpFn(buffer, { failOn: 'none', limitInputPixels: 25_000_000 });
-      if (targetWidth) {
-        pipeline = pipeline.resize({
-          width: targetWidth,
-          withoutEnlargement: true,
-          fit: 'inside',
-        });
+    return runWithSharpSlot(async () => {
+      try {
+        let pipeline = sharpFn(buffer, { failOn: 'none', limitInputPixels: 25_000_000 });
+        if (targetWidth) {
+          pipeline = pipeline.resize({
+            width: targetWidth,
+            withoutEnlargement: true,
+            fit: 'inside',
+          });
+        }
+        const webpOptions =
+          targetWidth === 64
+            ? { quality: 82, alphaQuality: 92, effort: 4 }
+            : targetWidth === 280
+              ? { quality: 80, alphaQuality: 90, effort: 4 }
+              : { quality: 82, alphaQuality: 92, effort: 4 };
+        const converted = await pipeline.webp(webpOptions).toBuffer();
+        if (converted && converted.length > 0) {
+          return { contentType: 'image/webp', buffer: converted };
+        }
+      } catch {
+        // Мягкий фолбэк на исходный буфер при ошибке декодирования sharp
       }
-      const webpOptions =
-        targetWidth === 64
-          ? { quality: 82, alphaQuality: 92, effort: 4 }
-          : targetWidth === 280
-            ? { quality: 80, alphaQuality: 90, effort: 4 }
-            : { quality: 82, alphaQuality: 92, effort: 4 };
-      const converted = await pipeline.webp(webpOptions).toBuffer();
-      if (converted && converted.length > 0) {
-        return { contentType: 'image/webp', buffer: converted };
-      }
-    } catch {
-      // Мягкий фолбэк на исходный буфер при ошибке декодирования sharp
-    }
-    return { contentType, buffer };
+      return { contentType, buffer };
+    });
   };
 
   const verifyPublicDns = async (hostname) => {
@@ -1326,6 +1380,11 @@ export function createRelayServer(options = {}) {
         upstream.status === 307 ||
         upstream.status === 308
       ) {
+        try {
+          await upstream.body?.cancel?.();
+        } catch {
+          // ignore
+        }
         const location = upstream.headers?.get?.('location');
         if (!location || redirectCount >= MAX_IMAGE_PROXY_REDIRECTS) {
           return { ok: false, status: 502, error: 'TOO_MANY_REDIRECTS', transient: true };
@@ -1339,6 +1398,11 @@ export function createRelayServer(options = {}) {
       }
 
       if (!upstream.ok) {
+        try {
+          await upstream.body?.cancel?.();
+        } catch {
+          // ignore
+        }
         const mappedStatus = upstream.status === 404 ? 404 : 502;
         return {
           ok: false,
@@ -1400,7 +1464,7 @@ export function createRelayServer(options = {}) {
       return { ok: true, entry: cached, cacheState: 'HIT' };
     }
 
-    const diskHit = readDiskCachedImage(cacheKey);
+    const diskHit = await readDiskCachedImage(cacheKey);
     if (diskHit) {
       const promoted = putCachedImage(cacheKey, diskHit.contentType, diskHit.buffer, diskHit.etag, {
         ttlMs: diskHit.ttlMs,
@@ -1422,7 +1486,7 @@ export function createRelayServer(options = {}) {
             primaryRes.etag,
             { ttlMs: IMAGE_PROXY_CACHE_TTL_MS, source: 'primary' },
           );
-          writeDiskCachedImage(
+          await writeDiskCachedImage(
             cacheKey,
             primaryRes.contentType,
             primaryRes.buffer,
@@ -1444,7 +1508,7 @@ export function createRelayServer(options = {}) {
               ttlMs,
               source: 'fallback',
             });
-            writeDiskCachedImage(cacheKey, fbRes.contentType, fbRes.buffer, fbRes.etag, {
+            await writeDiskCachedImage(cacheKey, fbRes.contentType, fbRes.buffer, fbRes.etag, {
               ttlMs,
               source: 'fallback',
             });
@@ -1492,7 +1556,7 @@ export function createRelayServer(options = {}) {
         const item = targets[current];
         if (!item?.url) continue;
         const key = buildImageCacheKey(item.url, item.width ?? null);
-        if (getCachedImage(key) || hasValidDiskCachedImage(key)) {
+        if (getCachedImage(key) || (await hasValidDiskCachedImage(key))) {
           cachedCount += 1;
           continue;
         }
@@ -1716,6 +1780,8 @@ export function createRelayServer(options = {}) {
         rooms: rooms.size,
         uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
         buildId: readPublicBuildId(publicDir),
+        imgCacheItems: imageCache.size,
+        rssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
       });
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');

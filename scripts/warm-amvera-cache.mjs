@@ -2,11 +2,12 @@
 /**
  * Одноразовый (или периодический) CLI-прогрев дискового WebP-кэша `/data/img-cache` на Amvera.
  * Заранее прогревает все уникальные эмблемы клубов, лиг, флаги наций (w=64) и портреты (w=280 + серверный &fb=).
+ * Включает мягкое ограничение скорости (`--rps`, по умолчанию 13 req/s) и авто-ретрай при `HTTP 429` / сетевых сбоях.
  *
  * Использование:
  *   node scripts/warm-amvera-cache.mjs
- *   node scripts/warm-amvera-cache.mjs --base=https://draft-mitrael.msk1.amvera.tech --preset=top5_men_icons --concurrency=12
- *   node scripts/warm-amvera-cache.mjs --preset=all --concurrency=10
+ *   node scripts/warm-amvera-cache.mjs --base=https://draft-mitrael.msk1.amvera.tech --preset=top5_men_icons --rps=13 --concurrency=6
+ *   node scripts/warm-amvera-cache.mjs --preset=all --rps=13 --concurrency=6
  *   node scripts/warm-amvera-cache.mjs --emblems-only
  *   node scripts/warm-amvera-cache.mjs --dry-run
  */
@@ -21,6 +22,10 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
 const DEFAULT_BASE_URL = 'https://draft-mitrael.msk1.amvera.tech';
+const DEFAULT_RPS = 13;
+const DEFAULT_CONCURRENCY = 6;
+const DEFAULT_MAX_RETRIES = 6;
+const DEFAULT_429_COOLDOWN_MS = 18_000;
 const TOP5_MEN_LEAGUE_IDS = new Set([13, 53, 19, 31, 16]);
 const ICONS_LEAGUE_ID = 2118;
 
@@ -36,14 +41,21 @@ const ALLOWED_HOSTS = new Set([
   'toppserien.no',
 ]);
 
-function parseArgs(argv) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+export function parseArgs(argv) {
   const opts = {
     baseUrl: DEFAULT_BASE_URL,
     preset: 'top5_men_icons',
-    concurrency: 10,
+    concurrency: DEFAULT_CONCURRENCY,
+    rps: DEFAULT_RPS,
+    maxRetries: DEFAULT_MAX_RETRIES,
+    offset: 0,
     emblemsOnly: false,
     dryRun: false,
-    timeoutMs: 12_000,
+    timeoutMs: 15_000,
   };
   for (const arg of argv) {
     if (arg.startsWith('--base=')) opts.baseUrl = arg.slice('--base='.length).trim().replace(/\/+$/, '');
@@ -51,10 +63,86 @@ function parseArgs(argv) {
     else if (arg.startsWith('--concurrency=')) {
       const n = Number(arg.slice('--concurrency='.length));
       if (Number.isFinite(n) && n >= 1 && n <= 24) opts.concurrency = Math.floor(n);
+    } else if (arg.startsWith('--rps=')) {
+      const n = Number(arg.slice('--rps='.length));
+      if (Number.isFinite(n) && n >= 0 && n <= 100) opts.rps = n;
+    } else if (arg.startsWith('--max-retries=')) {
+      const n = Number(arg.slice('--max-retries='.length));
+      if (Number.isFinite(n) && n >= 0 && n <= 20) opts.maxRetries = Math.floor(n);
+    } else if (arg.startsWith('--offset=')) {
+      const n = Number(arg.slice('--offset='.length));
+      if (Number.isFinite(n) && n >= 0) opts.offset = Math.floor(n);
+    } else if (arg.startsWith('--timeout-ms=')) {
+      const n = Number(arg.slice('--timeout-ms='.length));
+      if (Number.isFinite(n) && n >= 1000 && n <= 60_000) opts.timeoutMs = Math.floor(n);
     } else if (arg === '--emblems-only') opts.emblemsOnly = true;
     else if (arg === '--dry-run') opts.dryRun = true;
   }
   return opts;
+}
+
+/**
+ * Разбирает заголовок `Retry-After` (секунды или HTTP-date) для `HTTP 429`.
+ * При отсутствии заголовка возвращает адаптивную паузу 18–30 с (+ небольшой джиттер).
+ */
+export function parseRetryAfterMs(retryAfterHeader, attempt = 1, nowMs = Date.now()) {
+  if (typeof retryAfterHeader === 'string' && retryAfterHeader.trim()) {
+    const trimmed = retryAfterHeader.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const seconds = Number(trimmed);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        return Math.min(90_000, Math.max(1_000, Math.ceil(seconds * 1000) + 500));
+      }
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      const delta = parsedDate - nowMs;
+      if (delta > 0) {
+        return Math.min(90_000, Math.max(1_000, Math.ceil(delta) + 500));
+      }
+    }
+  }
+  // Без Retry-After: 18с, 20с, 24с, 28с... (потолок 45с)
+  const base = DEFAULT_429_COOLDOWN_MS + Math.max(0, attempt - 1) * 4_000;
+  return Math.min(45_000, base);
+}
+
+/**
+ * Общий ограничитель скорости запросов (req/s) + глобальный cooldown при 429 для всех воркеров.
+ */
+export function createRpsPacer(rps) {
+  const intervalMs = Number.isFinite(rps) && rps > 0 ? 1000 / rps : 0;
+  let nextSlotMs = performance.now();
+  let pausedUntilMs = 0;
+
+  return {
+    pauseFor(ms) {
+      const target = performance.now() + Math.max(0, ms);
+      if (target > pausedUntilMs) {
+        pausedUntilMs = target;
+      }
+      if (nextSlotMs < pausedUntilMs) {
+        nextSlotMs = pausedUntilMs;
+      }
+    },
+    async acquire() {
+      while (true) {
+        const now = performance.now();
+        const waitUntil = Math.max(nextSlotMs, pausedUntilMs);
+        if (waitUntil <= now) {
+          nextSlotMs = intervalMs > 0 ? now + intervalMs : now;
+          return;
+        }
+        const mySlot = waitUntil;
+        nextSlotMs = intervalMs > 0 ? mySlot + intervalMs : mySlot;
+        await sleep(mySlot - now);
+        // Если пока спали, другой воркер словил 429 и сдвинул pausedUntilMs — ждём новый слот
+        if (performance.now() >= pausedUntilMs) {
+          return;
+        }
+      }
+    },
+  };
 }
 
 function isAllowedHttpsUrl(raw) {
@@ -175,6 +263,74 @@ export function buildWarmQueue(cards, options = {}) {
   };
 }
 
+export async function fetchWithRetry(target, opts, pacer, counters, fetchImpl = globalThis.fetch) {
+  let lastStatus = 0;
+  let lastError = '';
+
+  for (let attempt = 1; attempt <= opts.maxRetries + 1; attempt += 1) {
+    await pacer.acquire();
+    try {
+      const resp = await fetchImpl(target, {
+        method: 'GET',
+        signal: AbortSignal.timeout(opts.timeoutMs),
+        headers: { Accept: 'image/webp,*/*;q=0.8' },
+      });
+      const buf = await resp.arrayBuffer();
+
+      if (resp.ok) {
+        return { ok: true, resp, buf };
+      }
+
+      lastStatus = resp.status;
+      lastError = `HTTP ${resp.status}`;
+
+      if (resp.status === 429 && attempt <= opts.maxRetries) {
+        counters.retries429 += 1;
+        const retryAfterRaw = resp.headers.get('retry-after');
+        const waitMs = parseRetryAfterMs(retryAfterRaw, attempt);
+        pacer.pauseFor(waitMs);
+        if (counters.retries429 <= 5 || counters.retries429 % 5 === 0) {
+          console.log(
+            `[warm-amvera] HTTP 429 (Retry-After=${retryAfterRaw ?? 'none'}) -> пауза ${(waitMs / 1000).toFixed(1)}с и повтор (попытка ${attempt}/${opts.maxRetries})`,
+          );
+        }
+        continue;
+      }
+
+      if ((resp.status === 502 || resp.status === 503 || resp.status === 504 || resp.status === 408) && attempt <= opts.maxRetries) {
+        counters.retriesOther += 1;
+        const backoffMs = Math.min(12_000, 2_000 * attempt);
+        pacer.pauseFor(backoffMs);
+        if (counters.retriesOther <= 5 || counters.retriesOther % 10 === 0) {
+          console.log(
+            `[warm-amvera] HTTP ${resp.status} -> пауза ${(backoffMs / 1000).toFixed(1)}с и повтор (попытка ${attempt}/${opts.maxRetries})`,
+          );
+        }
+        continue;
+      }
+
+      return { ok: false, status: lastStatus, error: lastError };
+    } catch (err) {
+      lastStatus = 0;
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt <= opts.maxRetries) {
+        counters.retriesOther += 1;
+        const backoffMs = Math.min(15_000, 2_500 * attempt);
+        pacer.pauseFor(backoffMs);
+        if (counters.retriesOther <= 5 || counters.retriesOther % 10 === 0) {
+          console.log(
+            `[warm-amvera] Сетевой сбой (${lastError}) -> пауза ${(backoffMs / 1000).toFixed(1)}с и повтор (попытка ${attempt}/${opts.maxRetries})`,
+          );
+        }
+        continue;
+      }
+      return { ok: false, status: lastStatus, error: lastError };
+    }
+  }
+
+  return { ok: false, status: lastStatus, error: lastError || 'MAX_RETRIES_EXCEEDED' };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const { cards, filePath } = loadCardsDatabase();
@@ -184,7 +340,7 @@ async function main() {
     `[warm-amvera] База: ${path.basename(filePath)} (${cards.length} карт) | сервер: ${opts.baseUrl}`,
   );
   console.log(
-    `[warm-amvera] План прогрева (preset=${opts.preset}): эмблемы w=64: ${queue.emblems.length}, портреты w=280: ${queue.portraits.length}, всего: ${queue.items.length} (concurrency=${opts.concurrency})`,
+    `[warm-amvera] План прогрева (preset=${opts.preset}): эмблемы w=64: ${queue.emblems.length}, портреты w=280: ${queue.portraits.length}, всего: ${queue.items.length} (concurrency=${opts.concurrency}, rps=${opts.rps > 0 ? opts.rps : 'unlimited'}, maxRetries=${opts.maxRetries})`,
   );
 
   if (opts.dryRun) {
@@ -192,8 +348,16 @@ async function main() {
     return;
   }
 
+  const pacer = createRpsPacer(opts.rps);
+  const startIndex = Math.min(queue.items.length, Math.max(0, opts.offset));
+  const totalToProcess = queue.items.length - startIndex;
+  if (startIndex > 0) {
+    console.log(`[warm-amvera] Старт со смещения --offset=${startIndex} (осталось ${totalToProcess} из ${queue.items.length})`);
+  }
+
   const startedMs = performance.now();
-  let cursor = 0;
+  let lastLogMs = startedMs;
+  let cursor = startIndex;
   let done = 0;
   let hit = 0;
   let disk = 0;
@@ -204,15 +368,20 @@ async function main() {
   let emblemOk = 0;
   let portraitBytes = 0;
   let portraitOk = 0;
+  const retryCounters = { retries429: 0, retriesOther: 0 };
+  const failedItems = [];
 
   const logProgress = (force = false) => {
-    if (!force && done % 50 !== 0 && done !== queue.items.length) return;
-    const elapsedSec = Math.max(0.1, (performance.now() - startedMs) / 1000);
+    const nowMs = performance.now();
+    const shouldTimeLog = nowMs - lastLogMs >= 15_000;
+    if (!force && done % 100 !== 0 && done !== totalToProcess && !shouldTimeLog) return;
+    lastLogMs = nowMs;
+    const elapsedSec = Math.max(0.1, (nowMs - startedMs) / 1000);
     const rps = (done / elapsedSec).toFixed(1);
     const avgPortraitKb = portraitOk > 0 ? (portraitBytes / portraitOk / 1024).toFixed(1) : '—';
     const avgEmblemKb = emblemOk > 0 ? (emblemBytes / emblemOk / 1024).toFixed(1) : '—';
     console.log(
-      `[warm-amvera] ${done}/${queue.items.length} (${Math.round((done / Math.max(1, queue.items.length)) * 100)}%) | HIT=${hit} DISK=${disk} MISS=${miss} FB=${fallbackCount} ERR=${errors} | avg портрет=${avgPortraitKb} КБ, иконка=${avgEmblemKb} КБ | ${rps} req/s`,
+      `[warm-amvera] ${done}/${totalToProcess} (${Math.round((done / Math.max(1, totalToProcess)) * 100)}%) | HIT=${hit} DISK=${disk} MISS=${miss} FB=${fallbackCount} 429-retry=${retryCounters.retries429} net-retry=${retryCounters.retriesOther} ERR=${errors} | avg портрет=${avgPortraitKb} КБ, иконка=${avgEmblemKb} КБ | ${rps} req/s`,
     );
   };
 
@@ -227,31 +396,27 @@ async function main() {
       const target = `${opts.baseUrl}/api/img?${qs.toString()}`;
 
       try {
-        const resp = await fetch(target, {
-          method: 'GET',
-          signal: AbortSignal.timeout(opts.timeoutMs),
-          headers: { Accept: 'image/webp,*/*;q=0.8' },
-        });
-        const buf = await resp.arrayBuffer();
-        if (resp.ok) {
-          const cacheHeader = (resp.headers.get('x-image-proxy-cache') || '').toUpperCase();
+        const res = await fetchWithRetry(target, opts, pacer, retryCounters);
+        if (res.ok) {
+          const cacheHeader = (res.resp.headers.get('x-image-proxy-cache') || '').toUpperCase();
           if (cacheHeader === 'HIT') hit += 1;
           else if (cacheHeader === 'DISK') disk += 1;
           else miss += 1;
-          if (resp.headers.get('x-image-proxy-source') === 'fallback') fallbackCount += 1;
+          if (res.resp.headers.get('x-image-proxy-source') === 'fallback') fallbackCount += 1;
 
           if (item.kind === 'portrait') {
             portraitOk += 1;
-            portraitBytes += buf.byteLength;
+            portraitBytes += res.buf.byteLength;
           } else {
             emblemOk += 1;
-            emblemBytes += buf.byteLength;
+            emblemBytes += res.buf.byteLength;
           }
         } else {
           errors += 1;
+          if (failedItems.length < 20) {
+            failedItems.push({ kind: item.kind, url: item.url, status: res.status, error: res.error });
+          }
         }
-      } catch {
-        errors += 1;
       } finally {
         done += 1;
         logProgress(false);
@@ -264,8 +429,11 @@ async function main() {
   const totalSec = ((performance.now() - startedMs) / 1000).toFixed(1);
   const totalMb = ((portraitBytes + emblemBytes) / (1024 * 1024)).toFixed(2);
   console.log(
-    `[warm-amvera] ЗАВЕРШЕНО за ${totalSec} с | всего WebP: ${totalMb} МБ | портреты: ${portraitOk} (средн. ${portraitOk ? (portraitBytes / portraitOk / 1024).toFixed(1) : 0} КБ) | иконки: ${emblemOk} (средн. ${emblemOk ? (emblemBytes / emblemOk / 1024).toFixed(1) : 0} КБ) | ошибок: ${errors}`,
+    `[warm-amvera] ЗАВЕРШЕНО за ${totalSec} с | всего WebP: ${totalMb} МБ | HIT=${hit} DISK=${disk} MISS=${miss} FB=${fallbackCount} | 429-ретраи: ${retryCounters.retries429}, прочие ретраи: ${retryCounters.retriesOther} | портреты: ${portraitOk} (средн. ${portraitOk ? (portraitBytes / portraitOk / 1024).toFixed(1) : 0} КБ) | иконки: ${emblemOk} (средн. ${emblemOk ? (emblemBytes / emblemOk / 1024).toFixed(1) : 0} КБ) | ошибок: ${errors}`,
   );
+  if (failedItems.length > 0) {
+    console.log('[warm-amvera] Примеры ошибок:', JSON.stringify(failedItems, null, 2));
+  }
 }
 
 const isDirectRun =
