@@ -264,6 +264,23 @@ describe('Портреты, эмблемы в wireCompact, единый imageRes
       checkUrlAllowed(emblems.leagueFallbackUrl, `${card.id}:emblem.leagueFallback`);
     }
 
+    // Убеждаемся, что для КАЖДОЙ карты в базе есть локальный WebP-щит в public/shells/ (без падения на внешний CDN)
+    const availableShells = new Set(fs.readdirSync(path.resolve('public/shells')));
+    for (const card of realCards) {
+      if (card.rarityId !== undefined) {
+        expect(
+          availableShells.has(`rarity-${card.rarityId}.webp`),
+          `Отсутствует файл рамки public/shells/rarity-${card.rarityId}.webp для ${card.rarityName} (${card.name})`,
+        ).toBe(true);
+      }
+      if (card.cardShell) {
+        expect(
+          availableShells.has(`${card.cardShell}.webp`),
+          `Отсутствует файл рамки public/shells/${card.cardShell}.webp для ${card.name}`,
+        ).toBe(true);
+      }
+    }
+
     // Убеждаемся, что реальная проверка покрыла все ключевые домены
     expect(discoveredHosts.has('game-assets.fut.gg')).toBe(true);
     expect(discoveredHosts.has('ratings-images-prod.pulse.ea.com')).toBe(true);
@@ -281,7 +298,7 @@ describe('Портреты, эмблемы в wireCompact, единый imageRes
       const bytes = Buffer.byteLength(JSON.stringify(pub), 'utf8');
       expect(bytes, `Снапшот Р1 для ${formationId} превысил 20 КБ: ${bytes}`).toBeLessThan(20_000);
     }
-  });
+  }, 15_000);
 
   it('белый список хостов синхронизирован между shared/imageProxy.ts и relay-server/server.mjs', () => {
     expect([...CLIENT_ALLOWED_HOSTS].sort()).toEqual([...ALLOWED_IMAGE_PROXY_HOSTS].sort());

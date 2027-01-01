@@ -49,6 +49,7 @@ export type CardShellId =
   | 'barclaysmen'
   | 'barclaysmen_icon'
   | 'ultimate_scream'
+  | 'running_riot'
   | 'promo_live';
 
 /** 6 лицевых характеристик FUT-карточки (для вратарей GK: DIV, HAN, KIC, REF, SPD, POS) */

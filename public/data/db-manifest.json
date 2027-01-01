@@ -1,10 +1,10 @@
 {
-  "version": "2026.12.24-2049",
-  "updatedAt": "2026-12-24T20:49:28.826Z",
-  "sha256": "455a7337d76e6f0793f8f7376a446ad03612dd03bd1d8ada39892091b6420874",
-  "cardsCount": 3306,
-  "ggrCount": 3306,
-  "gzipBytes": 610041,
-  "rawBytes": 4804443,
+  "version": "2027.01.01-2132",
+  "updatedAt": "2027-01-01T21:32:01.054Z",
+  "sha256": "b047944d8f7a8eca05b05564078372549c653895c92ce5d6b5158a783a898bfc",
+  "cardsCount": 3428,
+  "ggrCount": 3428,
+  "gzipBytes": 634883,
+  "rawBytes": 5001688,
   "source": "local-bundle"
 }

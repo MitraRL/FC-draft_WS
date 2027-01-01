@@ -645,6 +645,9 @@ export function resolveCardShellId(
   if (promo.includes('scream') || promo.includes('halloween')) {
     return 'ultimate_scream';
   }
+  if (promo.includes('running riot')) {
+    return 'running_riot';
+  }
   if (card.cardType === 'TOTW' || promo.includes('totw') || promo.includes('team of the week')) {
     return 'totw';
   }
