@@ -249,6 +249,7 @@ describe('Строгая проверка позиции в сыгранност
         startingBudget: 100,
         firstTurnSide: 'RED',
         initialControlMode: 'HOST_ONLY',
+        roundIntroMs: 0,
       },
       sourceCards: realCards,
       seed: 2777,

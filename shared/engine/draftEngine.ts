@@ -97,6 +97,32 @@ export const DEFAULT_DRAFT_SETTINGS: DraftSettings = {
 /** Бонус очков за победу в предыдущей стадии */
 export const STAGE_WIN_BONUS_PTS = 7;
 
+/** Длительность синхронной заглушки (интро-экрана) перед 1-м раундом и между раундами (мс) */
+export const ROUND_INTRO_MS = 6500;
+
+/** Возвращает фактическую длительность интро-заглушки раунда из настроек (по умолчанию 6500 мс) */
+export function resolveRoundIntroDurationMs(settings?: Partial<DraftSettings> | null): number {
+  const raw = settings?.roundIntroMs;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.round(raw);
+  }
+  return ROUND_INTRO_MS;
+}
+
+/** Проверяет, активен ли сейчас синхронный интро-экран раунда (доска скрыта, таймер на паузе) */
+export function isRoundIntroActive(
+  state: Pick<DraftState, 'status' | 'roundIntroUntil'> | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  return Boolean(
+    state &&
+      state.status === 'IN_PROGRESS' &&
+      typeof state.roundIntroUntil === 'number' &&
+      Number.isFinite(state.roundIntroUntil) &&
+      nowMs < state.roundIntroUntil,
+  );
+}
+
 /** Минимальная стоимость одного платного пика в очках бюджета (1 PT) */
 export const MIN_PICK_COST = 1;
 
@@ -729,6 +755,8 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
 
   const seed = options.seed ?? options.filters?.seed ?? Math.floor(Math.random() * 0x100000000);
   const now = options.now ?? new Date().toISOString();
+  const parsedCreatedAtMs = Date.parse(now);
+  const createdAtMs = Number.isFinite(parsedCreatedAtMs) ? parsedCreatedAtMs : Date.now();
 
   // Предматчевая фаза «Бан схем (Вето)»: таймеры не идут, раунды генерируются после определения победившей схемы
   if (settings.formationSelectionMode === 'veto') {
@@ -743,6 +771,7 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
       controlMode: settings.initialControlMode,
       isPaused: false,
       clockAtMs: null,
+      roundIntroUntil: null,
       formation: placeholderFormation,
       formationVeto: veto,
       rounds: [],
@@ -782,6 +811,9 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     sourceCards: options.sourceCards,
   });
 
+  const introMs = initialized.firstTurn ? resolveRoundIntroDurationMs(settings) : 0;
+  const roundIntroUntil = introMs > 0 ? createdAtMs + introMs : null;
+
   return {
     id: options.id ?? `draft-${seed}`,
     createdAt: now,
@@ -790,7 +822,8 @@ export function createInitialDraftState(options: CreateDraftOptions = {}): Draft
     settings,
     controlMode: settings.initialControlMode,
     isPaused: false,
-    clockAtMs: Date.parse(now),
+    clockAtMs: roundIntroUntil !== null ? null : createdAtMs,
+    roundIntroUntil,
     formation,
     formationVeto: null,
     rounds: initialized.rounds,
@@ -980,12 +1013,21 @@ function fail(state: DraftState, error: DraftErrorCode, message: string): DraftA
 export function canActorPerformTurnAction(
   state: DraftState,
   actor: ActionActor,
+  nowMs = Date.now(),
 ): { allowed: boolean; reason?: DraftErrorCode; message?: string } {
   if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
     return {
       allowed: false,
       reason: 'DRAFT_FINISHED',
       message: 'Драфт уже завершён.',
+    };
+  }
+
+  if (isRoundIntroActive(state, nowMs)) {
+    return {
+      allowed: false,
+      reason: 'ROUND_INTRO_ACTIVE',
+      message: 'Дождитесь открытия доски раунда.',
     };
   }
 
@@ -1094,6 +1136,7 @@ export function getCardPickability(
   state: DraftState,
   cardId: string,
   access = resolvePickAccess(state),
+  nowMs = Date.now(),
 ): {
   allowed: boolean;
   reason?: DraftErrorCode;
@@ -1104,6 +1147,13 @@ export function getCardPickability(
 } {
   if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
     return { allowed: false, reason: 'DRAFT_FINISHED', message: 'Драфт завершён.' };
+  }
+  if (isRoundIntroActive(state, nowMs)) {
+    return {
+      allowed: false,
+      reason: 'ROUND_INTRO_ACTIVE',
+      message: 'Дождитесь открытия доски раунда.',
+    };
   }
   if (state.currentTurn.type !== 'PICK') {
     return {
@@ -1249,9 +1299,17 @@ export function getCardPickability(
 export function canOpenPandora(
   state: DraftState,
   side: PlayerSide,
+  nowMs = Date.now(),
 ): { allowed: boolean; reason?: DraftErrorCode; message?: string } {
   if (state.status !== 'IN_PROGRESS' || !state.currentTurn) {
     return { allowed: false, reason: 'DRAFT_FINISHED', message: 'Драфт уже завершён.' };
+  }
+  if (isRoundIntroActive(state, nowMs)) {
+    return {
+      allowed: false,
+      reason: 'ROUND_INTRO_ACTIVE',
+      message: 'Ящик Пандоры откроется после начала раунда.',
+    };
   }
   if (state.isPaused) {
     return { allowed: false, reason: 'DRAFT_PAUSED', message: 'Драфт на паузе.' };
@@ -1568,6 +1626,7 @@ function commitPickIntoSlot(
   state: DraftState,
   card: DraftCard,
   slotId: string,
+  nowMs: number,
 ): DraftActionResult {
   const side = state.currentTurn!.side;
   const access = resolvePickAccess(state)!;
@@ -1628,10 +1687,21 @@ function commitPickIntoSlot(
     access.actingSide,
   );
 
+  const isRoundTransition =
+    cursor.status === 'IN_PROGRESS' && cursor.currentRoundIndex !== state.currentRoundIndex;
+  const introMs = isRoundTransition ? resolveRoundIntroDurationMs(state.settings) : 0;
+  const nextRoundIntroUntil =
+    cursor.status === 'FINISHED'
+      ? null
+      : isRoundTransition && introMs > 0
+        ? nowMs + introMs
+        : null;
+
   const baseNextState: DraftState = {
     ...state,
-    updatedAt: new Date().toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
     status: cursor.status,
+    roundIntroUntil: nextRoundIntroUntil,
     rounds: updatedRounds,
     currentRoundIndex: cursor.currentRoundIndex,
     currentStepIndex: cursor.currentStepIndex,
@@ -1663,7 +1733,21 @@ export function applyDraftAction(
 ): DraftActionResult {
   const now = nowMs ?? Date.now();
   let current = state;
-  if (nowMs !== undefined && !state.isPaused && state.currentTurn && state.status === 'IN_PROGRESS') {
+  if (typeof state.roundIntroUntil === 'number' && now >= state.roundIntroUntil) {
+    // Синхронное интро завершилось: снимаем заглушку без списания паузы интро с таймера игрока
+    current = {
+      ...state,
+      roundIntroUntil: null,
+      clockAtMs:
+        state.status === 'IN_PROGRESS' && !state.isPaused && state.currentTurn ? now : null,
+    };
+  } else if (
+    nowMs !== undefined &&
+    !state.isPaused &&
+    state.currentTurn &&
+    state.status === 'IN_PROGRESS' &&
+    !isRoundIntroActive(state, now)
+  ) {
     const elapsed = Math.max(0, now - (state.clockAtMs ?? now));
     current = reduceDraftAction(state, { type: 'TICK_TIMER', deltaMs: elapsed }, { isHost: true }, now).state;
   }
@@ -1682,9 +1766,13 @@ export function applyDraftAction(
       ? (next.isPaused ? 'Хост поставил драфт на паузу' : 'Хост возобновил драфт')
       : null;
   if (next === state && !notice) return result;
+  const nextIntroActive = isRoundIntroActive(next, now);
   return { ...result, state: {
     ...next,
-    clockAtMs: next.status !== 'IN_PROGRESS' || next.isPaused || !next.currentTurn ? null : now,
+    clockAtMs:
+      next.status !== 'IN_PROGRESS' || next.isPaused || !next.currentTurn || nextIntroActive
+        ? null
+        : now,
     canUndo: next.history.length > 0,
     canRedo: next.future.length > 0,
     lastActionLabel: label,
@@ -1871,6 +1959,9 @@ function reduceDraftAction(
         `Старт Раунда 1 по схеме ${winningFormation.name}`,
       );
 
+      const introMs = currentTurn ? resolveRoundIntroDurationMs(nextSettings) : 0;
+      const roundIntroUntil = introMs > 0 ? nowMs + introMs : null;
+
       return {
         ok: true,
         state: {
@@ -1878,6 +1969,7 @@ function reduceDraftAction(
           updatedAt: new Date(nowMs).toISOString(),
           status: currentTurn ? 'IN_PROGRESS' : 'FINISHED',
           isPaused: false,
+          roundIntroUntil,
           settings: nextSettings,
           formation: winningFormation,
           rounds,
@@ -1938,6 +2030,9 @@ function reduceDraftAction(
         return fail(state, 'UNAUTHORIZED_ACTION', 'Таймер обновляется только на стороне хоста.');
       }
       if (state.status !== 'IN_PROGRESS' || state.isPaused || !state.currentTurn) {
+        return { ok: true, state };
+      }
+      if (isRoundIntroActive(state, nowMs)) {
         return { ok: true, state };
       }
       if (resolvePickAccess(state)?.forcedOpponentPickReason) return { ok: true, state };
@@ -2015,6 +2110,7 @@ function reduceDraftAction(
           usedPandoraCardIds: [...previousSnapshot.usedPandoraCardIds],
           actionLog: [...previousSnapshot.actionLog],
           pendingSlotSelection: null,
+          roundIntroUntil: null,
           updatedAt: new Date(nowMs).toISOString(),
           history: nextHistory,
           future: [...state.future, currentSnapshot],
@@ -2068,6 +2164,7 @@ function reduceDraftAction(
           usedPandoraCardIds: [...nextSnapshot.usedPandoraCardIds],
           actionLog: [...nextSnapshot.actionLog],
           pendingSlotSelection: null,
+          roundIntroUntil: null,
           updatedAt: new Date(nowMs).toISOString(),
           history: [...state.history, currentSnapshot].slice(-25),
           future: nextFuture,
@@ -2076,7 +2173,7 @@ function reduceDraftAction(
     }
 
     case 'BAN_CARD': {
-      const auth = canActorPerformTurnAction(state, actor);
+      const auth = canActorPerformTurnAction(state, actor, nowMs);
       if (!auth.allowed) {
         return fail(state, auth.reason!, auth.message!);
       }
@@ -2121,12 +2218,23 @@ function reduceDraftAction(
         turn.side,
       );
 
+      const isRoundTransition =
+        cursor.status === 'IN_PROGRESS' && cursor.currentRoundIndex !== state.currentRoundIndex;
+      const introMs = isRoundTransition ? resolveRoundIntroDurationMs(state.settings) : 0;
+      const nextRoundIntroUntil =
+        cursor.status === 'FINISHED'
+          ? null
+          : isRoundTransition && introMs > 0
+            ? nowMs + introMs
+            : null;
+
       return {
         ok: true,
         state: activateTimeoutDebuffIfNeeded({
           ...state,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
           status: cursor.status,
+          roundIntroUntil: nextRoundIntroUntil,
           rounds: updatedRounds,
           currentRoundIndex: cursor.currentRoundIndex,
           currentStepIndex: cursor.currentStepIndex,
@@ -2141,7 +2249,7 @@ function reduceDraftAction(
     }
 
     case 'PICK_CARD': {
-      const auth = canActorPerformTurnAction(state, actor);
+      const auth = canActorPerformTurnAction(state, actor, nowMs);
       if (!auth.allowed) {
         return fail(state, auth.reason!, auth.message!);
       }
@@ -2153,7 +2261,7 @@ function reduceDraftAction(
         );
       }
 
-      const pickability = getCardPickability(state, action.cardId);
+      const pickability = getCardPickability(state, action.cardId, undefined, nowMs);
       if (!pickability.allowed) {
         return fail(state, pickability.reason!, pickability.message!);
       }
@@ -2172,11 +2280,11 @@ function reduceDraftAction(
             `Слот ${action.slotId} недоступен для карточки ${card.name} в этом раунде.`,
           );
         }
-        return commitPickIntoSlot(state, card, chosenSlot.slotId);
+        return commitPickIntoSlot(state, card, chosenSlot.slotId, nowMs);
       }
 
       if (representativeSlotIds.length === 1) {
-        return commitPickIntoSlot(state, card, representativeSlotIds[0]!);
+        return commitPickIntoSlot(state, card, representativeSlotIds[0]!, nowMs);
       }
 
       return {
@@ -2184,7 +2292,7 @@ function reduceDraftAction(
         awaitingSlotSelection: true,
         state: {
           ...state,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
           pendingSlotSelection: {
             side: state.currentTurn!.side,
             cardId: card.id,
@@ -2196,7 +2304,7 @@ function reduceDraftAction(
     }
 
     case 'SELECT_SLOT': {
-      const auth = canActorPerformTurnAction(state, actor);
+      const auth = canActorPerformTurnAction(state, actor, nowMs);
       if (!auth.allowed) {
         return fail(state, auth.reason!, auth.message!);
       }
@@ -2205,7 +2313,7 @@ function reduceDraftAction(
       }
 
       const pending = state.pendingSlotSelection;
-      const pickability = getCardPickability(state, pending.cardId);
+      const pickability = getCardPickability(state, pending.cardId, undefined, nowMs);
       if (!pickability.allowed) {
         return fail(state, pickability.reason!, pickability.message!);
       }
@@ -2221,11 +2329,11 @@ function reduceDraftAction(
 
       const round = state.rounds[state.currentRoundIndex]!;
       const card = round.cards.find((c) => c.id === pending.cardId)!;
-      return commitPickIntoSlot(state, card, chosenSlot.slotId);
+      return commitPickIntoSlot(state, card, chosenSlot.slotId, nowMs);
     }
 
     case 'CANCEL_SLOT_SELECTION': {
-      const auth = canActorPerformTurnAction(state, actor);
+      const auth = canActorPerformTurnAction(state, actor, nowMs);
       if (!auth.allowed) {
         return fail(state, auth.reason!, auth.message!);
       }
@@ -2352,12 +2460,12 @@ function reduceDraftAction(
     }
 
     case 'OPEN_PANDORA': {
-      const auth = canActorPerformTurnAction(state, actor);
+      const auth = canActorPerformTurnAction(state, actor, nowMs);
       if (!auth.allowed) {
         return fail(state, auth.reason!, auth.message!);
       }
       const side = state.currentTurn!.side;
-      const check = canOpenPandora(state, side);
+      const check = canOpenPandora(state, side, nowMs);
       if (!check.allowed) {
         return fail(state, check.reason!, check.message!);
       }

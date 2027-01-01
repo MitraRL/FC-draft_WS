@@ -53,6 +53,7 @@ function buildPickStateForRed(remainingEmptySlots: number, budget: number): Draf
       appMode: 'ONLINE',
       initialControlMode: 'PLAYERS',
       startingBudget: 100,
+      roundIntroMs: 0,
     },
     pack,
     seed: 2027,

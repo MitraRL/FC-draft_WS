@@ -269,6 +269,7 @@ describe('Двусторонний HTTPS-транспорт (draft_rooms / draft
         initialControlMode: 'PLAYERS',
         redName: 'МИТРА',
         blueName: 'фав',
+        roundIntroMs: 0,
       },
       pack,
       seed: 2027,
@@ -609,6 +610,7 @@ describe('Двусторонний HTTPS-транспорт (draft_rooms / draft
       initialControlMode: 'PLAYERS' as const,
       redName: 'Host',
       blueName: 'Guest',
+      roundIntroMs: 0,
     };
     const participants = [
       { role: 'HOST' as const, name: 'Host', side: 'RED' as const, ready: true, connected: true },

@@ -48,7 +48,7 @@ it.each(['RED', 'BLUE'] as const)('облачное лобби, вето, отк
   bus.listeners.clear();
   const guestSide: PlayerSide = hostSide === 'RED' ? 'BLUE' : 'RED';
   const settings = { ...DEFAULT_DRAFT_SETTINGS, appMode: 'ONLINE' as const, initialControlMode: 'PLAYERS' as const,
-    formationSelectionMode: 'veto' as const, formationVetoPoolSize: 5, formationVetoFirstBan: hostSide };
+    formationSelectionMode: 'veto' as const, formationVetoPoolSize: 5, formationVetoFirstBan: hostSide, roundIntroMs: 0 };
   const participants = [
     { role: 'HOST' as const, name: 'Host', side: hostSide, ready: false, connected: true },
     { role: 'GUEST' as const, name: 'Guest', side: guestSide, ready: false, connected: false },

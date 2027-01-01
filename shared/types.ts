@@ -871,6 +871,8 @@ export interface DraftSettings {
   initialTimerSeconds: number;
   /** Режим дебаффа при истечении таймера хода (00:00) */
   timeoutDebuffMode?: TimeoutDebuffMode;
+  /** Длительность синхронного интро-экрана перед 1-м раундом и между раундами в мс (по умолчанию 6500) */
+  roundIntroMs?: number;
   /** @deprecated Авто-тренер удалён — химия считается строго по 11 игрокам на поле */
   useOptimalManager?: boolean;
   /** Кто делает первый ход в 1-м раунде */
@@ -961,6 +963,8 @@ export interface DraftState extends DraftStateSnapshot {
   isPaused: boolean;
   /** Момент последнего списания. На паузе остаток хранится в timeRemainingMs. */
   clockAtMs?: number | null;
+  /** Unix-таймстемп (мс) окончания синхронного интро-экрана раунда (таймер на паузе, доска заблокирована) */
+  roundIntroUntil?: number | null;
   canUndo?: boolean;
   canRedo?: boolean;
   lastActionLabel?: string;
@@ -1010,6 +1014,7 @@ export type DraftAction =
 export type DraftErrorCode =
   | 'DRAFT_FINISHED'
   | 'DRAFT_PAUSED'
+  | 'ROUND_INTRO_ACTIVE'
   | 'UNAUTHORIZED_ACTION'
   | 'WRONG_TURN_SIDE'
   | 'WRONG_TURN_PHASE'

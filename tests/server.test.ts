@@ -140,6 +140,7 @@ describe('DraftRoomServer — Express + Socket.IO, PIN-защита, переп�
       formationId: '4-2-1-3',
       controlMode: 'PLAYERS',
       port: 0,
+      settings: { roundIntroMs: 0 },
     });
 
     expect(started.port).toBeGreaterThan(0);
@@ -339,6 +340,7 @@ describe('DraftRoomServer — Express + Socket.IO, PIN-защита, переп�
       controlMode: 'PLAYERS',
       port: 0,
       customPack: fullPack,
+      settings: { roundIntroMs: 0 },
     });
 
     expect(started.spectatorCode).toMatch(/^[A-Z0-9]{8}$/);

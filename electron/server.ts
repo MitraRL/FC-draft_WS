@@ -16,6 +16,7 @@ import {
   resolvePickAccess,
   createInitialDraftState,
   getOppositeSide,
+  isRoundIntroActive,
   normalizeDraftFormationSettings,
 } from '../shared/engine/draftEngine';
 import { FORMATIONS } from '../shared/formations';
@@ -134,7 +135,8 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
       : Math.max(0, Math.min(draft.currentRoundIndex, draft.rounds.length - 1));
 
   const now = Date.now();
-  const frozen = Boolean(resolvePickAccess(draft)?.forcedOpponentPickReason);
+  const introActive = isRoundIntroActive(draft, now);
+  const frozen = Boolean(resolvePickAccess(draft)?.forcedOpponentPickReason) || introActive;
   const calcRem = (side: PlayerSide): number => {
     const base = Math.max(0, Math.round(draft.players[side].timeRemainingMs));
     if (
@@ -160,6 +162,7 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
 
   return {
     ...draft,
+    roundIntroUntil: introActive ? (draft.roundIntroUntil ?? null) : null,
     rounds: isVeto
       ? []
       : draft.rounds.map((round, idx) => ({
@@ -183,9 +186,9 @@ export function compactDraftForNetwork(draft: DraftState, isSpectator: boolean):
     canRedo: isSpectator ? false : (draft.canRedo ?? draft.future.length > 0),
     lastActionLabel: isSpectator ? undefined : draft.lastActionLabel,
     remotePandoraAvailable:
-      isSpectator || isVeto
+      isSpectator || isVeto || introActive
         ? false
-        : Boolean(draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed),
+        : Boolean(draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side, now).allowed),
   };
 }
 
@@ -333,6 +336,7 @@ export class DraftRoomServer {
   private readonly publicTunnel: PublicTunnel;
   private tunnelGeneration = 0;
   private timerInterval: NodeJS.Timeout | null = null;
+  private introEndTimer: NodeJS.Timeout | null = null;
 
   private hostToken = '';
   private spectatorCode = '';
@@ -787,6 +791,7 @@ export class DraftRoomServer {
   }
 
   private broadcastSnapshot(): void {
+    this.scheduleIntroEndIfNeeded();
     this.stateVersion += 1;
     this.spectatorSnapshotCache = null;
     if (!this.io || !this.lobbyState) {
@@ -804,6 +809,35 @@ export class DraftRoomServer {
     }
   }
 
+  private scheduleIntroEndIfNeeded(): void {
+    if (this.introEndTimer) {
+      clearTimeout(this.introEndTimer);
+      this.introEndTimer = null;
+    }
+    const draft = this.draftState;
+    if (!draft || !isRoundIntroActive(draft, Date.now())) {
+      return;
+    }
+    const delayMs = Math.max(15, draft.roundIntroUntil! - Date.now() + 20);
+    this.introEndTimer = setTimeout(() => {
+      this.introEndTimer = null;
+      if (!this.lobbyState || this.lobbyState.phase !== 'DRAFTING' || !this.draftState) {
+        return;
+      }
+      if (!this.draftState.roundIntroUntil) return;
+      const result = applyDraftAction(
+        this.draftState,
+        { type: 'TICK_TIMER', deltaMs: 0 },
+        { isHost: true },
+        Date.now(),
+      );
+      if (result.ok && result.state !== this.draftState) {
+        this.draftState = result.state;
+        this.broadcastSnapshot();
+      }
+    }, delayMs);
+  }
+
   private startTimerLoop(): void {
     this.stopTimerLoop();
     let tickCount = 0;
@@ -817,6 +851,7 @@ export class DraftRoomServer {
       const prevSide = this.draftState.currentTurn?.side;
       const prevRemaining = prevSide ? this.draftState.players[prevSide].timeRemainingMs : 0;
       const prevDebuff = this.draftState.timeoutDebuff ?? null;
+      const prevIntroUntil = this.draftState.roundIntroUntil ?? null;
       const result = applyDraftAction(
         this.draftState,
         { type: 'TICK_TIMER', deltaMs: 0 },
@@ -824,6 +859,11 @@ export class DraftRoomServer {
       );
       if (result.ok && result.state !== this.draftState) {
         this.draftState = result.state;
+        const introJustEnded = Boolean(prevIntroUntil) && !result.state.roundIntroUntil;
+        if (introJustEnded) {
+          this.broadcastSnapshot();
+          return;
+        }
         tickCount += 1;
         const { id, players, currentTurn } = result.state;
         const nowRemaining = currentTurn ? players[currentTurn.side].timeRemainingMs : 0;
@@ -849,6 +889,10 @@ export class DraftRoomServer {
   }
 
   private stopTimerLoop(): void {
+    if (this.introEndTimer) {
+      clearTimeout(this.introEndTimer);
+      this.introEndTimer = null;
+    }
     if (this.timerInterval) {
       clearInterval(this.timerInterval);
       this.timerInterval = null;

@@ -14,7 +14,7 @@ function lastRound(): DraftState {
   const pack = generateDraftPack('3-5-2', { seed: 777 }, cards);
   let state = createInitialDraftState({
     settings: { formationId: '3-5-2', appMode: 'ONLINE', initialControlMode: 'PLAYERS',
-      firstTurnSide: 'RED', roundStarterRule: 'ALTERNATE', startingBudget: 100 },
+      firstTurnSide: 'RED', roundStarterRule: 'ALTERNATE', startingBudget: 100, roundIntroMs: 0 },
     pack, seed: 777,
   });
   while (state.currentRoundIndex < 3 || state.currentStepIndex < 9) {

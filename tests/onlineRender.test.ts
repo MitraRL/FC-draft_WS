@@ -196,7 +196,7 @@ it.skipIf(process.platform !== 'win32')('Chromium: ограниченное чи
         }
         function measurePick() {
           const pack = generateDraftPack('3-5-2', { seed: 777 }, window.cards);
-          const state = createInitialDraftState({ settings: { ...settings, formationId: '3-5-2', formationSelectionMode: 'fixed' }, pack, seed: 777 });
+          const state = createInitialDraftState({ settings: { ...settings, formationId: '3-5-2', formationSelectionMode: 'fixed', roundIntroMs: 0 }, pack, seed: 777 });
           const round = state.rounds[3];
           state.currentRoundIndex = 3;
           state.currentStepIndex = 9;

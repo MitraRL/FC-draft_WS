@@ -145,6 +145,7 @@ describe('Выбор тактической схемы (4-2-3-1, 4-4-2, 3-5-2, 4
           formationId: target,
           appMode: 'ONLINE',
           initialControlMode: 'PLAYERS',
+          roundIntroMs: 0,
         },
         sourceCards: realCards,
         seed: 5555,

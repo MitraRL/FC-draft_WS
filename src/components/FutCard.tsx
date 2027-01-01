@@ -8,7 +8,6 @@ import {
   buildFutwizLeagueLogoUrl,
   buildFutwizNationFlagUrl,
   estimateFaceStats,
-  resolveCardShellId,
   resolveKnownClubId,
   resolveKnownNationId,
 } from '@shared/tierEngine';
@@ -18,8 +17,10 @@ import {
   forgetResolvedUrl,
   rememberResolvedPortrait,
   rememberResolvedUrl,
+  resolveCardShellCandidates,
   resolveEmblemCandidateUrls,
   resolvePortraitCandidateList,
+  resolvePublicAssetUrl,
   type PortraitCandidate,
 } from '../utils/imageResolver';
 import type {
@@ -405,16 +406,6 @@ function isNumericAssetId(val: string | number | undefined): string | undefined 
   return /^\d{1,12}$/.test(s) && Number(s) > 0 ? s : undefined;
 }
 
-/** Строит путь к локальному ассету public/ с учётом Vite BASE_URL (работает и на GitHub Pages /FC-draft_WS/) */
-function resolvePublicAssetUrl(relativePath: string): string {
-  const clean = relativePath.replace(/^\/+/, '');
-  const base = (import.meta as ImportMeta & { env?: { BASE_URL?: string } }).env?.BASE_URL || './';
-  if (base !== '/' && base !== './' && base !== '.') {
-    return `${base.replace(/\/?$/, '/')}${clean}`;
-  }
-  return `./${clean}`;
-}
-
 function resolveMaskUrl(assetPath: string): string {
   if (typeof document !== 'undefined' && document.baseURI) {
     try {
@@ -757,20 +748,11 @@ export const FutCard = memo(function FutCard({
   onCardMouseEnter,
   onCardMouseLeave,
 }: FutCardProps) {
-  const shellId = resolveCardShellId(card);
+  const { shellId, cacheKey: shellCacheKey, candidates: shellCandidates } = useMemo(
+    () => resolveCardShellCandidates(card),
+    [card],
+  );
   const shellConfig = SHELL_CONFIGS[shellId] ?? SHELL_CONFIGS.gold_rare;
-  const shellCandidates = useMemo(() => {
-    const list: string[] = [];
-    const pushUnique = (relPath: string) => {
-      const url = resolvePublicAssetUrl(relPath);
-      if (!list.includes(url)) list.push(url);
-    };
-    if (card.rarityId !== undefined) {
-      pushUnique(`shells/rarity-${card.rarityId}.webp`);
-    }
-    pushUnique(`shells/${shellId}.webp`);
-    return list;
-  }, [card.rarityId, shellId]);
   const genericShellSrc = shellCandidates[shellCandidates.length - 1] ?? resolvePublicAssetUrl(`shells/${shellId}.webp`);
   const [shellIndex, setShellIndex] = useState(0);
   const shellKey = `${card.rarityId ?? ''}|${shellId}`;
@@ -1008,7 +990,14 @@ export const FutCard = memo(function FutCard({
                 draggable={false}
                 referrerPolicy="no-referrer"
                 fetchPriority={isBoard || isDetail ? 'high' : undefined}
-                onError={() => setShellIndex((idx) => idx + 1)}
+                onLoad={() => {
+                  rememberResolvedUrl(shellCacheKey, activeShellSrc);
+                }}
+                onError={() => {
+                  const failedIdx = shellIndex;
+                  forgetResolvedUrl(shellCacheKey, activeShellSrc);
+                  setShellIndex((idx) => (idx === failedIdx ? idx + 1 : idx));
+                }}
               />
             ) : (
               <div className="fc-card__shield-fallback" aria-hidden="true" />

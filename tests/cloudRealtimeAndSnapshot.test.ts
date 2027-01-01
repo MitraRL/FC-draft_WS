@@ -37,6 +37,7 @@ describe('buildPublicDraftSnapshot — компактный публичный �
         initialControlMode: 'PLAYERS',
         redName: 'HostRed',
         blueName: 'GuestBlue',
+        roundIntroMs: 0,
       },
       pack: fullPack,
       seed: 2027,

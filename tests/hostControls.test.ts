@@ -5,7 +5,7 @@ import type { DraftAction, DraftState } from '../shared/types';
 const host = { isHost: true };
 const start = () => createInitialDraftState({
   seed: 53, now: new Date(1000).toISOString(),
-  settings: { initialControlMode: 'HOST_ONLY', initialTimerSeconds: 60, startingBudget: 200 },
+  settings: { initialControlMode: 'HOST_ONLY', initialTimerSeconds: 60, startingBudget: 200, roundIntroMs: 0 },
 });
 
 function act(state: DraftState, action: DraftAction, now?: number) {

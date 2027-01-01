@@ -50,6 +50,7 @@ describe('SettingsStudio & Гандикапы / Индивидуальные с�
         initialTimerSeconds: 1,
         lockPandoraOnTimeout: false,
         initialControlMode: 'HOST_ONLY',
+        roundIntroMs: 0,
       },
       seed: 902,
     });

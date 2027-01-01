@@ -32,6 +32,7 @@ import {
   createInitialDraftState,
   getEffectiveTurnChooserSide,
   getOppositeSide,
+  isRoundIntroActive,
   normalizeDraftFormationSettings,
 } from '@shared/engine/draftEngine';
 import { FORMATIONS } from '@shared/formations';
@@ -570,27 +571,43 @@ export function useDraftSession(
 
   /** Применяет авторитарный снимок комнаты (для Socket.IO или гидрированного облачного снапшота) */
   const applyRoomSnapshot = useCallback((snapshot: RoomSnapshot) => {
-    clockOffsetRef.current = snapshot.serverTime - Date.now();
+    const localNow = Date.now();
+    clockOffsetRef.current = snapshot.serverTime - localNow;
+    let normalizedDraft = snapshot.draft;
     if (
-      snapshot.draft &&
-      snapshot.draft.status === 'IN_PROGRESS' &&
-      !snapshot.draft.isPaused &&
-      snapshot.draft.currentTurn
+      normalizedDraft &&
+      snapshot.lobby.transportMode !== 'CLOUD' &&
+      typeof normalizedDraft.roundIntroUntil === 'number' &&
+      Number.isFinite(snapshot.serverTime)
     ) {
-      const activeSide = snapshot.draft.currentTurn.side;
+      const remMs = Math.max(0, Math.round(normalizedDraft.roundIntroUntil - snapshot.serverTime));
+      normalizedDraft = {
+        ...normalizedDraft,
+        roundIntroUntil: remMs > 0 ? localNow + remMs : null,
+      };
+    }
+
+    if (
+      normalizedDraft &&
+      normalizedDraft.status === 'IN_PROGRESS' &&
+      !normalizedDraft.isPaused &&
+      !isRoundIntroActive(normalizedDraft, localNow) &&
+      normalizedDraft.currentTurn
+    ) {
+      const activeSide = normalizedDraft.currentTurn.side;
       snapshotClockAnchorRef.current = {
         monoAtMs: monotonicNow(),
         side: activeSide,
-        remainingMs: Math.max(0, Math.round(snapshot.draft.players[activeSide].timeRemainingMs)),
+        remainingMs: Math.max(0, Math.round(normalizedDraft.players[activeSide].timeRemainingMs)),
       };
     } else {
       snapshotClockAnchorRef.current = null;
     }
     setLobby(snapshot.lobby);
     lobbyRef.current = snapshot.lobby;
-    setDraft(snapshot.draft);
-    draftRef.current = snapshot.draft;
-    setPhase(snapshot.draft ? 'DRAFTING' : snapshot.lobby.phase);
+    setDraft(normalizedDraft);
+    draftRef.current = normalizedDraft;
+    setPhase(normalizedDraft ? 'DRAFTING' : snapshot.lobby.phase);
 
     const currentIdentity = identityRef.current;
     if (currentIdentity && currentIdentity.role !== 'SPECTATOR') {
@@ -1338,6 +1355,7 @@ export function useDraftSession(
         const prevSide = current.currentTurn?.side;
         const prevRem = prevSide ? current.players[prevSide].timeRemainingMs : 0;
         const prevDebuff = current.timeoutDebuff ?? null;
+        const prevIntroUntil = current.roundIntroUntil ?? null;
         const res = applyDraftAction(
           current,
           { type: 'TICK_TIMER', deltaMs: 0 },
@@ -1349,8 +1367,9 @@ export function useDraftSession(
           setDraft(res.state);
           const nextRem = prevSide ? res.state.players[prevSide].timeRemainingMs : 0;
           const debuffTriggered = !prevDebuff && Boolean(res.state.timeoutDebuff);
-          // При наступлении 00:00 или срабатывании дебаффа сразу шлём снапшот, иначе тикает локально + 10с heartbeat
-          if (debuffTriggered || (prevRem > 0 && nextRem === 0)) {
+          const introJustEnded = Boolean(prevIntroUntil) && !res.state.roundIntroUntil;
+          // При завершении интро, наступлении 00:00 или срабатывании дебаффа сразу шлём снапшот
+          if (introJustEnded || debuffTriggered || (prevRem > 0 && nextRem === 0)) {
             commitCloudHostUpdate(true, true);
           }
         }
@@ -1374,6 +1393,56 @@ export function useDraftSession(
     return () => window.clearInterval(timer);
   }, [appMode, commitCloudHostUpdate, identity?.isHost, phase]);
 
+  // Точный таймер завершения 6.5с интро-заглушки на стороне хоста (мгновенное снятие шторки + синхронный старт таймера у всех)
+  useEffect(() => {
+    const isLocalMode = appMode === 'LOCAL' && phase === 'DRAFTING';
+    const isCloudHostDrafting =
+      appMode === 'ONLINE' &&
+      phase === 'DRAFTING' &&
+      Boolean(cloudHostRef.current) &&
+      Boolean(identity?.isHost);
+
+    if (!isLocalMode && !isCloudHostDrafting) {
+      return;
+    }
+    if (!draft || draft.status !== 'IN_PROGRESS' || typeof draft.roundIntroUntil !== 'number') {
+      return;
+    }
+
+    const delayMs = Math.max(0, draft.roundIntroUntil - Date.now() + 20);
+    const timer = window.setTimeout(() => {
+      const now = Date.now();
+      if (cloudHostRef.current) {
+        const runtime = cloudHostRef.current;
+        const current = runtime.draftState;
+        if (!current || !current.roundIntroUntil) return;
+        const res = applyDraftAction(
+          current,
+          { type: 'TICK_TIMER', deltaMs: 0 },
+          { isHost: true },
+          now,
+        );
+        if (res.ok && res.state !== current) {
+          runtime.draftState = res.state;
+          commitCloudHostUpdate(true, true);
+        }
+        return;
+      }
+      setDraft((prev) => {
+        if (!prev || !prev.roundIntroUntil) return prev;
+        const res = applyDraftAction(
+          prev,
+          { type: 'TICK_TIMER', deltaMs: 0 },
+          { isHost: true },
+          now,
+        );
+        return res.ok ? res.state : prev;
+      });
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [appMode, commitCloudHostUpdate, draft?.id, draft?.roundIntroUntil, draft?.status, identity?.isHost, phase]);
+
   // Плавный локальный обратный отсчёт на удалённых клиентах (гость и наблюдатель) строго по монотонным часам (не зависит от сдвига системных часов между ПК)
   useEffect(() => {
     if (
@@ -1392,6 +1461,7 @@ export function useDraftSession(
           !prev ||
           prev.status !== 'IN_PROGRESS' ||
           prev.isPaused ||
+          isRoundIntroActive(prev, Date.now()) ||
           !prev.currentTurn ||
           prev.currentTurn.side !== anchor.side ||
           prev.turnEndsAt === null
@@ -2542,6 +2612,9 @@ export function useDraftSession(
       return identity?.side === veto.currentTurnSide;
     }
     if (draft.status !== 'IN_PROGRESS' || !draft.currentTurn) {
+      return false;
+    }
+    if (isRoundIntroActive(draft, Date.now())) {
       return false;
     }
     if (appMode === 'LOCAL') {

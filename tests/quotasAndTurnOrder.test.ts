@@ -470,6 +470,7 @@ describe('Новая система пиков и банов (turnOrder) для 
         startingBudget: 100,
         firstTurnSide: 'RED',
         initialControlMode: 'PLAYERS',
+        roundIntroMs: 0,
       },
       sourceCards: realCards,
       seed: 35214,

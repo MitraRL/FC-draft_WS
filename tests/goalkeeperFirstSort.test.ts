@@ -127,7 +127,7 @@ describe('Сортировка линии пика: вратари (GK / ВРТ)
       cards: [...round1.cards].reverse(),
     };
     const hostState = createInitialDraftState({
-      settings: { formationId: '4-2-1-3', appMode: 'ONLINE', initialControlMode: 'PLAYERS' },
+      settings: { formationId: '4-2-1-3', appMode: 'ONLINE', initialControlMode: 'PLAYERS', roundIntroMs: 0 },
       pack: { ...pack, rounds: [unsortedRound1, ...pack.rounds.slice(1)] },
       seed: 31415,
     });

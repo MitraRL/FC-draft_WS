@@ -73,6 +73,7 @@ describe('draftEngine — права доступа PLAYERS / HOST_ONLY и пе�
         formationId: '4-2-1-3',
         initialControlMode: 'PLAYERS',
         firstTurnSide: 'RED',
+        roundIntroMs: 0,
       },
       seed: 101,
     });
@@ -196,6 +197,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
         pandoraCost: 7, // 15 - 7 = 8 < 11 -> Пандора заблокирована анти-софтлоком!
         // A=BLUE, B=RED -> по новому turnOrder после 4 банов первым пикает B (RED)
         firstTurnSide: 'BLUE',
+        roundIntroMs: 0,
       },
       seed: 202,
     });
@@ -337,6 +339,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
         pandoraCost: 7,
         pandoraGoodChance: 1,
         initialControlMode: 'HOST_ONLY',
+        roundIntroMs: 0,
       },
       pack: customPack,
       seed: 303,
@@ -426,6 +429,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
         initialTimerSeconds: 5,
         // A=BLUE, B=RED -> по новому turnOrder после 4 банов шаг 5 = B:PICK (RED), шаг 6 = A:PICK (BLUE)
         firstTurnSide: 'BLUE',
+        roundIntroMs: 0,
       },
       seed: 404,
     });
@@ -530,6 +534,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       settings: {
         formationId: '4-2-1-3',
         initialControlMode: 'HOST_ONLY',
+        roundIntroMs: 0,
       },
       pack: customPack,
       seed: 505,
@@ -617,6 +622,7 @@ describe('draftEngine — анти-софтлок бюджета, дублика
       settings: {
         formationId: '4-2-1-3',
         initialControlMode: 'HOST_ONLY',
+        roundIntroMs: 0,
       },
       seed: 606,
     });

@@ -81,6 +81,7 @@ function buildFinishedDraft(
       redName: 'Красный',
       blueName: 'Синий',
       startingBudget: 120,
+      roundIntroMs: 0,
     },
   });
 

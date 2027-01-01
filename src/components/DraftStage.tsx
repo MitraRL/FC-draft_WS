@@ -35,9 +35,12 @@ import {
 import { previewCardImpact } from '@shared/engine/chemistryEngine';
 import { getEffectiveMinPaceForRound } from '@shared/engine/paceFilter';
 import {
+  ROUND_INTRO_MS,
   canOpenPandora,
   getCardPickability,
+  isRoundIntroActive,
   resolvePickAccess,
+  resolveRoundIntroDurationMs,
   getMaxAllowedPickCost,
   getPlayerAllCards,
   getRemainingEmptySlotsCount,
@@ -59,8 +62,14 @@ import type { DraftSessionController } from '../hooks/useDraftSession';
 import { loadObsWebcamsFlag, saveObsWebcamsFlag } from '../utils/obsWebcams';
 import { CardHoverTooltip } from './CardHoverTooltip';
 import { EventTape } from './EventTape';
-import { FutCard, getPositionLabel, resolveCardEmblemUrls, type FutCardVisualState } from './FutCard';
-import { preloadRoundCardEmblems } from '../utils/imageResolver';
+import {
+  FutCard,
+  getPositionLabel,
+  resolveCardEmblemUrls,
+  resolveCardImageUrl,
+  type FutCardVisualState,
+} from './FutCard';
+import { preloadRoundAssets, type RoundPreloadProgress } from '../utils/imageResolver';
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
 import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
@@ -92,6 +101,34 @@ function formatRoundPositions(positions: readonly Position[]): string {
   return Array.from(counts.entries())
     .map(([pos, count]) => (count > 1 ? `${count} ${pos}` : pos))
     .join(' + ');
+}
+
+/** Список уникальных позиций раунда на русском для интро-заглушки ('ВРТ', 'ЦЗ', ...) */
+function formatRoundPositionChipsRu(positions: readonly Position[]): string[] {
+  const seen = new Set<Position>();
+  const labels: string[] = [];
+  for (const pos of positions) {
+    if (seen.has(pos)) continue;
+    seen.add(pos);
+    labels.push(getPositionLabel(pos));
+  }
+  return labels;
+}
+
+interface RoundIntroOverlayData {
+  visible: boolean;
+  fading: boolean;
+  roundNumber: number;
+  totalRounds: number;
+  roundTitle: string;
+  positionChipsRu: string[];
+  firstSide: PlayerSide;
+  firstPlayerName: string;
+  firstActionLabel: string;
+  secondsLeft: number;
+  remainingMs: number;
+  totalMs: number;
+  preload: RoundPreloadProgress;
 }
 
 const EMPTY_LINKS_MAP: ReadonlyMap<string, ChemLinkType[]> = new Map();
@@ -234,6 +271,7 @@ interface DraftBoardShowcaseProps {
   activeOnlyCostOneCap: number | null;
   activePickBudgetCap: number | null;
   isWatchSpectator: boolean;
+  roundIntro: RoundIntroOverlayData | null;
   onCardClick: (card: DraftCard) => void;
   onCardMouseEnter: (card: DraftCard, event: ReactMouseEvent<HTMLElement>) => void;
   onCardMouseLeave: (cardId: string) => void;
@@ -249,13 +287,38 @@ const DraftBoardShowcase = memo(function DraftBoardShowcase({
   activeOnlyCostOneCap,
   activePickBudgetCap,
   isWatchSpectator,
+  roundIntro,
   onCardClick,
   onCardMouseEnter,
   onCardMouseLeave,
 }: DraftBoardShowcaseProps) {
+  const introCoversBoard = Boolean(roundIntro?.visible);
+  const introRingCircumference = 2 * Math.PI * 52;
+  const introTimeRatio =
+    roundIntro && roundIntro.totalMs > 0
+      ? Math.max(0, Math.min(1, roundIntro.remainingMs / roundIntro.totalMs))
+      : 0;
+  const introPreloadPct =
+    roundIntro && roundIntro.preload.cardsTotal > 0
+      ? Math.min(
+          100,
+          roundIntro.preload.done
+            ? 100
+            : Math.round(
+                (roundIntro.preload.total > 0
+                  ? roundIntro.preload.loaded / roundIntro.preload.total
+                  : roundIntro.preload.cardsReady / roundIntro.preload.cardsTotal) * 100,
+              ),
+        )
+      : 100;
+  const isPandoraRound = Boolean(roundIntro && /пандор/i.test(roundIntro.roundTitle));
+
   return (
     <section className="draft-board-panel rounded-2xl border border-white/[0.08] bg-[#0c1222]/[0.92]">
-      <div className="draft-board-rows">
+      <div
+        className={`draft-board-rows ${introCoversBoard ? 'draft-board-rows--intro-locked' : ''}`}
+        aria-hidden={introCoversBoard || undefined}
+      >
         {boardTiers.map((tier) => {
           const tierCards = tierCardsByTier.get(tier) ?? [];
           const tierBlocked = Boolean(tierBlockedByTier.get(tier));
@@ -310,6 +373,130 @@ const DraftBoardShowcase = memo(function DraftBoardShowcase({
           );
         })}
       </div>
+
+      {/* Непрозрачная вещательная шторка интро-раунда (строго поверх центральной доски, без спойлеров карт) */}
+      {roundIntro?.visible && (
+        <div
+          data-testid="round-intro-curtain"
+          role="status"
+          aria-live="polite"
+          className={`draft-round-intro-curtain ${
+            roundIntro.fading ? 'draft-round-intro-curtain--fading' : ''
+          }`}
+        >
+          <div className="draft-round-intro-curtain__glow" aria-hidden="true" />
+          <div className="draft-round-intro-curtain__content">
+            <span className="draft-round-intro-curtain__eyebrow">
+              <span className="draft-round-intro-curtain__live-dot" />
+              EA SPORTS FC 27 · ПОДГОТОВКА РАУНДА
+            </span>
+
+            <div className="draft-round-intro-curtain__heading-group">
+              <h2 className="draft-round-intro-curtain__title">
+                {isPandoraRound
+                  ? 'РАУНД ПАНДОРЫ'
+                  : `РАУНД ${roundIntro.roundNumber} ИЗ ${roundIntro.totalRounds}`}
+              </h2>
+              {roundIntro.roundTitle && !/^раунд\s+\d+$/i.test(roundIntro.roundTitle.trim()) && (
+                <p className="draft-round-intro-curtain__subtitle">{roundIntro.roundTitle}</p>
+              )}
+            </div>
+
+            {roundIntro.positionChipsRu.length > 0 && (
+              <div className="draft-round-intro-curtain__positions">
+                {roundIntro.positionChipsRu.map((label) => (
+                  <span key={label} className="draft-round-intro-curtain__pos-chip">
+                    {label}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div
+              className={`draft-round-intro-curtain__turn-badge ${
+                roundIntro.firstSide === 'RED'
+                  ? 'draft-round-intro-curtain__turn-badge--red'
+                  : 'draft-round-intro-curtain__turn-badge--blue'
+              }`}
+            >
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                  roundIntro.firstSide === 'RED'
+                    ? 'bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.9)]'
+                    : 'bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.9)]'
+                }`}
+              />
+              <span className="text-slate-300">Первым ходит:</span>
+              <strong className="truncate font-black text-white">{roundIntro.firstPlayerName}</strong>
+              <span className="text-[11px] font-bold uppercase tracking-wider opacity-75">
+                · {roundIntro.firstActionLabel}
+              </span>
+            </div>
+
+            <div className="draft-round-intro-curtain__countdown">
+              <svg className="draft-round-intro-curtain__ring" viewBox="0 0 120 120" aria-hidden="true">
+                <circle
+                  cx="60"
+                  cy="60"
+                  r="52"
+                  className="draft-round-intro-curtain__ring-track"
+                />
+                <circle
+                  cx="60"
+                  cy="60"
+                  r="52"
+                  className={`draft-round-intro-curtain__ring-fill ${
+                    roundIntro.firstSide === 'RED'
+                      ? 'draft-round-intro-curtain__ring-fill--red'
+                      : 'draft-round-intro-curtain__ring-fill--blue'
+                  }`}
+                  strokeDasharray={introRingCircumference}
+                  strokeDashoffset={introRingCircumference * (1 - introTimeRatio)}
+                />
+              </svg>
+              <div className="draft-round-intro-curtain__timer-core draft-tabular">
+                <span className="draft-round-intro-curtain__seconds">{roundIntro.secondsLeft}</span>
+                <span className="draft-round-intro-curtain__seconds-label">СЕК</span>
+              </div>
+            </div>
+
+            <div className="draft-round-intro-curtain__preload">
+              <div className="flex items-center justify-between gap-2 text-xs font-bold">
+                <span
+                  className={
+                    roundIntro.preload.done
+                      ? 'inline-flex items-center gap-1.5 text-emerald-300'
+                      : 'text-slate-300'
+                  }
+                >
+                  {roundIntro.preload.done ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" />
+                      Доска готова
+                    </>
+                  ) : (
+                    'Загрузка доски'
+                  )}
+                </span>
+                <span className="font-mono text-xs font-black text-white draft-tabular">
+                  {roundIntro.preload.cardsReady} / {roundIntro.preload.cardsTotal}
+                </span>
+              </div>
+              <div className="draft-round-intro-curtain__progress-track">
+                <div
+                  className={`draft-round-intro-curtain__progress-fill ${
+                    roundIntro.preload.done ? 'draft-round-intro-curtain__progress-fill--done' : ''
+                  }`}
+                  style={{ width: `${introPreloadPct}%` }}
+                />
+              </div>
+              <p className="text-center text-[11px] font-medium text-slate-400">
+                Таймер хода на паузе · Рамки, портреты и эмблемы кэшируются в фоне
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 });
@@ -543,6 +730,74 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
   const [spectatorToast, setSpectatorToast] = useState<string | null>(null);
   const [spectatorPreviewMode, setSpectatorPreviewMode] = useState<'AUTO' | 'RED' | 'BLUE'>('AUTO');
 
+  const [introNowMs, setIntroNowMs] = useState<number>(() => Date.now());
+  const [introCurtainPhase, setIntroCurtainPhase] = useState<'hidden' | 'active' | 'fading'>(() =>
+    isRoundIntroActive(draft, Date.now()) ? 'active' : 'hidden',
+  );
+  const [roundPreload, setRoundPreload] = useState<RoundPreloadProgress>(() => ({
+    loaded: 0,
+    total: 0,
+    failed: 0,
+    cardsReady: 0,
+    cardsTotal: currentRound.cards.length,
+    done: false,
+  }));
+
+  const introUntilMs =
+    draft.status === 'IN_PROGRESS' && typeof draft.roundIntroUntil === 'number'
+      ? draft.roundIntroUntil
+      : null;
+  const introRemainingMs =
+    introUntilMs !== null ? Math.max(0, introUntilMs - introNowMs) : 0;
+  const isRoundIntroOpen = introUntilMs !== null && introRemainingMs > 0;
+  const introSecondsLeft = Math.max(1, Math.ceil(introRemainingMs / 1000));
+
+  useEffect(() => {
+    const now = Date.now();
+    setIntroNowMs(now);
+    if (introUntilMs !== null && introUntilMs > now) {
+      setIntroCurtainPhase('active');
+      hoverStore.reset();
+      setPinnedSpectatorCard(null);
+      const interval = window.setInterval(() => {
+        const tickNow = Date.now();
+        setIntroNowMs(tickNow);
+        if (tickNow >= introUntilMs) {
+          window.clearInterval(interval);
+        }
+      }, 100);
+      return () => window.clearInterval(interval);
+    }
+    return undefined;
+  }, [draft.id, draft.currentRoundIndex, hoverStore, introUntilMs]);
+
+  useEffect(() => {
+    if (isRoundIntroOpen) {
+      if (introCurtainPhase !== 'active') {
+        setIntroCurtainPhase('active');
+      }
+      return undefined;
+    }
+    if (introCurtainPhase === 'active') {
+      setIntroCurtainPhase('fading');
+      return undefined;
+    }
+    if (introCurtainPhase === 'fading') {
+      const fadeTimer = window.setTimeout(() => {
+        setIntroCurtainPhase('hidden');
+      }, 260);
+      return () => window.clearTimeout(fadeTimer);
+    }
+    return undefined;
+  }, [introCurtainPhase, isRoundIntroOpen]);
+
+  const roundCardsSignature = useMemo(
+    () => `${draft.id}:${draft.currentRoundIndex}:${currentRound.cards.map((c) => c.id).join(',')}`,
+    [currentRound.cards, draft.currentRoundIndex, draft.id],
+  );
+  const roundCardsRef = useRef(currentRound.cards);
+  roundCardsRef.current = currentRound.cards;
+
   const lastLogIdRef = useRef<string | null>(
     draft.actionLog[draft.actionLog.length - 1]?.id ?? null,
   );
@@ -695,12 +950,45 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     setIsMuted(nextMuted);
   }, []);
 
-  // Фоновый прогрев уникальных логотипов клубов, лиг и флагов наций текущего раунда
+  // Реальная фоновая предзагрузка и декодирование всех рамок, портретов и эмблем раунда при его старте
   useEffect(() => {
-    if (currentRound?.cards?.length) {
-      preloadRoundCardEmblems(currentRound.cards, resolveCardEmblemUrls);
+    const cards = roundCardsRef.current;
+    if (!cards.length) {
+      setRoundPreload({
+        loaded: 0,
+        total: 0,
+        failed: 0,
+        cardsReady: 0,
+        cardsTotal: 0,
+        done: true,
+      });
+      return undefined;
     }
-  }, [draft.currentRoundIndex, currentRound?.cards?.length]);
+    const controller = new AbortController();
+    setRoundPreload({
+      loaded: 0,
+      total: 0,
+      failed: 0,
+      cardsReady: 0,
+      cardsTotal: cards.length,
+      done: false,
+    });
+    void preloadRoundAssets(
+      cards,
+      { resolveCardImageUrl, resolveCardEmblemUrls },
+      {
+        signal: controller.signal,
+        onProgress: (progress) => {
+          if (!controller.signal.aborted) {
+            setRoundPreload(progress);
+          }
+        },
+      },
+    );
+    return () => {
+      controller.abort();
+    };
+  }, [roundCardsSignature]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -721,6 +1009,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         return;
       }
 
+      if (isRoundIntroOpen) return;
       if (!session.isHost) return;
 
       if (e.code === 'Space' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -749,7 +1038,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleMute, session]);
+  }, [handleToggleMute, isRoundIntroOpen, session]);
 
   const { redBannedCards, blueBannedCards } = useMemo(() => {
     const cardById = new Map(currentRound.cards.map((c) => [c.id, c]));
@@ -957,6 +1246,9 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const handleBoardCardClick = useCallback(
     (card: DraftCard) => {
+      if (isRoundIntroOpen || introCurtainPhase !== 'hidden') {
+        return;
+      }
       if (session.isWatchSpectator) {
         setPinnedSpectatorCard((prev) => (prev?.id === card.id ? null : card));
         return;
@@ -975,14 +1267,17 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         void session.dispatchDraftAction({ type: 'PICK_CARD', cardId: card.id });
       }
     },
-    [cardEvalById, evaluateBoardCard, session, turn],
+    [cardEvalById, evaluateBoardCard, introCurtainPhase, isRoundIntroOpen, session, turn],
   );
 
   const handleBoardCardMouseEnter = useCallback(
     (card: DraftCard, event: ReactMouseEvent<HTMLElement>) => {
+      if (isRoundIntroOpen || introCurtainPhase !== 'hidden') {
+        return;
+      }
       hoverStore.setBoardHover(card, event.clientX, event.clientY);
     },
-    [hoverStore],
+    [hoverStore, introCurtainPhase, isRoundIntroOpen],
   );
 
   const handleBoardCardMouseLeave = useCallback(
@@ -1030,6 +1325,14 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
         text: 'ДРАФТ ЗАВЕРШЁН',
         accent: 'border-emerald-400/50 bg-emerald-500/18 text-emerald-100',
         title: 'Оба состава собраны',
+      };
+    }
+
+    if (isRoundIntroOpen) {
+      return {
+        text: `СТАРТ РАУНДА · ${introSecondsLeft}с`,
+        accent: 'border-sky-400/55 bg-sky-500/18 text-sky-100',
+        title: 'Подготовка доски раунда — таймер хода на паузе',
       };
     }
 
@@ -1116,10 +1419,48 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     budgetTakeover,
     activePickBudgetCap,
     activeOnlyCostOneCap,
+    introSecondsLeft,
+    isRoundIntroOpen,
     session.appMode,
     session.canActNow,
     session.identity?.side,
     session.isWatchSpectator,
+    turn,
+  ]);
+
+  const roundIntroOverlay = useMemo<RoundIntroOverlayData | null>(() => {
+    if (introCurtainPhase === 'hidden') return null;
+    const firstStep = currentRound.turnTape[0] ?? turn;
+    const firstSide: PlayerSide = firstStep?.side ?? 'RED';
+    const firstActionLabel = firstStep?.type === 'BAN' ? 'первый бан' : 'первый пик';
+    const totalMs = Math.max(1000, resolveRoundIntroDurationMs(draft.settings) || ROUND_INTRO_MS);
+    return {
+      visible: true,
+      fading: introCurtainPhase === 'fading',
+      roundNumber: currentRound.roundNumber,
+      totalRounds: draft.rounds.length,
+      roundTitle: currentRound.title,
+      positionChipsRu: formatRoundPositionChipsRu(currentRound.positions),
+      firstSide,
+      firstPlayerName: draft.players[firstSide].name,
+      firstActionLabel,
+      secondsLeft: introSecondsLeft,
+      remainingMs: introRemainingMs,
+      totalMs,
+      preload: roundPreload,
+    };
+  }, [
+    currentRound.positions,
+    currentRound.roundNumber,
+    currentRound.title,
+    currentRound.turnTape,
+    draft.players,
+    draft.rounds.length,
+    draft.settings,
+    introCurtainPhase,
+    introRemainingMs,
+    introSecondsLeft,
+    roundPreload,
     turn,
   ]);
 
@@ -1144,11 +1485,12 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     const isRed = side === 'RED';
     const player = draft.players[side];
     const bannedCards = isRed ? redBannedCards : blueBannedCards;
-    const check = canOpenPandora(draft, side);
+    const check = canOpenPandora(draft, side, introNowMs);
     const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
     const hasEnoughReserve = player.budget - draft.settings.pandoraCost >= remainingEmpty;
 
     const canClickPandora =
+      !isRoundIntroOpen &&
       check.allowed &&
       session.canActNow &&
       turn?.side === side &&
@@ -1298,7 +1640,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
   const renderPlayerColumn = (side: PlayerSide) => {
     const isRed = side === 'RED';
     const player = draft.players[side];
-    const isInProgress = draft.status === 'IN_PROGRESS' && !draft.isPaused;
+    const isInProgress = draft.status === 'IN_PROGRESS' && !draft.isPaused && !isRoundIntroOpen;
     const isChooserActive = isInProgress && effectiveChooserSide === side;
     const isOpponentPickVictim = isInProgress && !!pickAccess?.forcedOpponentPickReason && pickAccess.targetSide === side;
     const isOpponentPickChooser = isInProgress && !!pickAccess?.forcedOpponentPickReason && pickAccess.actingSide === side;
@@ -1842,6 +2184,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
             activeOnlyCostOneCap={activeOnlyCostOneCap}
             activePickBudgetCap={activePickBudgetCap}
             isWatchSpectator={session.isWatchSpectator}
+            roundIntro={roundIntroOverlay}
             onCardClick={handleBoardCardClick}
             onCardMouseEnter={handleBoardCardMouseEnter}
             onCardMouseLeave={handleBoardCardMouseLeave}

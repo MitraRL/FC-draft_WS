@@ -225,6 +225,7 @@ describe('Фильтр пула по лигам и пресеты (реальн�
           formationSelectionMode: 'fixed',
           leagueFilter: filter,
           startingBudget: 120,
+          roundIntroMs: 0,
         },
         pack,
         sourceCards: realCards,

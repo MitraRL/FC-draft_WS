@@ -30,6 +30,7 @@ function createRound1PickState(mode: TimeoutDebuffMode, redTimeMs = 2000, redBud
       startingBudget: 100,
       // A=BLUE, B=RED -> по новому turnOrder после 4 банов шаг 5 = B:PICK (RED), шаг 6 = A:PICK (BLUE)
       firstTurnSide: 'BLUE',
+      roundIntroMs: 0,
     },
     pack,
     seed: 7070,
@@ -296,6 +297,7 @@ describe('Настраиваемый дебафф при истечении та
         appMode: 'ONLINE',
         initialControlMode: 'PLAYERS',
         timeoutDebuffMode: 'opponent_picks',
+        roundIntroMs: 0,
       },
       pack,
       seed: 8080,

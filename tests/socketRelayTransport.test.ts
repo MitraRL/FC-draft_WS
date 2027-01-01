@@ -173,6 +173,7 @@ describe('Собственный релей-сервер Socket.IO (relay-server
       formationSelectionMode: 'veto',
       formationVetoPoolSize: 5,
       formationVetoFirstBan: 'RED',
+      roundIntroMs: 0,
     };
 
     const lobbyState: LobbyState = {
@@ -746,6 +747,7 @@ describe('Собственный релей-сервер Socket.IO (relay-server
       formationSelectionMode: 'veto',
       formationVetoPoolSize: 5,
       formationVetoFirstBan: 'RED',
+      roundIntroMs: 0,
     };
     const lobbyState: LobbyState = {
       phase: 'LOBBY',

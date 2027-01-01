@@ -174,6 +174,7 @@ describe('Фильтр скорости (PAC) на реальной базе pub
           paceFilter,
           initialControlMode: 'HOST_ONLY',
           startingBudget: 100,
+          roundIntroMs: 0,
         },
         sourceCards: realCards,
         seed: 7810 + i,

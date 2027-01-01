@@ -6,6 +6,7 @@ import {
   computePlayerSquadChemistry,
   DEFAULT_DRAFT_SETTINGS,
   getOppositeSide,
+  isRoundIntroActive,
   resolvePickAccess,
 } from './engine/draftEngine';
 import { formatLeaguePoolLabel, isLeagueFilterActive } from './engine/leagueFilter';
@@ -149,6 +150,10 @@ export interface PublicActiveDraftSnapshot {
   actingSide?: PlayerSide | null;
   forcedOpponentPickReason?: 'insufficient_budget' | 'timeout' | null;
   turnEndsAt: number | null;
+  /** Unix-таймстемп окончания синхронного интро-экрана раунда (или null) */
+  roundIntroUntil?: number | null;
+  /** Остаток интро-экрана в мс на момент публикации (защита от рассинхрона системных часов) */
+  roundIntroRemainingMs?: number;
   /** Точный остаток времени активного хода в миллисекундах на момент публикации (не зависит от часов ПК) */
   activeRemainingMs?: number;
   pausedRemainingMs: Record<PlayerSide, number>;
@@ -833,7 +838,12 @@ export function buildPublicDraftSnapshot(
       : Math.max(0, Math.min(draft.currentRoundIndex, draft.rounds.length - 1));
 
   const access = resolvePickAccess(draft);
-  const frozen = Boolean(access?.forcedOpponentPickReason);
+  const introActive = isRoundIntroActive(draft, hostNow);
+  const roundIntroRemainingMs =
+    introActive && typeof draft.roundIntroUntil === 'number'
+      ? Math.max(0, Math.round(draft.roundIntroUntil - hostNow))
+      : 0;
+  const frozen = Boolean(access?.forcedOpponentPickReason) || introActive;
   const redRemaining = computeAuthoritativeRemainingMs(draft, 'RED', hostNow, frozen);
   const blueRemaining = computeAuthoritativeRemainingMs(draft, 'BLUE', hostNow, frozen);
   const pausedRemainingMs: Record<PlayerSide, number> = {
@@ -956,6 +966,8 @@ export function buildPublicDraftSnapshot(
     actingSide: access?.actingSide ?? turnSide,
     forcedOpponentPickReason: access?.forcedOpponentPickReason ?? null,
     turnEndsAt,
+    roundIntroUntil: introActive ? (draft.roundIntroUntil ?? null) : null,
+    ...(introActive && roundIntroRemainingMs > 0 ? { roundIntroRemainingMs } : {}),
     ...(typeof activeRemainingMs === 'number' ? { activeRemainingMs } : {}),
     pausedRemainingMs,
     rounds: serializedRounds,
@@ -971,7 +983,10 @@ export function buildPublicDraftSnapshot(
       : null,
     timeoutDebuff: draft.timeoutDebuff ? { ...draft.timeoutDebuff } : null,
     remotePandoraAvailable: Boolean(
-      !isFormationVeto && draft.currentTurn && canOpenPandora(draft, draft.currentTurn.side).allowed,
+      !isFormationVeto &&
+        !introActive &&
+        draft.currentTurn &&
+        canOpenPandora(draft, draft.currentTurn.side, hostNow).allowed,
     ),
     // Храним только последние 5 записей лога для компактности и детекции новых событий
     actionLog: draft.actionLog.slice(-5).map((entry) => ({ ...entry })),
@@ -1003,7 +1018,10 @@ export function buildPublicDraftSnapshot(
  * без ежесекундных сетевых пакетов.
  */
 export function computeLivePlayerRemainingMs(
-  draft: Pick<DraftState, 'status' | 'isPaused' | 'currentTurn' | 'turnEndsAt' | 'pausedRemainingMs' | 'players'>,
+  draft: Pick<
+    DraftState,
+    'status' | 'isPaused' | 'currentTurn' | 'turnEndsAt' | 'pausedRemainingMs' | 'players' | 'roundIntroUntil'
+  >,
   side: PlayerSide,
   localNow = Date.now(),
   clockOffsetMs = 0,
@@ -1013,6 +1031,7 @@ export function computeLivePlayerRemainingMs(
   if (
     draft.status !== 'IN_PROGRESS' ||
     draft.isPaused ||
+    isRoundIntroActive(draft, localNow) ||
     draft.currentTurn?.side !== side ||
     typeof draft.turnEndsAt !== 'number'
   ) {
@@ -1366,6 +1385,15 @@ export function hydratePublicSnapshotToRoomSnapshot(
         }
       : null;
 
+  const rawIntroRemainingMs =
+    typeof d.roundIntroRemainingMs === 'number' && Number.isFinite(d.roundIntroRemainingMs)
+      ? Math.max(0, Math.round(d.roundIntroRemainingMs))
+      : typeof d.roundIntroUntil === 'number' && Number.isFinite(d.roundIntroUntil)
+        ? Math.max(0, Math.round(d.roundIntroUntil - (snapshot.hostNow ?? localNow)))
+        : 0;
+  const hydratedRoundIntroUntil =
+    d.status === 'IN_PROGRESS' && rawIntroRemainingMs > 0 ? localNow + rawIntroRemainingMs : null;
+
   const draft: DraftState = {
     id: d.id || 'cloud-draft',
     createdAt: d.createdAt || new Date(snapshot.hostNow ?? localNow).toISOString(),
@@ -1379,6 +1407,7 @@ export function hydratePublicSnapshotToRoomSnapshot(
     settings: safeSettings,
     controlMode: d.controlMode ?? lobby.controlMode,
     isPaused: Boolean(d.isPaused),
+    roundIntroUntil: hydratedRoundIntroUntil,
     canUndo: false,
     canRedo: false,
     hostNotice: snapshot.lastEventToast
@@ -1397,11 +1426,11 @@ export function hydratePublicSnapshotToRoomSnapshot(
     pendingSlotSelection: d.pendingSlotSelection ?? null,
     timeoutDebuff: d.timeoutDebuff ?? null,
     pandoraPool: { good: [], weak: [] },
-    remotePandoraAvailable: Boolean(d.remotePandoraAvailable),
+    remotePandoraAvailable: Boolean(!hydratedRoundIntroUntil && d.remotePandoraAvailable),
     usedPandoraCardIds: [],
     rngState: 1,
     actionLog: Array.isArray(d.actionLog) ? [...d.actionLog] : [],
-    turnEndsAt: typeof d.turnEndsAt === 'number' ? d.turnEndsAt : null,
+    turnEndsAt: hydratedRoundIntroUntil ? null : typeof d.turnEndsAt === 'number' ? d.turnEndsAt : null,
     pausedRemainingMs,
     stateVersion: snapshot.stateVersion ?? 1,
     history: [],

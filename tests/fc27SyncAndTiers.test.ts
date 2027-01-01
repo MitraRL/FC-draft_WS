@@ -405,6 +405,7 @@ describe('EA FC 27 75+ OVR база, автотиры, Промо-патчи и 
         startingBudget: 120,
         redStartingBudget: 120,
         blueStartingBudget: 120,
+        roundIntroMs: 0,
       },
     });
     const r4State = state.rounds[3]!;
