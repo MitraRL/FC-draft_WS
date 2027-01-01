@@ -1,8 +1,13 @@
 import { averageGg } from '@shared/engine/averageGg';
 import { isCardInSlotPosition } from '@shared/engine/chemistryEngine';
-import { getSummaryPitchLayout, getSummaryPitchMaxWidthRatio } from '@shared/formations';
+import {
+  getBroadcastPitchLayout,
+  getBroadcastPitchMaxWidthRatio,
+  getSummaryPitchLayout,
+  getSummaryPitchMaxWidthRatio,
+} from '@shared/formations';
 import { memo, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeftRight, Clock, Coins, Sparkles, Video } from 'lucide-react';
+import { ArrowLeftRight, Clock, Coins, Dices, Lock, Sparkles, Video } from 'lucide-react';
 import { getMaxPickCost } from '@shared/engine/draftEngine';
 import type {
   CardChemistryBreakdown,
@@ -127,6 +132,18 @@ export interface SummaryPitchHeaderMeta {
   leadsGg: boolean;
 }
 
+export interface BroadcastPitchPandoraControl {
+  cost: number;
+  canOpen: boolean;
+  used: boolean;
+  blockedByReserve: boolean;
+  blockedByTimer: boolean;
+  subLabel: string;
+  tooltip: string;
+  drawnCard: DraftCard | null;
+  onOpen: () => void;
+}
+
 export interface TacticalPitchProps {
   side: PlayerSide;
   player: PlayerDraftState;
@@ -141,6 +158,8 @@ export interface TacticalPitchProps {
   showObsWebcam?: boolean;
   /** Объединённая сводка метрик команды для компактной шапки на экране итогов */
   summaryMeta?: SummaryPitchHeaderMeta;
+  /** Интерактивный слот «Пандора» в левом нижнем углу поля (только для layout="broadcast") */
+  pandoraControl?: BroadcastPitchPandoraControl;
   /** Карта линков при наведении на кандидата на доске (cardId -> типы линков) */
   highlightedLinks: ReadonlyMap<string, ChemLinkType[]>;
   /** Карта под курсором (для подсветки подходящих пустых слотов текущего раунда) */
@@ -168,6 +187,7 @@ export const TacticalPitch = memo(function TacticalPitch({
   layout = 'standard',
   showObsWebcam = false,
   summaryMeta,
+  pandoraControl,
   highlightedLinks,
   hoveredCard,
   previewChemDelta,
@@ -216,6 +236,7 @@ export const TacticalPitch = memo(function TacticalPitch({
   const maxPickCost = layout === 'broadcast' ? 0 : getMaxPickCost(player, formation);
 
   const summaryLayout = useMemo(() => getSummaryPitchLayout(formation), [formation]);
+  const broadcastLayout = useMemo(() => getBroadcastPitchLayout(formation), [formation]);
 
   const benchedCard = player.optimalSquad.benchedCard;
   const showingBest11Of12 = Boolean(
@@ -283,12 +304,26 @@ export const TacticalPitch = memo(function TacticalPitch({
   // ==================== РЕЖИМ BROADCAST (DraftStage 3-column) ====================
   if (layout === 'broadcast') {
     const avgOvr = player.optimalSquad.chemistry.averageOvr;
-    return (
-      <div className="draft-pitch-canvas">
-        {pitchSvgMarkings}
+    const broadcastCanvasStyle = {
+      '--pitch-row-step': broadcastLayout.rowStep,
+      '--pitch-max-cols': broadcastLayout.maxCols,
+      '--pitch-max-cqw': getBroadcastPitchMaxWidthRatio(broadcastLayout.maxCols),
+    } as CSSProperties;
+    const pandoraBlocked = Boolean(
+      pandoraControl && (pandoraControl.blockedByReserve || pandoraControl.blockedByTimer),
+    );
 
-        {/* Верхний левый бейдж прогресса состава и схемы */}
-        <div className="pointer-events-none absolute left-2 top-2 z-20 flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#080c16]/[0.92] px-2 py-1 text-[10px] font-bold text-slate-200 draft-tabular">
+    return (
+      <div
+        className="draft-pitch-canvas"
+        style={broadcastCanvasStyle}
+        data-broadcast-pitch={side}
+        data-formation-id={formation.id}
+      >
+        <div className="draft-pitch-surface">{pitchSvgMarkings}</div>
+
+        {/* Верхний левый компактный бейдж прогресса состава и схемы */}
+        <div className="pointer-events-none absolute left-1.5 top-1.5 z-20 flex items-center gap-1 rounded-md border border-white/10 bg-[#080c16]/[0.92] px-1.5 py-0.5 text-[9.5px] font-bold text-slate-200 draft-tabular">
           <span className={isRed ? 'text-rose-300' : 'text-sky-300'}>{formation.name}</span>
           <span className="text-slate-600">·</span>
           <span>
@@ -310,13 +345,13 @@ export const TacticalPitch = memo(function TacticalPitch({
 
         {/* Подсказка режима ручной перестановки слотов */}
         {selectedSwapSlotId && (
-          <div className="pointer-events-none absolute right-2 top-2 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/[0.94] px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg">
+          <div className="pointer-events-none absolute right-1.5 top-1.5 z-30 inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-950/[0.94] px-2 py-0.5 text-[10px] font-extrabold text-amber-100 shadow-lg">
             <ArrowLeftRight className="h-3 w-3 text-amber-300" />
             <span>Выберите слот для обмена</span>
           </div>
         )}
 
-        {/* 11 позиционных слотов (плотное вертикальное распределение линий без пустой зелени) */}
+        {/* 11 позиционных слотов с увеличенными картами и нулевым перекрытием во всех схемах */}
         {pitchAssignments.map(({ slot, card }) => {
           const isRoundSlot = currentRoundSlotIds.includes(slot.slotId);
           const matchesHoveredPos = Boolean(
@@ -331,9 +366,7 @@ export const TacticalPitch = memo(function TacticalPitch({
           const chemVal = inPosVal ? (chemEntry?.chemistry ?? 0) : 0;
           const isSwapSource = selectedSwapSlotId === slot.slotId;
           const isSwapTargetCandidate = Boolean(selectedSwapSlotId && selectedSwapSlotId !== slot.slotId);
-
-          // Уплотняем вертикальные разрывы (15..89% -> 13..87%), сохраняя чистый зазор между CB и GK
-          const broadcastY = 13 + ((slot.y - 15) / (89 - 15)) * 74;
+          const coord = broadcastLayout.slots[slot.slotId] ?? { x: slot.x, y: slot.y };
 
           return (
             <div
@@ -341,8 +374,8 @@ export const TacticalPitch = memo(function TacticalPitch({
               data-pitch-slot={slot.slotId}
               data-slot-pos={slot.position}
               style={{
-                left: `${slot.x}%`,
-                top: `${broadcastY}%`,
+                left: `${coord.x}%`,
+                top: `${coord.y}%`,
               }}
               className={`absolute -translate-x-1/2 -translate-y-1/2 ${
                 card ? 'fc-pitch-slot-filled z-10' : 'z-[5]'
@@ -381,10 +414,96 @@ export const TacticalPitch = memo(function TacticalPitch({
           );
         })}
 
-        {/* Встроенный слот 12-го игрока (Пандора / запас) в правом нижнем углу поля */}
-        {sideSlotCard && (
+        {/* Интерактивный слот «Пандора» в левом нижнем углу поля (симметрично «★ ЗАПАС» справа от вратаря) */}
+        {pandoraControl && (
+          <button
+            type="button"
+            data-pitch-pandora={side}
+            disabled={!pandoraControl.canOpen}
+            onClick={() => {
+              if (pandoraControl.canOpen) {
+                pandoraControl.onOpen();
+              }
+            }}
+            onMouseEnter={(e) => {
+              if (pandoraControl.used && pandoraControl.drawnCard) {
+                onPitchCardHover?.({
+                  card: pandoraControl.drawnCard,
+                  chemistry: 0,
+                  inPosition: true,
+                  slotLabel: 'Ящик Пандоры (12-й)',
+                  anchor: { x: e.clientX, y: e.clientY },
+                });
+              }
+            }}
+            onMouseLeave={() => {
+              if (pandoraControl.used && pandoraControl.drawnCard) {
+                onPitchCardLeave?.(pandoraControl.drawnCard.id);
+              }
+            }}
+            title={pandoraControl.tooltip}
+            className={`draft-pitch-pandora-slot border ${
+              pandoraControl.used
+                ? 'cursor-default border-amber-400/45 bg-gradient-to-b from-amber-500/20 to-[#080c16]/[0.95] text-amber-200'
+                : pandoraControl.canOpen
+                  ? 'draft-pitch-pandora-slot--ready cursor-pointer border-amber-300/90 bg-gradient-to-b from-amber-500/35 via-amber-500/18 to-[#080c16]/[0.95] text-amber-100 shadow-[0_0_18px_rgba(251,191,36,0.34)]'
+                  : pandoraBlocked
+                    ? 'cursor-not-allowed border-white/12 bg-[#080c16]/[0.88] text-slate-400 opacity-75'
+                    : 'cursor-default border-amber-400/28 bg-gradient-to-b from-amber-500/10 to-[#080c16]/[0.92] text-slate-300'
+            }`}
+          >
+            <span
+              className={`rounded px-1.5 py-[1px] text-[8.5px] font-black uppercase tracking-wider draft-tabular ${
+                pandoraControl.canOpen
+                  ? 'bg-amber-300 text-slate-950'
+                  : pandoraControl.used
+                    ? 'bg-amber-400/22 text-amber-200'
+                    : 'bg-white/[0.08] text-amber-200/85'
+              }`}
+            >
+              {pandoraControl.cost} PTS
+            </span>
+
+            <div className="flex flex-col items-center justify-center gap-0.5 leading-none">
+              {pandoraBlocked ? (
+                <Lock className="h-4 w-4 text-slate-400 xl:h-5 xl:w-5" />
+              ) : (
+                <Dices
+                  className={`h-4 w-4 xl:h-5 xl:w-5 ${
+                    pandoraControl.canOpen
+                      ? 'text-amber-200 drop-shadow-[0_0_8px_rgba(251,191,36,0.75)]'
+                      : pandoraControl.used
+                        ? 'text-amber-300'
+                        : 'text-amber-300/75'
+                  }`}
+                />
+              )}
+              <span className="text-[8.5px] font-black uppercase tracking-wider text-amber-200/95">
+                Пандора
+              </span>
+            </div>
+
+            <span
+              className={`w-full truncate rounded px-1 py-[2px] text-[8.5px] font-extrabold leading-tight ${
+                pandoraControl.canOpen
+                  ? 'bg-amber-400/28 text-amber-100'
+                  : pandoraControl.used
+                    ? 'bg-emerald-500/20 text-emerald-200'
+                    : pandoraBlocked
+                      ? 'bg-rose-500/18 text-rose-300'
+                      : 'bg-white/[0.06] text-slate-400'
+              }`}
+            >
+              {pandoraControl.subLabel}
+            </span>
+          </button>
+        )}
+
+        {/* Симметричный слот 12-го игрока («★ ЗАПАС») в правом нижнем углу поля рядом с вратарём */}
+        {sideSlotCard ? (
           <div
-            className={`draft-pitch-bench-card absolute bottom-1.5 right-1.5 z-20 flex flex-col items-center rounded-xl border bg-[#080c16]/[0.95] p-1.5 shadow-lg ${
+            data-pitch-bench={side}
+            className={`draft-pitch-bench-card rounded-xl border bg-[#080c16]/[0.95] shadow-lg ${
               selectedSwapSlotId === 'BENCH'
                 ? 'border-amber-300 ring-2 ring-amber-400/70'
                 : 'border-amber-400/35'
@@ -394,7 +513,7 @@ export const TacticalPitch = memo(function TacticalPitch({
               <Sparkles className="h-2.5 w-2.5" />
               {showingBest11Of12 || player.manualSlotArrangement
                 ? (pandoraInStartingXi ? 'Запас' : '12-й')
-                : 'Пандора'}
+                : 'Запас'}
             </span>
             <FutCard
               card={sideSlotCard}
@@ -415,6 +534,19 @@ export const TacticalPitch = memo(function TacticalPitch({
               }
               onMouseLeave={() => onPitchCardLeave?.(sideSlotCard.id)}
             />
+          </div>
+        ) : (
+          <div
+            data-pitch-bench={side}
+            data-pitch-bench-empty={side}
+            title="Слот 12-го игрока (заполняется после открытия Ящика Пандоры)"
+            className="draft-pitch-bench-empty"
+          >
+            <span className="inline-flex items-center gap-0.5 text-[8px] font-black uppercase tracking-wider text-amber-300/70">
+              <Sparkles className="h-2.5 w-2.5" />
+              Запас
+            </span>
+            <span className="text-[8.5px] font-bold text-slate-500">12-й слот</span>
           </div>
         )}
       </div>

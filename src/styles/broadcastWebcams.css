@@ -1,8 +1,8 @@
 /* ============================================================================
- * EA FC 27 Fantasy Draft — Shared OBS Broadcast Webcam Geometry
- * Single source of truth for DraftStage & DraftSummary so Red/Blue 16:9 webcam
- * frames stay at the EXACT same viewport coordinates (0.00px delta) on finish
- * and never shift when toggling the summary bottom panel.
+ * EA FC 27 Fantasy Draft — Unified OBS CAM · 16:9 Broadcast Geometry
+ * Single source of truth for FormationVetoStage, DraftStage, and DraftSummary:
+ * Red (top-left) and Blue (top-right) 16:9 webcam frames keep the EXACT same
+ * pixel dimensions and viewport coordinates (0.00px delta) across all screens.
  * ============================================================================ */
 
 :root {
@@ -10,45 +10,43 @@
   --obs-shell-pad-y: 5px;
   --obs-shell-pad-x: 6px;
   --obs-shell-gap: 5px;
-  --obs-col-pad: clamp(5px, 0.55dvh, 7px);
+  --obs-col-pad: 5px;
   --obs-col-border: 1px;
   --obs-webcam-border: 1px;
+  --obs-grid-gap: clamp(6px, 0.55vw, 10px);
 
-  /* 3-column DraftStage center board sizing (6 tiers × 5 cards) */
+  /* Единый строгий 16:9 размер окна OBS CAM на всех экранах (на 1920×1080: 460 × 258.75px) */
+  --obs-cam-w: clamp(320px, 24vw, 460px);
+  --obs-cam-h: calc(var(--obs-cam-w) * 9 / 16);
+  --obs-webcam-inner-w: var(--obs-cam-w);
+  --obs-webcam-outer-w: calc(var(--obs-cam-w) + var(--obs-webcam-border) * 2);
+  --obs-webcam-h: var(--obs-cam-h);
+
+  /* Фиксированная ширина боковых колонок (Вето и Драфт) строго под единую рамку OBS */
+  --obs-side-col-w: calc(
+    var(--obs-webcam-outer-w) + (var(--obs-col-pad) + var(--obs-col-border)) * 2
+  );
+
+  /* Расширенная центральная доска (6 тиров × 5 карт) между фиксированными боковыми колонками */
   --obs-board-tier-count: 6;
-  --obs-board-card-gap: clamp(5px, 0.55vw, 10px);
-  --obs-board-badge-w: clamp(32px, 2.15vw, 40px);
-  /* 48px top bar + outer pad + shell gap + board pad + row gaps = ~92px */
-  --obs-board-row-h: calc((100dvh - 92px) / var(--obs-board-tier-count));
-  /* Pure FC shield ratio (462 / 344 = 1.343) fills ~93-95% of each row height */
+  --obs-board-col-w: calc(
+    100vw - var(--obs-shell-pad-x) * 2 - var(--obs-side-col-w) * 2 - var(--obs-grid-gap) * 2
+  );
+  --obs-board-card-gap: clamp(6px, 0.7vw, 14px);
+  --obs-board-badge-w: clamp(34px, 2.35vw, 46px);
+  /* 48px top bar + outer pad (10-12px) + shell gap (5-6px) + board pad (6px) + row gaps (10px) = ~82px */
+  --obs-board-row-h: calc((100dvh - 82px) / var(--obs-board-tier-count));
+  /* Pure FC shield ratio (462 / 344 = 1.343) fills ~95% of each row height */
   --obs-board-card-w: clamp(
     64px,
     min(
-      calc((var(--obs-board-row-h) - 6px) / 1.35),
-      calc((100vw - 500px) / 5.9)
+      calc((var(--obs-board-row-h) - 5px) / 1.345),
+      calc((var(--obs-board-col-w) - var(--obs-board-badge-w) - var(--obs-board-card-gap) * 5 - 18px) / 5)
     ),
-    120px
-  );
-  --obs-board-col-w: calc(
-    var(--obs-board-card-w) * 5 + var(--obs-board-badge-w) + var(--obs-board-card-gap) * 5 + 14px
-  );
-  --obs-grid-gap: clamp(6px, 0.55vw, 10px);
-
-  /* Side column width & exact OBS webcam frame dimensions (desktop >= 1024px) */
-  --obs-side-col-w: calc(
-    (100vw - var(--obs-shell-pad-x) * 2 - var(--obs-board-col-w) - var(--obs-grid-gap) * 2) / 2
-  );
-  --obs-webcam-outer-w: calc(
-    var(--obs-side-col-w) - (var(--obs-col-pad) + var(--obs-col-border)) * 2
-  );
-  --obs-webcam-inner-w: calc(var(--obs-webcam-outer-w) - var(--obs-webcam-border) * 2);
-  --obs-webcam-h: clamp(
-    158px,
-    min(calc(var(--obs-webcam-outer-w) * 0.5625), 27.2dvh),
-    312px
+    128px
   );
 
-  /* Exact outer-box viewport anchors (Red: left, Blue: right; both: top) */
+  /* Exact outer-box viewport anchors (Red: top-left, Blue: top-right) */
   --obs-webcam-top: calc(
     var(--obs-shell-pad-y) + var(--obs-header-h) + var(--obs-shell-gap) + var(--obs-col-border) + var(--obs-col-pad)
   );
@@ -62,10 +60,11 @@
     --obs-shell-pad-y: 6px;
     --obs-shell-pad-x: 8px;
     --obs-shell-gap: 6px;
+    --obs-col-pad: 6px;
   }
 }
 
-/* Shared OBS webcam container & inner 16:9 aperture used by DraftStage & DraftSummary */
+/* Shared OBS webcam container & inner 16:9 aperture used by FormationVetoStage, DraftStage & DraftSummary */
 .draft-webcam-block {
   flex-shrink: 0;
   width: 100%;
@@ -78,9 +77,7 @@
 .draft-webcam-frame {
   position: relative;
   width: 100%;
-  height: min(56.25cqw, 27.2dvh);
-  min-height: 158px;
-  max-height: 312px;
+  aspect-ratio: 16 / 9;
   overflow: hidden;
   background:
     radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.03), transparent 70%),
@@ -90,8 +87,10 @@
 
 @media (min-width: 1024px) {
   .draft-webcam-frame {
-    height: var(--obs-webcam-h);
-    min-height: var(--obs-webcam-h);
-    max-height: var(--obs-webcam-h);
+    width: var(--obs-cam-w);
+    height: var(--obs-cam-h);
+    min-height: var(--obs-cam-h);
+    max-height: var(--obs-cam-h);
+    aspect-ratio: 16 / 9;
   }
 }

@@ -48,11 +48,9 @@
     padding: 5px 8px 5px;
   }
 
-  /* Режим вебок OBS на экране итогов: компактная строгая 16:9 полоса камер, отдающая максимум высоты полям */
+  /* Режим вебок OBS на экране итогов: строго единый 16:9 размер и координаты (--obs-cam-w / --obs-cam-h),
+     0.00px дельта относительно Вето и экрана сборки */
   .summary-shell--webcams {
-    --summary-webcam-h: clamp(146px, 21.8dvh, 236px);
-    --summary-webcam-inner-w: calc(var(--summary-webcam-h) * 16 / 9);
-    --summary-webcam-outer-w: calc(var(--summary-webcam-inner-w) + var(--obs-webcam-border) * 2);
     padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
     gap: var(--obs-shell-gap);
     grid-template-rows: var(--obs-header-h) minmax(0, 1fr) clamp(104px, 10.2dvh, 110px);
@@ -174,21 +172,22 @@
 
 @media (min-width: 1024px) {
   .summary-team-webcam-row--red {
-    grid-template-columns: var(--summary-webcam-outer-w) minmax(0, 1fr);
+    grid-template-columns: var(--obs-webcam-outer-w) minmax(0, 1fr);
   }
 
   .summary-team-webcam-row--blue {
-    grid-template-columns: minmax(0, 1fr) var(--summary-webcam-outer-w);
+    grid-template-columns: minmax(0, 1fr) var(--obs-webcam-outer-w);
   }
 
   .summary-webcam-box {
-    width: var(--summary-webcam-outer-w);
+    width: var(--obs-webcam-outer-w);
   }
 
   .summary-webcam-box .draft-webcam-frame {
-    height: var(--summary-webcam-h);
-    min-height: var(--summary-webcam-h);
-    max-height: var(--summary-webcam-h);
+    width: var(--obs-cam-w);
+    height: var(--obs-cam-h);
+    min-height: var(--obs-cam-h);
+    max-height: var(--obs-cam-h);
   }
 }
 

@@ -553,3 +553,142 @@ export function computeSummaryPitchCardSize(
   const height = width * SUMMARY_PITCH_CARD_ASPECT;
   return { width, height };
 }
+
+/**
+ * Оптимизированные симметричные раскладки для высокого бокового поля на экране сборки (`DraftStage`,
+ * соотношение сторон ~462×702px с вебками OBS и ~462×960px без вебок):
+ * - Максимизирует размер всех 11 карт (~100–104px на 1920×1080 с вебками, +25–35% против старых 78px);
+ * - Гарантирует 0 пересечений между картами (включая ромбы химии);
+ * - Оставляет чистые нижние углы под слоты «Пандора» (слева) и «★ ЗАПАС» (справа) рядом с GK,
+ *   а также верхний левый угол под компактный HUD схемы.
+ */
+const BROADCAST_PITCH_PRESETS: Record<FormationId, Omit<SummaryPitchLayout, 'formationId'>> = {
+  '4-2-1-3': {
+    lineCount: 4,
+    maxCols: 4,
+    rowStep: 0.224,
+    slots: {
+      GK: { x: 50, y: 88.8 },
+      LB: { x: 12.5, y: 66.0 },
+      CB_1: { x: 37.5, y: 66.0 },
+      CB_2: { x: 62.5, y: 66.0 },
+      RB: { x: 87.5, y: 66.0 },
+      CDM_1: { x: 24, y: 42.6 },
+      CDM_2: { x: 76, y: 42.6 },
+      CAM: { x: 50, y: 36.8 },
+      LW: { x: 16.5, y: 17.5 },
+      ST: { x: 50, y: 12.4 },
+      RW: { x: 83.5, y: 17.5 },
+    },
+  },
+  '4-4-2': {
+    lineCount: 4,
+    maxCols: 4,
+    rowStep: 0.236,
+    slots: {
+      GK: { x: 50, y: 88.2 },
+      LB: { x: 12.5, y: 63.6 },
+      CB_1: { x: 37.5, y: 63.6 },
+      CB_2: { x: 62.5, y: 63.6 },
+      RB: { x: 87.5, y: 63.6 },
+      LM: { x: 12.5, y: 39.0 },
+      CM_1: { x: 37.5, y: 39.0 },
+      CM_2: { x: 62.5, y: 39.0 },
+      RM: { x: 87.5, y: 39.0 },
+      ST_1: { x: 34, y: 15.0 },
+      ST_2: { x: 66, y: 15.0 },
+    },
+  },
+  '4-3-3 (4)': {
+    lineCount: 4,
+    maxCols: 4,
+    rowStep: 0.224,
+    slots: {
+      GK: { x: 50, y: 88.8 },
+      LB: { x: 12.5, y: 66.0 },
+      CB_1: { x: 37.5, y: 66.0 },
+      CB_2: { x: 62.5, y: 66.0 },
+      RB: { x: 87.5, y: 66.0 },
+      CM_1: { x: 24, y: 42.6 },
+      CM_2: { x: 76, y: 42.6 },
+      CAM: { x: 50, y: 36.8 },
+      LW: { x: 16.5, y: 17.5 },
+      ST: { x: 50, y: 12.4 },
+      RW: { x: 83.5, y: 17.5 },
+    },
+  },
+  '4-2-3-1': {
+    lineCount: 4,
+    maxCols: 4,
+    rowStep: 0.212,
+    slots: {
+      GK: { x: 50, y: 88.8 },
+      LB: { x: 12.5, y: 66.5 },
+      CB_1: { x: 37.5, y: 66.5 },
+      CB_2: { x: 62.5, y: 66.5 },
+      RB: { x: 87.5, y: 66.5 },
+      CDM_1: { x: 24, y: 44.5 },
+      CDM_2: { x: 76, y: 44.5 },
+      CAM: { x: 50, y: 35.5 },
+      LM: { x: 14, y: 23.0 },
+      ST: { x: 50, y: 11.8 },
+      RM: { x: 86, y: 23.0 },
+    },
+  },
+  '3-5-2': {
+    lineCount: 4,
+    maxCols: 4,
+    rowStep: 0.210,
+    slots: {
+      GK: { x: 50, y: 88.8 },
+      CB_1: { x: 22, y: 67.2 },
+      CB_2: { x: 50, y: 67.2 },
+      CB_3: { x: 78, y: 67.2 },
+      CDM_1: { x: 24, y: 45.6 },
+      CDM_2: { x: 76, y: 45.6 },
+      CAM: { x: 50, y: 34.8 },
+      LM: { x: 12.5, y: 23.6 },
+      RM: { x: 87.5, y: 23.6 },
+      ST_1: { x: 35, y: 11.8 },
+      ST_2: { x: 65, y: 11.8 },
+    },
+  },
+};
+
+export function getBroadcastPitchMaxWidthRatio(maxCols: number): number {
+  if (maxCols >= 5) return 0.184;
+  if (maxCols >= 4) return 0.218;
+  return 0.24;
+}
+
+export function getBroadcastPitchLayout(formationInput: FormationPreset | FormationId): SummaryPitchLayout {
+  const preset = resolveFormation(formationInput);
+  const custom = BROADCAST_PITCH_PRESETS[preset.id];
+  if (custom) {
+    return {
+      formationId: preset.id,
+      ...custom,
+    };
+  }
+  return getSummaryPitchLayout(preset);
+}
+
+/**
+ * Чистый расчёт габаритов карты на высоком боковом поле экрана сборки (`DraftStage.css`).
+ */
+export function computeBroadcastPitchCardSize(
+  pitchWidth: number,
+  pitchHeight: number,
+  layout: Pick<SummaryPitchLayout, 'rowStep' | 'maxCols'>,
+): { width: number; height: number } {
+  const rowGap = Math.max(2, Math.min(4, pitchHeight * 0.005));
+  const widthByHeight = (pitchHeight * layout.rowStep - rowGap) / SUMMARY_PITCH_CARD_ASPECT;
+  const maxCqw = getBroadcastPitchMaxWidthRatio(layout.maxCols);
+  const widthByWidth = Math.min(
+    pitchWidth * maxCqw,
+    (pitchWidth - 10) / Math.max(1, layout.maxCols) - 5,
+  );
+  const width = Math.max(44, Math.min(118, Math.min(widthByHeight, widthByWidth)));
+  const height = width * SUMMARY_PITCH_CARD_ASPECT;
+  return { width, height };
+}

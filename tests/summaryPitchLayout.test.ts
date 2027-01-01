@@ -231,7 +231,7 @@ describe('Summary pitch geometry & symmetry (all formations)', () => {
       const headerOffH = s.vw >= 1600 ? 34 : 46;
       const teamOuterWWebcams = (s.vw - obs.shellPadX * 2 - gridGap) / 2;
       const pitchWWebcams = teamOuterWWebcams - (obs.colPad + 1) * 2 - benchW - 5;
-      const summaryWebcamH = clamp(146, s.vh * 0.218, 236);
+      const summaryWebcamH = obs.webcamHeight;
 
       // 1) Вебки ВКЛ + компактный 6×2 чек-лист развёрнут
       const bottomExpandedWebcams = clamp(104, s.vh * 0.102, 110);

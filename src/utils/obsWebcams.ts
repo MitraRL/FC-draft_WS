@@ -51,6 +51,7 @@ export interface ObsWebcamGeometry {
   shellPadY: number;
   shellGap: number;
   colPad: number;
+  gridGap: number;
   boardColWidth: number;
   sideColWidth: number;
   webcamOuterWidth: number;
@@ -65,35 +66,28 @@ function clamp(min: number, val: number, max: number): number {
 }
 
 /**
- * Точный аналитический расчёт геометрии слотов вебок OBS (зеркалит CSS-переменные
- * из `src/styles/broadcastWebcams.css` для десктопных экранов >= 1024px).
- * Используется в unit-тестах для проверки совпадения координат DraftStage <-> DraftSummary.
+ * Точный аналитический расчёт единой геометрии окон OBS CAM · 16:9
+ * (зеркалит CSS-переменные `src/styles/broadcastWebcams.css` для десктопных экранов >= 1024px).
+ * Используется в тестах для проверки 0.00px дельты между Вето ↔ Драфт ↔ Итоги.
  */
-export function computeObsWebcamGeometry(viewportWidth: number, viewportHeight: number): ObsWebcamGeometry {
+export function computeObsWebcamGeometry(viewportWidth: number, _viewportHeight: number): ObsWebcamGeometry {
   const isWide = viewportWidth >= 1440;
   const headerHeight = 48;
   const shellPadY = isWide ? 6 : 5;
   const shellPadX = isWide ? 8 : 6;
   const shellGap = isWide ? 6 : 5;
-  const colPad = clamp(5, viewportHeight * 0.0055, 7);
+  const colPad = isWide ? 6 : 5;
   const colBorder = 1;
   const webcamBorder = 1;
-
-  const boardCardGap = clamp(5, viewportWidth * 0.0055, 10);
-  const boardBadgeW = clamp(32, viewportWidth * 0.0215, 40);
-  const boardRowH = (viewportHeight - 92) / 6;
-  const boardCardW = clamp(
-    64,
-    Math.min((boardRowH - 6) / 1.35, (viewportWidth - 500) / 5.9),
-    120,
-  );
-  const boardColWidth = boardCardW * 5 + boardBadgeW + boardCardGap * 5 + 14;
   const gridGap = clamp(6, viewportWidth * 0.0055, 10);
 
-  const sideColWidth = (viewportWidth - shellPadX * 2 - boardColWidth - gridGap * 2) / 2;
-  const webcamOuterWidth = sideColWidth - (colPad + colBorder) * 2;
-  const webcamInnerWidth = webcamOuterWidth - webcamBorder * 2;
-  const webcamHeight = clamp(158, Math.min(webcamOuterWidth * 0.5625, viewportHeight * 0.272), 312);
+  // Единый строгий 16:9 размер окна OBS CAM: --obs-cam-w = clamp(320px, 24vw, 460px)
+  const webcamInnerWidth = clamp(320, viewportWidth * 0.24, 460);
+  const webcamHeight = (webcamInnerWidth * 9) / 16;
+  const webcamOuterWidth = webcamInnerWidth + webcamBorder * 2;
+
+  const sideColWidth = webcamOuterWidth + (colPad + colBorder) * 2;
+  const boardColWidth = viewportWidth - shellPadX * 2 - sideColWidth * 2 - gridGap * 2;
 
   const top = shellPadY + headerHeight + shellGap + colBorder + colPad + webcamBorder;
   const insetX = shellPadX + colBorder + colPad + webcamBorder;
@@ -104,6 +98,7 @@ export function computeObsWebcamGeometry(viewportWidth: number, viewportHeight: 
     shellPadY,
     shellGap,
     colPad,
+    gridGap,
     boardColWidth,
     sideColWidth,
     webcamOuterWidth,

@@ -34,22 +34,19 @@
   padding: var(--obs-shell-pad-y) var(--obs-shell-pad-x);
 }
 
+@media (min-width: 1024px) {
+  .draft-broadcast-shell {
+    grid-template-rows: var(--obs-header-h) minmax(0, 1fr);
+  }
+}
+
 /* ==================== 3-COLUMN BROADCAST GRID ==================== */
 .draft-broadcast-grid {
   --board-tier-count: var(--obs-board-tier-count);
   --board-card-gap: var(--obs-board-card-gap);
   --board-badge-w: var(--obs-board-badge-w);
-  /* 48px top bar + 12px outer pad + 6px shell gap + 8px board pad + ~16px row gaps = ~92px */
-  --board-row-h: calc((100dvh - 92px) / var(--board-tier-count));
-  /* Pure FC shield ratio (462 / 344 = 1.343) fills ~93-95% of each row height */
-  --board-card-w: clamp(
-    64px,
-    min(
-      calc((var(--board-row-h) - 6px) / 1.35),
-      calc((100vw - 500px) / 5.9)
-    ),
-    120px
-  );
+  --board-row-h: var(--obs-board-row-h);
+  --board-card-w: var(--obs-board-card-w);
   --board-col-w: var(--obs-board-col-w);
 
   display: grid;
@@ -61,7 +58,7 @@
 
 @media (min-width: 1024px) {
   .draft-broadcast-grid {
-    grid-template-columns: minmax(0, 1fr) var(--board-col-w) minmax(0, 1fr);
+    grid-template-columns: var(--obs-side-col-w) minmax(0, 1fr) var(--obs-side-col-w);
     gap: var(--obs-grid-gap);
     align-items: stretch;
   }
@@ -74,7 +71,7 @@
   flex-direction: column;
   min-height: 0;
   height: 100%;
-  padding: 4px 6px;
+  padding: 3px 6px;
   overflow: visible;
 }
 
@@ -336,7 +333,7 @@
 .draft-board-rows {
   display: grid;
   grid-template-rows: repeat(var(--board-tier-count, 6), minmax(0, 1fr));
-  gap: 3px;
+  gap: 2px;
   min-height: 0;
   height: 100%;
   overflow: visible;
@@ -348,7 +345,7 @@
   align-items: center;
   gap: var(--board-card-gap);
   min-height: 0;
-  padding: 2px 3px;
+  padding: 1px 4px;
   border-radius: 10px;
   background: rgba(15, 23, 42, 0.34);
   border-bottom: 1px solid rgba(255, 255, 255, 0.045);
@@ -384,15 +381,13 @@
   }
 }
 
-/* Убираем постоянную текстовую подпись под каждой картой в центре (перенесена в hover-тултип) */
+/* Убираем постоянную текстовую подпись под каждой картой в центре и на поле (перенесена в hover-тултип) */
 .draft-board-cards .fc-card[data-card-size="board"] .fc-card__market,
-.draft-ban-shelf .fc-card[data-card-size="board"] .fc-card__market,
 .draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__market {
   display: none;
 }
 
-.draft-board-cards .fc-card[data-card-size="board"] .fc-card__face,
-.draft-ban-shelf .fc-card[data-card-size="board"] .fc-card__face {
+.draft-board-cards .fc-card[data-card-size="board"] .fc-card__face {
   margin-bottom: 0;
 }
 
@@ -458,97 +453,37 @@
   background: rgba(8, 12, 22, 0.86);
 }
 
-/* ==================== BANS + PANDORA FULL VERTICAL CARD ROW (~13.5-14.5dvh) ==================== */
-.draft-ban-shelf {
-  --ban-shelf-h: clamp(98px, 14dvh, 152px);
-  --ban-card-h: calc(var(--ban-shelf-h) - 8px);
-  --ban-card-w: min(calc(var(--ban-card-h) / 1.343), calc((100cqw - 44px) / 4));
-
-  flex-shrink: 0;
-  display: grid;
-  grid-template-columns: 16px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  height: var(--ban-shelf-h);
-  padding: 4px 6px;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(8, 12, 22, 0.65);
-  overflow: visible;
-}
-
-.draft-ban-shelf__label {
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 10px;
-  font-weight: 900;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  line-height: 1;
-  user-select: none;
-}
-
-.draft-ban-shelf__grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  align-items: center;
-  justify-items: center;
-  gap: clamp(4px, 0.5vw, 8px);
-  height: 100%;
-  min-width: 0;
-  overflow: visible;
-}
-
-.draft-ban-slot {
-  width: var(--ban-card-w);
-  height: var(--ban-card-h);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  position: relative;
-}
-
-.draft-ban-slot .fc-card[data-card-size="board"] {
-  width: var(--ban-card-w);
-  max-width: 100%;
-}
-
-.draft-ban-slot:hover {
-  z-index: 30;
-}
-
-.draft-pandora-card {
-  width: var(--ban-card-w);
-  height: var(--ban-card-h);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 4px;
-  border-radius: 12px;
-  text-align: center;
-  transition: transform 140ms ease-out, opacity 140ms ease-out;
-}
-
-.draft-pandora-card--ready:hover {
-  transform: translate3d(0, -2px, 0) scale(1.04);
-  will-change: transform;
-}
-
-/* ==================== BROADCAST TACTICAL PITCH ==================== */
+/* ==================== BROADCAST TACTICAL PITCH (ENLARGED CARDS + CORNER PANDORA/BENCH) ==================== */
 .draft-pitch-canvas {
   position: relative;
   flex: 1 1 0%;
-  min-height: 260px;
+  min-height: 280px;
   width: 100%;
-  overflow: hidden;
+  overflow: visible;
   border-radius: 12px;
-  border: 1px solid rgba(52, 211, 153, 0.18);
+  container-type: size;
+  --pitch-row-step: 0.224;
+  --pitch-max-cols: 4;
+  --pitch-max-cqw: 0.218;
+  --pitch-row-gap: clamp(2px, 0.5cqh, 4px);
+  /* Полный визуальный аспект карты FutCard[size="pitch"]: щит (1.343) + компактные ромбы химии (0.062) = 1.405 */
+  --pitch-card-w-by-h: calc((100cqh * var(--pitch-row-step) - var(--pitch-row-gap)) / 1.405);
+  --pitch-card-w-by-w: min(
+    calc(100cqw * var(--pitch-max-cqw)),
+    calc((100cqw - 10px) / var(--pitch-max-cols) - 5px)
+  );
+  --pitch-card-w: clamp(44px, min(var(--pitch-card-w-by-h), var(--pitch-card-w-by-w)), 118px);
+}
+
+.draft-pitch-surface {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  border: 1px solid rgba(52, 211, 153, 0.2);
   background:
-    radial-gradient(ellipse 85% 65% at 50% 48%, rgba(16, 68, 48, 0.42), transparent 72%),
+    radial-gradient(ellipse 85% 65% at 50% 48%, rgba(16, 68, 48, 0.44), transparent 72%),
     repeating-linear-gradient(
       180deg,
       rgba(255, 255, 255, 0.016) 0%,
@@ -559,8 +494,7 @@
     linear-gradient(180deg, #091d16 0%, #081713 55%, #06120f 100%);
   box-shadow:
     inset 0 0 38px rgba(4, 9, 16, 0.72),
-    inset 0 1px 0 rgba(110, 231, 183, 0.1);
-  container-type: size;
+    inset 0 1px 0 rgba(110, 231, 183, 0.12);
 }
 
 @media (min-width: 1024px) {
@@ -569,18 +503,56 @@
   }
 }
 
-/* Крупные читаемые карты и щиты на поле, плотно заполняющие линии */
+/* Крупные высокочитаемые карты и щиты на поле, плотно заполняющие линии без перекрытий */
 .draft-pitch-canvas .fc-card[data-card-size="pitch"] {
-  width: clamp(52px, min(19.6cqw, 15.6cqh), 120px);
+  width: var(--pitch-card-w);
   max-width: none;
+  -webkit-font-smoothing: antialiased;
 }
 
 .draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face {
   margin-bottom: 0;
+  --fc-rating-value-size: 18.2cqw;
+  --fc-position-size: 7.9cqw;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face--special {
+  --fc-rating-value-size: 17cqw;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__name {
+  font-weight: 800;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats span {
+  font-size: 5.2cqw;
+  font-weight: 800;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__stats strong {
+  font-size: 8.6cqw;
+  font-weight: 850;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__emblems > * {
+  width: max(8px, calc(10.4cqw - 1.5px));
+  height: max(8px, calc(10.4cqw - 2px));
+}
+
+/* Компактные ромбы сыгранности вплотную под щитом (точный резерв 6.2cqw -> аспект 1.405) */
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry {
+  top: 96.5%;
+  gap: 3.2cqw;
+  padding: 1.2cqw 4.2cqw;
+}
+
+.draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__chemistry span {
+  width: 4.8cqw;
+  height: 4.8cqw;
 }
 
 .draft-pitch-canvas .fc-card[data-card-size="pitch"] .fc-card__face:has(.fc-card__chemistry) {
-  margin-bottom: 8cqw;
+  margin-bottom: 6.2cqw;
 }
 
 .draft-pitch-canvas .fc-pitch-slot-filled {
@@ -589,17 +561,78 @@
 
 .draft-pitch-canvas .fc-pitch-slot-filled:hover {
   z-index: 35;
-  transform: translate3d(-50%, -50%, 0) scale(1.14);
+  transform: translate3d(-50%, -50%, 0) scale(1.12);
   will-change: transform;
 }
 
+/* Симметричные угловые слоты рядом с вратарём: слева — «Пандора», справа — «★ ЗАПАС» */
+.draft-pitch-pandora-slot {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 20;
+  width: clamp(66px, min(22.5cqw, 15.5cqh), 104px);
+  height: clamp(78px, min(27.5cqw, 17.8cqh), 124px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 4px;
+  border-radius: 11px;
+  text-align: center;
+  transition: transform 140ms ease-out, opacity 140ms ease-out, border-color 140ms ease-out;
+}
+
+.draft-pitch-pandora-slot--ready:hover {
+  transform: translate3d(0, -2px, 0) scale(1.04);
+  will-change: transform;
+}
+
+.draft-pitch-bench-card {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 5px;
+  transition: transform 140ms ease-out;
+}
+
+.draft-pitch-bench-card:hover {
+  z-index: 35;
+  transform: scale(1.06);
+}
+
 .draft-pitch-bench-card .fc-card[data-card-size="pitch"] {
-  width: clamp(44px, min(14.5cqw, 12cqh), 74px);
+  width: clamp(46px, min(16.8cqw, 12.2cqh), 78px);
+}
+
+.draft-pitch-bench-empty {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 15;
+  width: clamp(66px, min(22.5cqw, 15.5cqh), 104px);
+  height: clamp(78px, min(27.5cqw, 17.8cqh), 124px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 4px;
+  border-radius: 11px;
+  border: 1px dashed rgba(251, 191, 36, 0.24);
+  background: rgba(8, 12, 22, 0.56);
+  text-align: center;
+  user-select: none;
 }
 
 .draft-empty-shield {
   position: relative;
-  width: clamp(48px, min(17.8cqw, 15.2cqh), 104px);
+  width: calc(var(--pitch-card-w) * 0.94);
   aspect-ratio: 344 / 432;
   display: grid;
   place-items: center;

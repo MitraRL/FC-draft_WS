@@ -11,15 +11,12 @@ import {
 } from 'react';
 import {
   AlertTriangle,
-  Ban,
   Check,
   Clock,
   Coins,
   Copy,
   Crown,
-  Dices,
   Eye,
-  Lock,
   Pause,
   Play,
   Redo2,
@@ -73,7 +70,11 @@ import { preloadRoundAssets, type RoundPreloadProgress } from '../utils/imageRes
 import { PandoraModal, type PandoraRevealEvent } from './PandoraModal';
 import { SlotSelectionModal } from './SlotSelectionModal';
 import { BuildMismatchBanner, CopyDiagnosticsButton, CopyStatusButton } from './SyncDiagnosticControls';
-import { TacticalPitch, type PitchCardHoverPayload } from './TacticalPitch';
+import {
+  TacticalPitch,
+  type BroadcastPitchPandoraControl,
+  type PitchCardHoverPayload,
+} from './TacticalPitch';
 import './DraftStage.css';
 
 const TIER_STYLES: Record<TierCost, string> = {
@@ -550,6 +551,7 @@ const DraftSidePitch = memo(function DraftSidePitch({
   isPaused,
   isActiveTurn,
   isMySide,
+  pandoraControl,
   canSwapSlots,
   onPitchCardHover,
   onPitchCardLeave,
@@ -564,6 +566,7 @@ const DraftSidePitch = memo(function DraftSidePitch({
   isPaused: boolean;
   isActiveTurn: boolean;
   isMySide: boolean;
+  pandoraControl: BroadcastPitchPandoraControl;
   canSwapSlots: boolean;
   onPitchCardHover: (payload: PitchCardHoverPayload) => void;
   onPitchCardLeave: (cardId: string) => void;
@@ -597,6 +600,7 @@ const DraftSidePitch = memo(function DraftSidePitch({
       isPaused={isPaused}
       isActiveTurn={isActiveTurn}
       isMySide={isMySide}
+      pandoraControl={pandoraControl}
       highlightedLinks={highlightedLinks}
       hoveredCard={hoveredCard}
       previewChemDelta={preview?.chemistryDelta ?? null}
@@ -1040,29 +1044,6 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleToggleMute, isRoundIntroOpen, session]);
 
-  const { redBannedCards, blueBannedCards } = useMemo(() => {
-    const cardById = new Map(currentRound.cards.map((c) => [c.id, c]));
-    const banSteps = currentRound.turnTape.filter((step) => step.type === 'BAN');
-    const red: DraftCard[] = [];
-    const blue: DraftCard[] = [];
-
-    currentRound.bannedCardIds.forEach((cardId, idx) => {
-      const card = cardById.get(cardId);
-      const step = banSteps[idx];
-      if (!card) return;
-      if (step?.side === 'BLUE') {
-        blue.push(card);
-      } else {
-        red.push(card);
-      }
-    });
-
-    return {
-      redBannedCards: red,
-      blueBannedCards: blue,
-    };
-  }, [currentRound.bannedCardIds, currentRound.cards, currentRound.turnTape]);
-
   /** Динамический список тиров раунда по убыванию стоимости (обычно 15, 12, 10, 5, 3, 1) */
   const boardTiers = useMemo<TierCost[]>(() => {
     const present = Array.from(new Set(currentRound.cards.map((c) => c.tierCost))).sort(
@@ -1480,11 +1461,13 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
 
   const opponentConnected = Boolean(session.opponentParticipant?.connected);
 
-  /** Крупная полка «Баны (3 вертикальные карты) + вертикальная карточка Пандоры» (~14dvh) */
-  const renderBansAndPandoraShelf = (side: PlayerSide) => {
-    const isRed = side === 'RED';
+  const handleOpenPandora = useCallback(() => {
+    void session.dispatchDraftAction({ type: 'OPEN_PANDORA' });
+  }, [session]);
+
+  /** Собирает интерактивное состояние кнопки «Пандора» для левого нижнего угла поля */
+  const buildPandoraControl = (side: PlayerSide): BroadcastPitchPandoraControl => {
     const player = draft.players[side];
-    const bannedCards = isRed ? redBannedCards : blueBannedCards;
     const check = canOpenPandora(draft, side, introNowMs);
     const remainingEmpty = getRemainingEmptySlotsCount(player, player.formation);
     const hasEnoughReserve = player.budget - draft.settings.pandoraCost >= remainingEmpty;
@@ -1496,144 +1479,43 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
       turn?.side === side &&
       turn?.type === 'PICK';
 
-    const isPandoraBlockedByReserve = !player.pandoraUsed && !hasEnoughReserve;
-    const isPandoraBlockedByTimer =
+    const blockedByReserve = !player.pandoraUsed && !hasEnoughReserve;
+    const blockedByTimer =
       !player.pandoraUsed &&
       hasEnoughReserve &&
       ((player.timeRemainingMs <= 0 && draft.settings.pandoraCost > 1) ||
         (draft.timeoutDebuff?.type === 'opponent_picks' && draft.timeoutDebuff.victimSide === side));
 
-    let pandoraSubLabel: string;
+    let subLabel: string;
     if (player.pandoraUsed && player.pandoraCard) {
       const shortName = player.pandoraCard.name.split(' ').slice(-1)[0] ?? player.pandoraCard.name;
-      pandoraSubLabel = shortName;
-    } else if (isPandoraBlockedByReserve) {
-      pandoraSubLabel = 'Резерв';
-    } else if (isPandoraBlockedByTimer) {
-      pandoraSubLabel = 'Блок';
+      subLabel = `${player.pandoraCard.ovr} ${shortName}`;
+    } else if (blockedByReserve) {
+      subLabel = 'Резерв';
+    } else if (blockedByTimer) {
+      subLabel = 'Блок';
     } else if (canClickPandora) {
-      pandoraSubLabel = 'Открыть!';
+      subLabel = 'Открыть!';
     } else {
-      pandoraSubLabel = 'В пик';
+      subLabel = 'Не открыт';
     }
 
-    return (
-      <div className="draft-ban-shelf">
-        {/* Узкая вертикальная подпись БАНЫ слева (не ворует высоту у карт) */}
-        <span
-          className={`draft-ban-shelf__label ${
-            isRed ? 'text-rose-300/75' : 'text-sky-300/75'
-          }`}
-        >
-          БАНЫ
-        </span>
+    const tooltip =
+      player.pandoraUsed && player.pandoraCard
+        ? `Ящик Пандоры открыт: ${player.pandoraCard.name} (${player.pandoraCard.ovr} OVR)`
+        : check.message ?? `Открыть Ящик Пандоры за ${draft.settings.pandoraCost} PTS`;
 
-        {/* 4 крупных вертикальных слота: 3 слота банов + 1 вертикальная карточка Пандоры */}
-        <div className="draft-ban-shelf__grid">
-          {[0, 1, 2].map((idx) => {
-            const card = bannedCards[idx];
-            if (card) {
-              return (
-                <div key={card.id} className="draft-ban-slot">
-                  <FutCard
-                    card={card}
-                    size="board"
-                    showGgRating={false}
-                    visualState="banned"
-                    allowInspectClick={session.isWatchSpectator}
-                    onCardClick={session.isWatchSpectator ? handleBoardCardClick : undefined}
-                    onCardMouseEnter={handleBoardCardMouseEnter}
-                    onCardMouseLeave={handleBoardCardMouseLeave}
-                    disabledReason={`Забанил ${player.name}: ${card.name}`}
-                  />
-                </div>
-              );
-            }
-
-            return (
-              <div
-                key={`empty-ban-${side}-${idx}`}
-                title={`Слот бана ${idx + 1} (${player.name})`}
-                className={`draft-ban-slot rounded-xl border border-dashed ${
-                  isRed
-                    ? 'border-rose-400/22 bg-rose-500/[0.035] text-rose-400/30'
-                    : 'border-sky-400/22 bg-sky-500/[0.035] text-sky-400/30'
-                }`}
-              >
-                <div className="flex flex-col items-center justify-center gap-1">
-                  <Ban className="h-5 w-5 opacity-70" />
-                  <span className="text-[8px] font-extrabold uppercase tracking-widest opacity-60">
-                    БАН {idx + 1}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-
-          {/* 4-й слот: полноценная вертикальная карточка Пандоры */}
-          <button
-            type="button"
-            disabled={!canClickPandora}
-            onClick={() => void session.dispatchDraftAction({ type: 'OPEN_PANDORA' })}
-            title={
-              player.pandoraUsed && player.pandoraCard
-                ? `Ящик Пандоры открыт: ${player.pandoraCard.name} (${player.pandoraCard.ovr} OVR)`
-                : check.message ?? `Открыть Ящик Пандоры за ${draft.settings.pandoraCost} PTS`
-            }
-            className={`draft-pandora-card border ${
-              player.pandoraUsed
-                ? 'cursor-default border-amber-400/35 bg-gradient-to-b from-amber-500/18 to-slate-950/85 text-amber-200/90'
-                : canClickPandora
-                  ? 'draft-pandora-card--ready cursor-pointer border-amber-300/85 bg-gradient-to-b from-amber-500/35 via-amber-500/20 to-slate-950/90 text-amber-100 shadow-[0_0_20px_rgba(251,191,36,0.35)]'
-                  : isPandoraBlockedByReserve || isPandoraBlockedByTimer
-                    ? 'cursor-not-allowed border-white/10 bg-slate-950/75 text-slate-500 opacity-65'
-                    : 'cursor-default border-amber-500/28 bg-gradient-to-b from-amber-500/12 to-slate-950/85 text-slate-300'
-            }`}
-          >
-            <span
-              className={`rounded-md px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider draft-tabular ${
-                canClickPandora
-                  ? 'bg-amber-300 text-slate-950'
-                  : player.pandoraUsed
-                    ? 'bg-amber-400/20 text-amber-200'
-                    : 'bg-white/[0.08] text-amber-200/80'
-              }`}
-            >
-              {draft.settings.pandoraCost} PTS
-            </span>
-
-            <div className="flex flex-col items-center justify-center gap-0.5">
-              {isPandoraBlockedByReserve || isPandoraBlockedByTimer ? (
-                <Lock className="h-6 w-6 text-slate-500 xl:h-7 xl:w-7" />
-              ) : (
-                <Dices
-                  className={`h-6 w-6 xl:h-8 xl:w-8 ${
-                    canClickPandora ? 'text-amber-200 drop-shadow-[0_0_10px_rgba(251,191,36,0.7)]' : 'text-amber-300/75'
-                  }`}
-                />
-              )}
-              <span className="text-[9px] font-black uppercase tracking-wider text-amber-200/95 xl:text-[10px]">
-                Пандора
-              </span>
-            </div>
-
-            <span
-              className={`w-full truncate rounded px-1 py-0.5 text-[9px] font-extrabold leading-tight ${
-                canClickPandora
-                  ? 'bg-amber-400/25 text-amber-100'
-                  : player.pandoraUsed
-                    ? 'bg-emerald-500/15 text-emerald-200'
-                    : isPandoraBlockedByReserve || isPandoraBlockedByTimer
-                      ? 'bg-rose-500/15 text-rose-300/90'
-                      : 'bg-white/[0.05] text-slate-400'
-              }`}
-            >
-              {pandoraSubLabel}
-            </span>
-          </button>
-        </div>
-      </div>
-    );
+    return {
+      cost: draft.settings.pandoraCost,
+      canOpen: canClickPandora,
+      used: player.pandoraUsed,
+      blockedByReserve,
+      blockedByTimer,
+      subLabel,
+      tooltip,
+      drawnCard: player.pandoraCard,
+      onOpen: handleOpenPandora,
+    };
   };
 
   /** Рендерит левую (RED) или правую (BLUE) колонку игрока */
@@ -1802,10 +1684,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           {statusStrip}
         </div>
 
-        {/* 2. Крупная полка «Баны (3 вертикальные карты) + вертикальная карточка Пандоры» */}
-        {renderBansAndPandoraShelf(side)}
-
-        {/* 3. Мини-поле состава на всю оставшуюся высоту колонки */}
+        {/* 2. Мини-поле состава на всю оставшуюся высоту колонки (без ряда банов; Пандора в левом нижнем углу) */}
         <DraftSidePitch
           hoverStore={hoverStore}
           isPreviewSide={previewSide === side}
@@ -1816,6 +1695,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
           isPaused={draft.isPaused}
           isActiveTurn={isChooserActive}
           isMySide={isMySide}
+          pandoraControl={buildPandoraControl(side)}
           onPitchCardHover={handlePitchCardHover}
           onPitchCardLeave={handlePitchCardLeave}
           canSwapSlots={
@@ -1833,7 +1713,7 @@ export function DraftStage({ session, onOpenSettings, onOpenSummary }: DraftStag
   };
 
   return (
-    <div className="draft-broadcast-root">
+    <div className="draft-broadcast-root" data-obs-webcams={obsWebcams ? 'on' : 'off'}>
       <div className="draft-broadcast-shell">
         {/* ==================== 1. ВЕЩАТЕЛЬНАЯ ШАПКА (~48px) С КРУПНОЙ ШКАЛОЙ ХОДОВ ПО ЦЕНТРУ ==================== */}
         <header className="flex min-h-[48px] flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.1] bg-[#0c1222]/[0.96] px-3 py-1 lg:h-[48px] lg:flex-nowrap">

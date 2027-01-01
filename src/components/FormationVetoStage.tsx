@@ -350,7 +350,7 @@ export function FormationVetoStage({ session }: FormationVetoStageProps) {
             <div className="flex h-full w-full flex-col items-center justify-center text-slate-600">
               <Video className="h-6 w-6 opacity-40" />
               <span className="mt-1 text-[10px] font-bold uppercase tracking-widest opacity-50">
-                OBS · {isRed ? 'КРАСНЫЙ' : 'СИНИЙ'} · 16:9
+                OBS CAM · 16:9
               </span>
             </div>
 
